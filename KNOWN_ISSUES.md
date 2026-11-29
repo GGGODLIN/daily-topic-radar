@@ -1,26 +1,11 @@
 # Known Issues — auto-updated by social_info pipeline
 
-> Last updated: 2026-11-27 04:17 (Asia/Taipei)
+> Last updated: 2026-11-29 04:10 (Asia/Taipei)
 > 來源 source 上次 fetch 失敗的最終狀態。pipeline 已自動 retry transient errors，出現在這裡的代表 retry 配額耗盡或屬於需要人介入的類別。
 
-## 🛠 Persistent error — fetcher 需要更新 (4)
+## 🛠 Persistent error — fetcher 需要更新 (1)
 
-- **reddit_claudeai** (persistent_error) — HTTPStatusError: Client error '422 Unprocessable Entity' for url 'https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=ClaudeAI&after=1795615210&limit=100&sort=desc&before=1795639461' For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/422
-  - last ok: 2026-11-26 04:00 CST · consecutive fails: 1 · last attempts: 1
-  - → fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、官方公開 API 亦已關申請）。若回 429/5xx 多半是 Arctic Shift 上游限流或維護，稍後跑 `uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。
-- **reddit_openai** (persistent_error) — HTTPStatusError: Client error '422 Unprocessable Entity' for url 'https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=OpenAI&after=1795615210&limit=100&sort=desc' For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/422
-  - last ok: 2026-11-26 04:00 CST · consecutive fails: 1 · last attempts: 1
-  - → fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、官方公開 API 亦已關申請）。若回 429/5xx 多半是 Arctic Shift 上游限流或維護，稍後跑 `uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。
-- **reddit_singularity** (persistent_error) — HTTPStatusError: Client error '422 Unprocessable Entity' for url 'https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=singularity&after=1795615210&limit=100&sort=desc' For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/422
-  - last ok: 2026-11-25 04:00 CST · consecutive fails: 2 · last attempts: 1
-  - → fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、官方公開 API 亦已關申請）。若回 429/5xx 多半是 Arctic Shift 上游限流或維護，稍後跑 `uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。
-- **reddit_machinelearning** (persistent_error) — HTTPStatusError: Client error '422 Unprocessable Entity' for url 'https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=MachineLearning&after=1795615210&limit=100&sort=desc' For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/422
-  - last ok: 2026-11-26 04:00 CST · consecutive fails: 1 · last attempts: 1
-  - → fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、官方公開 API 亦已關申請）。若回 429/5xx 多半是 Arctic Shift 上游限流或維護，稍後跑 `uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。
-
-## ⏳ Transient — retry 用完仍失敗、下次 run 會再試 (1)
-
-- **zhihu_hot** (transient) — HTTPStatusError: Server error '503 Service Unavailable' for url 'https://rsshub.rssforever.com/zhihu/hot' For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503
-  - last ok: 2026-11-26 04:00 CST · consecutive fails: 1 · last attempts: 4
-  - → 暫時性錯誤 — 自動 retry 用完仍失敗，下次 run 會再試。
+- **twitter_matt** (persistent_error) — RuntimeError: actor returned 1 records but 0 usable tweets (0 mock_tweet) — no usable row for 1 handles over 36h; not retrying another query shape
+  - last ok: 2026-11-27 04:00 CST · consecutive fails: 2 · last attempts: 1
+  - → X 失敗看 error 文字分辨：(1)「0 usable tweets」= ScrapeBadger 有回列，但沒有可解析推文（mock_tweet，或缺少 id / username / text）。不是 Kaito 為湊最低收費塞的假資料，fetcher 也不會改打第二種 query。(2) HTTP 錯誤 / ReadError / timeout = 該請求失敗，source 內不會自動重打。每個 handle 各一發，已經打出去的不退費，不要盲目重跑整包。
 
