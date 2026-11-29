@@ -80,6 +80,45 @@ class RecapUserBatchesTest(unittest.TestCase):
       self.assertEqual(manifest['message_count'], 1)
       self.assertEqual(manifest['diagnostics']['skipped_missing_files'], 1)
 
+  def test_parallel_and_serial_match_on_adversarial_json_and_large_corpus(self):
+    with tempfile.TemporaryDirectory() as temp:
+      root = Path(temp) / 'projects'
+      pad = 'A' * 3000
+      for idx in range(10):
+        proj = root / f'p{idx:02d}'
+        proj.mkdir(parents=True)
+        lines = [
+          f'{{"type":"\\u0075ser","timestamp":"2026-10-24T10:{idx:02d}:00Z","message":{{"content":"escaped {idx}"}}}}'.encode(),
+          f'{{"type":"assistant","payload":"{pad}",}}'.encode(),
+          f'{{"type":"assistant","payload":"{pad}\t{pad}"}}'.encode(),
+          b'{"type":"assistant","payload":"' + pad.encode() + b'\xff' + pad.encode() + b'"}',
+          b'\x0b\x0c   ',
+          f'["{pad}","x"]'.encode(),
+          f'{{"type":"assistant","n":NaN,"payload":"{"B" * 240000}"}}'.encode(),
+          f'{{"type":"user","timestamp":"2026-10-24T11:{idx:02d}:00Z","message":{{"content":[{{"type":"text","text":"圖文 {idx}"}},{{"type":"image","data":"{pad}"}}]}}}}'.encode(),
+          f'{{"type":"assistant","type":"user","timestamp":"2026-10-24T12:{idx:02d}:00Z","message":{{"content":"dup {idx}"}}}}\r'.encode(),
+        ]
+        (proj / f's{idx:02d}.jsonl').write_bytes(b'\n'.join(lines) + b'\n')
+
+      def run_with(workers, out_name):
+        env = {**os.environ, 'RECAP_USER_BATCHES_WORKERS': str(workers)}
+        res = subprocess.run(
+          [sys.executable, '-I', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / out_name)],
+          capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        man = json.loads(Path(res.stdout.strip()).read_text())
+        msgs = [json.loads(ln) for b in man['batches'] for ln in Path(b['path']).read_text().splitlines()]
+        return man['diagnostics'], msgs
+
+      diag1, msgs1 = run_with(1, 'out1')
+      diag4, msgs4 = run_with(4, 'out4')
+      self.assertEqual(diag4, diag1)
+      self.assertEqual(msgs4, msgs1)
+      self.assertEqual(diag1['files_enumerated'], 10)
+      self.assertEqual(diag1['invalid_records'], 40)
+      self.assertEqual(len(msgs1), 30)
+
 
 if __name__ == '__main__':
   unittest.main()

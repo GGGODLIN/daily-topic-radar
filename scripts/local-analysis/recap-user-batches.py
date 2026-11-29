@@ -2,11 +2,16 @@
 """Prepare fixed-window user messages without semantic prefiltering."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+
+_DEFAULT_MAX_WORKERS = 4
+_PARALLEL_MIN_FILES = 8
+_PARALLEL_MIN_BYTES = 2 * 1024 * 1024
 
 NOISE_PREFIXES = (
   '<system-reminder>', '<task-notification>', '[SYSTEM NOTIFICATION',
@@ -49,20 +54,24 @@ def human_text(row):
   return text[:400]
 
 
-def collect(root, start, end):
+def _resolve_workers():
+  raw = os.environ.get('RECAP_USER_BATCHES_WORKERS')
+  if raw is not None and raw.strip():
+    try:
+      return max(1, min(16, int(raw.strip())))
+    except ValueError:
+      return 1
+  return max(1, min(_DEFAULT_MAX_WORKERS, os.cpu_count() or 1))
+
+
+def _scan_files(args):
+  paths, start, end = args
   messages = []
   invalid_records = 0
   missing_timestamps = 0
   skipped_missing_files = 0
-  files = []
-  for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d != 'subagents']
-    base = Path(dirpath)
-    for name in filenames:
-      if name.endswith('.jsonl'):
-        files.append(base / name)
-  files.sort()
-  for path in files:
+  for path_str in paths:
+    path = Path(path_str)
     try:
       source_ctx = path.open('rb')
     except FileNotFoundError:
@@ -89,9 +98,72 @@ def collect(root, start, end):
           continue
         if start < stamp <= end:
           messages.append({
-            'path': str(path), 'session': path.name, 'line': line_number,
+            'path': path_str, 'session': path.name, 'line': line_number,
             'timestamp': row['timestamp'], 'text': text,
           })
+  return messages, invalid_records, missing_timestamps, skipped_missing_files
+
+
+def _staggered_buckets(files, workers):
+  sized = []
+  total_bytes = 0
+  for path in files:
+    try:
+      size = path.stat().st_size
+    except OSError:
+      size = 0
+    total_bytes += size
+    sized.append((size, str(path)))
+  if total_bytes < _PARALLEL_MIN_BYTES:
+    return None
+  sized.sort(reverse=True)
+  buckets = [[] for _ in range(workers)]
+  loads = [0] * workers
+  for size, path_str in sized:
+    idx = min(range(workers), key=loads.__getitem__)
+    buckets[idx].append(path_str)
+    loads[idx] += size
+  # 反轉奇數桶，避免全庫最大的檔案在同一瞬間同時展開吃爆峰值記憶體。
+  for idx in range(1, workers, 2):
+    buckets[idx].reverse()
+  return [bucket for bucket in buckets if bucket]
+
+
+def collect(root, start, end):
+  files = []
+  for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = [d for d in dirnames if d != 'subagents']
+    base = Path(dirpath)
+    for name in filenames:
+      if name.endswith('.jsonl'):
+        files.append(base / name)
+  files.sort()
+
+  workers = _resolve_workers()
+  buckets = (
+    _staggered_buckets(files, workers)
+    if workers > 1 and len(files) >= _PARALLEL_MIN_FILES and __name__ == '__main__'
+    else None
+  )
+
+  if buckets and len(buckets) > 1:
+    messages = []
+    invalid_records = 0
+    missing_timestamps = 0
+    skipped_missing_files = 0
+    with ProcessPoolExecutor(max_workers=len(buckets)) as executor:
+      for part_msgs, inv, miss_ts, skipped in executor.map(
+        _scan_files, [(bucket, start, end) for bucket in buckets]
+      ):
+        messages.extend(part_msgs)
+        invalid_records += inv
+        missing_timestamps += miss_ts
+        skipped_missing_files += skipped
+  else:
+    messages, invalid_records, missing_timestamps, skipped_missing_files = _scan_files(
+      ([str(path) for path in files], start, end)
+    )
+
   messages.sort(key=lambda row: (moment(row['timestamp']), row['path'], row['line']))
   return messages, {
     'files_enumerated': len(files), 'invalid_records': invalid_records,
