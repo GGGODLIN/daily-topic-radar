@@ -295,6 +295,17 @@ AX_VALUE_FIELD_RE = re.compile(r"^([+-]?[ \t]*\d+\s+text\b[^\r\n]*\bValue,\s*Val
 AX_SECRET_LABEL_LINE_RE = re.compile(
   r"(?i)^[+-]?[ \t]*\d+\s+(?:text|heading)\s+(?:(?:您的|你的|Your)\s*)?(?:(?:API\s+)?(?:Password|Passwd|Signature|Secret|Client\s+Secret|Access\s+Token|API\s+Key|API\s+Token|Private\s+Key)|(?:API\s*)?(?:金鑰|密鑰|私鑰|密碼|口令))(?:\s*,\s*Value:\s*\d+)?\s*$"
 )
+# 「只顯示一次」標題獨佔一列、金鑰放後幾列（2026-11-28 Inferway「PLAINTEXT KEY (SHOWN ONCE)」）；要同時有金鑰名詞，免得活動提示開窗。
+AX_SHOW_ONCE_LABEL_LINE_RE = re.compile(
+  r"(?i)^[+-]?[ \t]*\d+\s+(?:text|heading)\s+(?=[^\r\n]*\b(?:key|token|secret)\b|[^\r\n]*(?:金鑰|密鑰|金钥|密钥|キー|トークン))"
+  r"[^\r\n]*(?:\bshown\s+(?:only\s+)?once\b|\bonly\s+(?:be\s+)?shown\s+once\b|\b(?:only\s+)?displayed\s+(?:only\s+)?once\b"
+  r"|\b(?:will\s+not|won[’']?t)\s+be\s+(?:shown|displayed)\s+again\b|\bcopy\s+(?:it|the\s+key|your\s+[\w ]{0,20}?(?:key|token|secret))\s+now\b"
+  r"|只會顯示一次|只顯示一次|只显示一次|只会显示一次|僅顯示一次|不會再顯示|不会再显示|看不到|一度だけ表示|二度と表示されません)"
+)
+# 一次性標題下方同一個窗內，金鑰旁常有 Key ID、名稱、前綴、日期；只遮長度與字元組成像憑證的值，其他列保留且不關窗。
+AX_SHOW_ONCE_VALUE_RE = re.compile(
+  r"^([+-]?[ \t]*\d+\s+text\s+(?:field\b[^\r\n]*?\bValue:\s*)?)([A-Za-z0-9+/][A-Za-z0-9_.\-+/=]{19,})\s*$"
+)
 AX_TEXT_TOKEN_LINE_RE = re.compile(r"^([+-]?[ \t]*\d+\s+text\s+)([A-Za-z0-9!@#$%^&*_+/=.-]{8,})\s*$")
 # Discord Webhook 把憑證放在路徑末段（/api/webhooks/<id>/<token>），非查詢參數。
 DISCORD_WEBHOOK_URL_RE = re.compile(
@@ -1102,9 +1113,20 @@ def redact_ax_tree_secrets(text):
   lines = text.split("\n")
   pending_field_window = 0
   pending_token_window = 0
+  pending_show_once_window = 0
   for index, raw_line in enumerate(lines):
     prefix_match = AX_READ_PREFIX_RE.match(raw_line)
     read_prefix, line = (prefix_match.group(1), prefix_match.group(2)) if prefix_match else ("", raw_line)
+    if pending_show_once_window > 0:
+      once_match = AX_SHOW_ONCE_VALUE_RE.match(line)
+      once_value = once_match.group(2) if once_match else ""
+      if any(ch.isdigit() for ch in once_value) and any(ch.isalpha() for ch in once_value):
+        lines[index] = f"{read_prefix}{once_match.group(1)}[REDACTED]"
+        pending_show_once_window = 0
+        continue
+      pending_show_once_window -= 1
+    if AX_SHOW_ONCE_LABEL_LINE_RE.match(line):
+      pending_show_once_window = 5
     inline_match = AX_INLINE_NAMED_SECRET_RE.match(line)
     if inline_match:
       field_name = inline_match.group(2)

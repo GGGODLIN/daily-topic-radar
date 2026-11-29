@@ -3278,6 +3278,51 @@ class SessionAuditCliTest(unittest.TestCase):
     self.assertIn("94 text [REDACTED] Copy it now.", show_once_out)
     self.assertIn("95 button 已复制。", show_once_out)
 
+    # 2026-11-28 Inferway：「只顯示一次」標題獨佔一列，金鑰在下一列，同列規則與具名標籤都沒命中。
+    split_key = "iwk_" + "Q7mZ2xR9pL4vT8nB3cK6wY1dF5hJ0sGaE2uN7oP4qI9tX3zV6bM8rC1yW5eA0kD7fS2jH4"
+    split_out = mod.redact_text(
+      "\t\t\t11 text Your new key Default key has been created.\n"
+      "\t\t\t12 text PLAINTEXT KEY (SHOWN ONCE)\n"
+      f"\t\t\t18 text {split_key}\n"
+      "\t\t\t19 button Copy"
+    )
+    self.assertNotIn(split_key[:20], split_out, "show-once key on the row after its heading leaked")
+    self.assertIn("18 text [REDACTED]", split_out)
+    self.assertIn("12 text PLAINTEXT KEY (SHOWN ONCE)", split_out)
+    self.assertIn("19 button Copy", split_out)
+    # 沒有「金鑰／token」字樣的一次性提示（例如活動名額只顯示一次）不開窗，下一列的 ID 保留。
+    keep_after = "\t\t\t12 text Offer shown once per visit\n\t\t\t13 text build_20261128_a1b2c3d4"
+    self.assertEqual(mod.redact_text(keep_after), keep_after, "a show-once notice without a key noun must not redact the next row")
+    # 對抗審查找到的版型：提示措辭不同、中間夾狀態或欄名列、金鑰在第 4 列或放在 Value 欄。
+    for heading, between in (
+      ("Make sure to copy your API key now", ""),
+      ("Your key is only displayed once", ""),
+      ("Your key will not be shown again", ""),
+      ("這把金鑰離開此頁後就看不到了", ""),
+      ("APIキー（この画面に一度だけ表示されます）", ""),
+      ("PLAINTEXT KEY (SHOWN ONCE)", "\t\t\t13 container\n\t\t\t14 button Copy\n\t\t\t15 button Download\n"),
+      ("PLAINTEXT KEY (SHOWN ONCE)", "\t\t\t13 text Success!\n"),
+      ("PLAINTEXT KEY (SHOWN ONCE)", "\t\t\t13 text Key\n"),
+    ):
+      variant = mod.redact_text(f"\t\t\t12 text {heading}\n{between}\t\t\t18 text {split_key}\n\t\t\t19 button Copy")
+      self.assertNotIn(split_key[:20], variant, f"show-once key leaked after {heading!r} / {between!r}")
+      self.assertNotIn("text [REDACTED]\n\t\t\t18", variant, "a status or label row between heading and key must stay")
+    field_variant = mod.redact_text(f"\t\t\t12 text PLAINTEXT KEY (SHOWN ONCE)\n\t\t\t18 text field, Value: {split_key}")
+    self.assertNotIn(split_key[:20], field_variant, "show-once key in an unnamed Value field leaked")
+    # 金鑰旁的公開資訊（ID、名稱、前綴、日期、檔名、按鍵、版本、短 SHA）不是憑證，不能被一次性提示連帶遮掉。
+    for heading, label, public in (
+      ("PLAINTEXT KEY (SHOWN ONCE)", "Key ID", "kid_demo_42a9"),
+      ("Your key is shown only once after creation.", "Key name", "production-sync"),
+      ("PLAINTEXT KEY (SHOWN ONCE)", "Key prefix", "demo9f2a"),
+      ("API key (shown once)", "Created date", "2026-11-28"),
+      ("The API key is shown only once. Keep a local backup named:", "File", "credentials.example.json"),
+      ("The shortcut key is shown once keyboard navigation is enabled.", "Default shortcut", "Backspace"),
+      ("The key is shown once on the confirmation screen.", "Introduced in version", "v2.14.10"),
+      ("The access token is shown once after rotation.", "See the public change below.", "d34db33f9a8c"),
+    ):
+      page = f"\t\t\t12 text {heading}\n\t\t\t13 text {label}\n\t\t\t18 text {public}"
+      self.assertEqual(mod.redact_text(page), page, f"public value {public!r} under a show-once heading was redacted")
+
     # 程式碼值不是憑證；布林與 None 仍照遮（2026-11-21 拍板 DB_PASS=True 必遮）。
     for keep in (
       "resolve_secret = lambda ref: ref",
