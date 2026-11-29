@@ -5,6 +5,7 @@
 """
 import argparse
 import datetime as dt
+import heapq
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
@@ -60,14 +62,40 @@ def origin_of(text):
     return value.lower() if SESSION_ID.fullmatch(value) else None
 
 
-def transcript_index(root=None):
+def _matching_transcripts(root, origins):
+    # Match the two glob levels, including symlinked project directories.
+    # Keep stat checks for symlinks and unsearchable directories on Python 3.12.
+    if not root.is_dir():
+        return
+    try:
+        with os.scandir(root) as projects:
+            for project in projects:
+                try:
+                    if not project.is_dir():
+                        continue
+                    with os.scandir(project.path) as entries:
+                        searchable = os.access(project.path, os.X_OK)
+                        for entry in entries:
+                            if entry.name.endswith('.jsonl') and (
+                                    entry.name[:-6].lower() in origins or not searchable or entry.is_symlink()):
+                                yield Path(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def transcript_index(root=None, *, origins=None):
     """session id → 主對話 jsonl；subagents/ 底下的不算來源對話。"""
     root = root if root is not None else PROJECTS_ROOT
+    paths = root.glob('*/*.jsonl') if origins is None else _matching_transcripts(root, origins)
     index, ambiguous = {}, set()
-    for path in root.glob('*/*.jsonl'):
+    for path in paths:
         if not path.is_file():
             continue
         key = path.stem.lower()
+        if origins is not None and key not in origins:
+            continue
         if key in index:
             try:
                 if index[key].resolve() != path.resolve():
@@ -88,6 +116,163 @@ def first_version(rel_to_repo):
         return None, None
     commit, date = out[-1].split('\t')
     return commit, date
+
+
+def _spawn_git_history():
+    try:
+        return subprocess.Popen(
+            ['git', '-C', str(CLAUDE_REPO), 'log', '-z', '-C', '--diff-filter=ARC',
+             '--name-status', '--format=%x1e%H%x09%aI'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def _abbreviate_commits(full_shas, sample_path):
+    """用 git show -s 批次算縮寫，先向 first_version 探一次 --follow 的自動縮寫長度，避免 lazy packfile 差 1 碼。"""
+    unique = list(dict.fromkeys(full_shas))
+    if not unique:
+        return {}
+    abbrev_flag = []
+    if sample_path:
+        sample, _ = first_version(sample_path)
+        if sample and sample.isalnum() and len(sample) >= 4:
+            abbrev_flag = [f'--abbrev={len(sample)}']
+    mapping = {}
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        proc = subprocess.run(
+            ['git', '-C', str(CLAUDE_REPO), 'show', '-s', *abbrev_flag, '--format=%H\t%h', *chunk],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            full_sha, sep, short_sha = line.partition('\t')
+            if sep and full_sha and short_sha:
+                mapping[full_sha] = short_sha
+    return mapping if len(mapping) == len(unique) else None
+
+
+def _close_git_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except OSError:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _batch_first_versions(paths, git_proc=None):
+    """單次 git log -z -C 批次解析多條筆記第一次進 git 的 (commit, date)，
+    對萬用字元、macOS 非 ASCII、重複新增或批次失敗留空以退回單檔 --follow。"""
+    rels = list(dict.fromkeys(paths))
+    if len(rels) < 2 or any(name.startswith('GIT_') and name.endswith('_PATHSPECS')
+                            for name in os.environ):
+        _close_git_proc(git_proc)
+        return {}
+    if git_proc is None:
+        git_proc = _spawn_git_history()
+    if git_proc is None:
+        return {}
+    try:
+        raw_out, _ = git_proc.communicate()
+    except BaseException:
+        _close_git_proc(git_proc)
+        raise
+    if git_proc.returncode != 0 or not raw_out:
+        return {}
+
+    safe_rels = [
+        rel for rel in rels
+        if not any(ch in rel for ch in ('*', '?', '[', '\\'))
+        and (sys.platform != 'darwin' or rel.isascii())
+    ]
+    if not safe_rels:
+        return {}
+
+    active = {rel: [rel] for rel in safe_rels}
+    found = {}
+    add_counts = {}
+    commit = date = None
+    renames = []
+
+    def apply_renames():
+        if not renames:
+            return
+        moved = []
+        for old_p, new_p in renames:
+            origs = active.pop(new_p, None)
+            if origs:
+                moved.append((old_p, origs))
+        for old_p, origs in moved:
+            bucket = active.get(old_p)
+            if bucket is None:
+                active[old_p] = origs
+            else:
+                bucket.extend(origs)
+        renames.clear()
+
+    tokens = raw_out.split(b'\x00')
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        if tok[0] == 0x1E:
+            apply_renames()
+            header = os.fsdecode(tok[1:])
+            tab = header.find('\t')
+            if tab != -1:
+                commit, date = header[:tab], header[tab + 1:]
+            else:
+                commit = date = None
+            i += 1
+            continue
+        status = tok.lstrip(b'\n')
+        if not status:
+            i += 1
+            continue
+        code = status[0]
+        if code in (ord('R'), ord('C')):
+            if i + 2 < n:
+                old_p = os.fsdecode(tokens[i + 1])
+                new_p = os.fsdecode(tokens[i + 2])
+                if new_p in active:
+                    renames.append((old_p, new_p))
+            i += 3
+        else:
+            if i + 1 < n:
+                if code == ord('A') and commit is not None:
+                    path = os.fsdecode(tokens[i + 1])
+                    origs = active.get(path)
+                    if origs:
+                        val = (commit, date)
+                        for orig in origs:
+                            add_counts[orig] = add_counts.get(orig, 0) + 1
+                            found[orig] = val
+            i += 2
+    apply_renames()
+    resolved = {rel: val for rel, val in found.items() if add_counts.get(rel) == 1}
+    if not resolved:
+        return {}
+    abbrevs = _abbreviate_commits((sha for sha, _ in resolved.values()), next(iter(resolved)))
+    if abbrevs is None:
+        return {}
+    return {rel: (abbrevs[sha], date) for rel, (sha, date) in resolved.items()}
 
 
 SYSTEM_BLOCK = re.compile(r'<system-reminder>.*?</system-reminder>', re.S)
@@ -117,6 +302,64 @@ def _clip(text, cap):
     return text if len(text) <= cap else text[:cap] + f'…〔截斷，原長 {len(text)} 字〕'
 
 
+def _transcript_events(fh, note_name, roles=('user', 'assistant', 'tool_use', 'tool_result')):
+    suffix = '/' + note_name
+    for lineno, raw in enumerate(fh, 1):
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get('type')
+        msg = row.get('message')
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get('content')
+        if kind == 'user' and not row.get('isMeta') and ('user' in roles or 'tool_result' in roles):
+            if isinstance(content, str) and 'user' in roles:
+                content = ({'type': 'text', 'text': content},)
+            elif not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'tool_result' and 'tool_result' in roles:
+                    yield lineno, 'tool_result', _text_of(block.get('content'))
+                elif block.get('type') == 'text' and 'user' in roles:
+                    raw_text = block.get('text')
+                    if not isinstance(raw_text, str):
+                        continue
+                    text = SYSTEM_BLOCK.sub('', raw_text).strip()
+                    if text and not text.startswith(NOT_HUMAN):
+                        yield lineno, 'user', text
+        elif kind == 'assistant' and isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'text' and 'assistant' in roles:
+                    raw_text = block.get('text')
+                    if isinstance(raw_text, str) and raw_text.strip():
+                        yield lineno, 'assistant', raw_text
+                elif block.get('type') == 'tool_use':
+                    inp = block.get('input')
+                    if not isinstance(inp, dict):
+                        inp = {}
+                    name = block.get('name')
+                    if not isinstance(name, str):
+                        name = ''
+                    target = str(inp.get('file_path') or inp.get('notebook_path') or '')
+                    if name in WRITE_TOOLS and target.endswith(suffix):
+                        yield lineno, 'write', None
+                    if 'tool_use' in roles:
+                        yield lineno, 'tool_use', (name, inp)
+
+
+def _tool_use_text(tool):
+    name, inp = tool
+    return f'{name} ' + json.dumps(inp, ensure_ascii=False)
+
+
 def parse_transcript(path, note_name, which='first'):
     """回傳事件串（含 1 起算的 jsonl 行號）與寫這條筆記的行號。
 
@@ -125,58 +368,14 @@ def parse_transcript(path, note_name, which='first'):
     """
     events, write_line = [], None
     with open(path, encoding='utf-8', errors='replace') as fh:
-        for lineno, raw in enumerate(fh, 1):
-            try:
-                row = json.loads(raw)
-            except json.JSONDecodeError:
+        for lineno, role, text in _transcript_events(fh, note_name):
+            if role == 'write':
+                if write_line is None or which == 'last':
+                    write_line = lineno
                 continue
-            if not isinstance(row, dict):
-                continue
-            kind = row.get('type')
-            msg = row.get('message')
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get('content')
-            if kind == 'user' and not row.get('isMeta'):
-                if isinstance(content, str):
-                    text = SYSTEM_BLOCK.sub('', content).strip()
-                    if text and not text.startswith(NOT_HUMAN):
-                        events.append({'line': lineno, 'role': 'user', 'text': text})
-                elif isinstance(content, list):
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get('type') == 'tool_result':
-                            text = _text_of(block.get('content'))
-                            events.append({'line': lineno, 'role': 'tool_result', 'text': text})
-                        elif block.get('type') == 'text':
-                            raw_text = block.get('text')
-                            if not isinstance(raw_text, str):
-                                continue
-                            text = SYSTEM_BLOCK.sub('', raw_text).strip()
-                            if text and not text.startswith(NOT_HUMAN):
-                                events.append({'line': lineno, 'role': 'user', 'text': text})
-            elif kind == 'assistant' and isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get('type') == 'text':
-                        raw_text = block.get('text')
-                        if isinstance(raw_text, str) and raw_text.strip():
-                            events.append({'line': lineno, 'role': 'assistant', 'text': raw_text})
-                    elif block.get('type') == 'tool_use':
-                        inp = block.get('input')
-                        if not isinstance(inp, dict):
-                            inp = {}
-                        name = block.get('name')
-                        if not isinstance(name, str):
-                            name = ''
-                        target = str(inp.get('file_path') or inp.get('notebook_path') or '')
-                        if name in WRITE_TOOLS and target.endswith('/' + note_name) and (
-                                write_line is None or which == 'last'):
-                            write_line = lineno
-                        events.append({'line': lineno, 'role': 'tool_use',
-                                       'text': f'{name} ' + json.dumps(inp, ensure_ascii=False)})
+            if role == 'tool_use':
+                text = _tool_use_text(text)
+            events.append({'line': lineno, 'role': role, 'text': text})
     return events, write_line
 
 
@@ -184,6 +383,7 @@ FRONTMATTER = re.compile(r'\A---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)', 
 NUMBER = re.compile(r'\d+\.\d+|\d{2,}')
 YEARISH = re.compile(r'^(19|20)\d\d$')
 CODEISH = re.compile(r'`([^`\n]{3,60})`')
+ANCHOR_MIN_HITS = 3
 
 
 def anchors_of(note_text):
@@ -194,30 +394,49 @@ def anchors_of(note_text):
     return nums | codes
 
 
-def _anchor_segments_indexed(events, anchors, cap, top=8, min_hits=3, lookback=8):
-    if not anchors:
+def _anchor_items(events, anchors, cap, top=8, min_hits=ANCHOR_MIN_HITS, lookback=8):
+    def matches():
+        tools = deque()
+        previous_line, context = None, None
+        for idx, line, role, text in events:
+            if line != previous_line:
+                while tools and tools[0][1] < line - lookback:
+                    tools.popleft()
+                previous_line, context = line, None
+            if role == 'tool_use':
+                tools.append((idx, line, text))
+            elif role == 'tool_result':
+                hits = sum(1 for anchor in anchors if anchor in text)
+                if hits >= min_hits:
+                    if context is None:
+                        context = tuple(tool for tool in tools if tool[1] < line)
+                    yield -hits, line, idx, _clip(text, 2500), context
+
+    if not anchors or len(anchors) < min_hits or top == 0:
+        for _ in events:  # The streaming caller still needs to find the write line.
+            pass
         return []
-    scored = []
-    for idx, e in enumerate(events):
-        if e['role'] != 'tool_result':
-            continue
-        hits = sum(1 for a in anchors if a in e['text'])
-        if hits >= min_hits:
-            scored.append((hits, e['line'], idx, e))
-    scored.sort(key=lambda t: (-t[0], t[1], t[2]))
+    ranked = heapq.nsmallest(top, matches()) if top > 0 else sorted(matches())[:top]
     chosen, budget = [], cap
-    for _, line, hit_idx, hit in scored[:top]:
-        group = [(idx, e) for idx, e in enumerate(events)
-                 if e['role'] == 'tool_use' and line - lookback <= e['line'] < line]
-        group.append((hit_idx, hit))
-        texts = [(idx, e['line'], e['role'], _clip(e['text'], 2500 if e['role'] == 'tool_result' else 1500))
-                 for idx, e in group]
-        size = sum(len(t) for _, _, _, t in texts)
-        if size > budget:
-            continue
-        budget -= size
-        chosen.extend(texts)
+    for _, line, idx, hit, tools in ranked:
+        texts = [(tool_idx, tool_line, 'tool_use', _clip(
+            text if isinstance(text, str) else _tool_use_text(text), 1500))
+                 for tool_idx, tool_line, text in sorted(tools)]
+        texts.append((idx, line, 'tool_result', hit))
+        size = sum(len(text) for _, _, _, text in texts)
+        if size <= budget:
+            budget -= size
+            chosen.extend(texts)
     return chosen
+
+
+def _anchor_segments_indexed(events, anchors, cap, top=8, min_hits=3, lookback=8):
+    if not anchors or len(anchors) < min_hits or top == 0:
+        return []
+    indexed = ((idx, e['line'], e['role'], e['text']) for idx, e in enumerate(events))
+    if any(events[i - 1]['line'] > e['line'] for i, e in enumerate(events) if i):
+        indexed = sorted(indexed, key=lambda item: item[1])
+    return _anchor_items(indexed, anchors, cap, top, min_hits, lookback)
 
 
 def anchor_segments(events, anchors, cap, top=8, min_hits=3, lookback=8):
@@ -651,12 +870,35 @@ def check_edits(note_text, edits):
     return checked
 
 
+def _extract_anchor(path, note_name, note_file, cap):
+    write_line = None
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        note_text = Path(note_file).read_text(encoding='utf-8') if note_file else ''
+        anchors = anchors_of(note_text)
+        roles = ('tool_use', 'tool_result') if len(anchors) >= 3 else ()
+
+        def events():
+            nonlocal write_line
+            for idx, (line, role, text) in enumerate(_transcript_events(fh, note_name, roles)):
+                if role == 'write':
+                    if write_line is None:
+                        write_line = line
+                else:
+                    yield idx, line, role, text
+
+        picked = {idx: (line, role, text) for idx, line, role, text in _anchor_items(events(), anchors, cap)}
+    return [picked[idx] for idx in sorted(picked)], write_line
+
+
 def cmd_extract(args):
     note_name = Path(args.note).name
-    events, write_line = parse_transcript(args.transcript, note_name)
-    note_text = Path(args.note_file).read_text(encoding='utf-8') if args.note_file else ''
-    items = excerpt(events, write_line, args.mode, args.user_cap, args.near_cap, args.near_turns,
-                    note_text, args.anchor_cap)
+    if args.mode == 'anchor':
+        items, write_line = _extract_anchor(args.transcript, note_name, args.note_file, args.anchor_cap)
+    else:
+        events, write_line = parse_transcript(args.transcript, note_name)
+        note_text = Path(args.note_file).read_text(encoding='utf-8') if args.note_file else ''
+        items = excerpt(events, write_line, args.mode, args.user_cap, args.near_cap, args.near_turns,
+                        note_text, args.anchor_cap)
     print(json.dumps({'note': args.note, 'write_line': write_line, 'mode': args.mode,
                       'chars': sum(len(t) for _, _, t in items),
                       'segments': [{'line': ln, 'role': r, 'text': t} for ln, r, t in items]},
@@ -866,7 +1108,10 @@ def _atomic_write_text(path, text, preserve_stat=None):
             encoding='utf-8', delete=False
         ) as fh:
             tmp_path = Path(fh.name)
-            fh.write(text)
+            if isinstance(text, str):
+                fh.write(text)
+            else:
+                fh.writelines(text)
             fh.flush()
         if preserve_stat is not None:
             os.chmod(tmp_path, stat.S_IMODE(preserve_stat.st_mode))
@@ -1348,26 +1593,47 @@ def cmd_apply(args):
 
 
 def cmd_candidates(args):
-    transcripts = transcript_index()
-    count = 0
-    out_lines = []
-    for path in note_paths():
-        text = path.read_text(encoding='utf-8', errors='replace')
-        hits = [ln.strip()[:400] for ln in text.splitlines() if CORRECTION.search(ln)]
-        if not hits:
-            continue
-        origin = origin_of(text)
-        if not origin or origin not in transcripts:
-            continue
-        rel = path.relative_to(MEMORY_ROOT).as_posix()
-        commit, date = first_version(f'memory/{rel}')
-        out_lines.append(json.dumps({
-            'note': rel, 'origin': origin, 'transcript': str(transcripts[origin]),
-            'first_commit': commit, 'first_date': date, 'correction_lines': hits,
-        }, ensure_ascii=False) + '\n')
-        count += 1
-    _atomic_write_text(args.out, ''.join(out_lines))
-    print(json.dumps({'candidates': count, 'out': args.out}))
+    git_proc = _spawn_git_history()
+    try:
+        candidates = []
+        for path in note_paths():
+            text = path.read_text(encoding='utf-8', errors='replace')
+            if not CORRECTION.search(text):
+                continue
+            origin = origin_of(text)
+            if not origin:
+                continue
+            rel = path.relative_to(MEMORY_ROOT).as_posix()
+            hits = [ln.strip()[:400] for ln in text.splitlines() if CORRECTION.search(ln)]
+            candidates.append((rel, origin, hits))
+        origins = {origin for _, origin, _ in candidates}
+        transcripts = transcript_index(origins=origins) if origins else {}
+        candidates = [(rel, origin, hits) for rel, origin, hits in candidates if origin in transcripts]
+        git_paths = [f'memory/{rel}' for rel, _, _ in candidates]
+        versions = _batch_first_versions(git_paths, git_proc=git_proc)
+    finally:
+        _close_git_proc(git_proc)
+
+    missing = [p for p in dict.fromkeys(git_paths) if p not in versions]
+    if len(missing) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(len(missing), 4)) as pool:
+            for git_path, ver in zip(missing, pool.map(first_version, missing)):
+                versions[git_path] = ver
+    elif len(missing) == 1:
+        versions[missing[0]] = first_version(missing[0])
+
+    def out_lines():
+        for rel, origin, hits in candidates:
+            git_path = f'memory/{rel}'
+            commit, date = versions.get(git_path) or first_version(git_path)
+            yield json.dumps({
+                'note': rel, 'origin': origin, 'transcript': str(transcripts[origin]),
+                'first_commit': commit, 'first_date': date, 'correction_lines': hits,
+            }, ensure_ascii=False) + '\n'
+
+    _atomic_write_text(args.out, out_lines())
+    print(json.dumps({'candidates': len(candidates), 'out': args.out}))
 
 
 def main(argv=None):

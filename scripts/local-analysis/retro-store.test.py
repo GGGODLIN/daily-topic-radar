@@ -3060,6 +3060,42 @@ class StoreCLI(unittest.TestCase):
     mod.make_hook_pending(rows_with_refusal, "/fake/state", None)
     self.assertEqual(seen_since[-1], LATER)
 
+  def test_same_invariants_and_utf8_priority_and_newlines(self):
+    from collections import OrderedDict
+    import io
+
+    mod = self.load_store_module()
+    # same() preserves json.dumps semantics on int/str keys, OrderedDict, int/bool, int/float, and key order.
+    self.assertTrue(mod.same({1: "a"}, {"1": "a"}))
+    self.assertTrue(mod.same(OrderedDict(a=1), {"a": 1}))
+    self.assertFalse(mod.same({"x": 1}, {"x": True}))
+    self.assertFalse(mod.same({"x": 1}, {"x": 1.0}))
+    self.assertTrue(mod.same({"a": 1, "b": 2}, {"b": 2, "a": 1}))
+
+    # Invalid UTF-8 later in store (>300 KiB past line 1) still wins over damaged JSON on line 1.
+    filler = (json.dumps({"id": "issue:x", "type": "issue", "issue_id": "x", "title": "t" * 200, "related_to": []}) + "\n").encode()
+    payload = b"{bad\n" + filler * 1500 + b"\xff\n"
+    store_dir = self.root / "utf8-priority"
+    store_dir.mkdir()
+    (store_dir / "records.jsonl").write_bytes(payload)
+    res = self.run_cli("--store", str(store_dir), "list", "--summary")
+    self.assertEqual(res.returncode, 2)
+    self.assertIn("store contains non-utf8 bytes", res.stdout + res.stderr)
+
+    # Also holds on a raw binary BytesIO stream where \xff is in the same chunk.
+    with self.assertRaisesRegex(mod.Invalid, "store contains non-utf8 bytes"):
+      mod.load_entries(io.BytesIO(b"{bad\n\xff\n"))
+
+    # Line numbers preserve CRLF, standalone CR, and U+2028 inside JSON strings.
+    nl_dir = self.root / "newlines-store"
+    nl_dir.mkdir()
+    ok1 = json.dumps({"id": "issue:1", "type": "issue", "title": "a b"})
+    ok2 = json.dumps({"id": "issue:2", "type": "issue", "title": "c"})
+    (nl_dir / "records.jsonl").write_bytes((ok1 + "\r\n" + ok2 + "\r{bad\n").encode("utf-8"))
+    res_nl = self.run_cli("--store", str(nl_dir), "list", "--summary")
+    self.assertEqual(res_nl.returncode, 2)
+    self.assertIn("damaged store line 3", res_nl.stdout + res_nl.stderr)
+
 
 if __name__ == "__main__":
   unittest.main()

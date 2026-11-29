@@ -30,6 +30,8 @@ VERIFICATIONS = ("pending", "confirmed", "refuted", "uncertain")
 ACTIONS = ("approve", "hold", "decline")
 PROGRESS = ("planned", "in_progress", "blocked", "implemented")
 OUTCOMES = ("opportunity_met", "recurrence", "not_applicable", "unreviewed")
+OBSERVATION_STATES = ("observation", "observation_correction")
+OBSERVATION_RECORDS = (*OBSERVATION_STATES, "observation_evidence", "observation_run")
 # ingest 才寫得出的結果。observe 的人工補單仍只收 OUTCOMES。
 RESULTS = ("invalid", "not_loaded", "unchecked")
 LOAD_STATES = ("loaded", "not_loaded", "unchecked")
@@ -258,28 +260,81 @@ def entry(kind, entry_id, body):
   return {"id": entry_id, "type": kind, **body}
 
 
-def load_entries(handle):
-  handle.seek(0)
+_SCAN_JSON = json.JSONDecoder().scan_once
+
+
+def _drain_store(handle, remaining=()):
   try:
-    raw = handle.read()
-    if isinstance(raw, bytes):
-      raw = raw.decode("utf-8")
+    for item in remaining:
+      if isinstance(item, bytes):
+        item.decode("utf-8")
+    while True:
+      chunk = handle.readlines(262144)
+      if not chunk:
+        break
+      if isinstance(chunk[0], bytes):
+        for raw_line in chunk:
+          raw_line.decode("utf-8")
   except UnicodeError as error:
     raise Invalid("store contains non-utf8 bytes") from error
-  rows = []
-  for number, line in enumerate(split_lines(raw), 1):
-    if not line.strip():
-      continue
-    try:
-      row = json.loads(line)
-    except json.JSONDecodeError as error:
-      raise Invalid("damaged store line " + str(number)) from error
-    require(
-      isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("type"), str),
-      "damaged store line " + str(number),
-    )
-    rows.append(row)
-  return rows
+
+
+def iter_entries(handle):
+  handle.seek(0)
+  scan = _SCAN_JSON
+  loads = json.loads
+  _type = type
+  _str = str
+  _len = len
+  number = 0
+  remaining = ()
+  try:
+    while True:
+      try:
+        lines = handle.readlines(262144)
+      except UnicodeError as error:
+        raise Invalid("store contains non-utf8 bytes") from error
+      if not lines:
+        break
+      is_bytes = isinstance(lines[0], bytes)
+      for idx, line in enumerate(lines):
+        number += 1
+        remaining = lines[idx + 1:] if is_bytes else ()
+        if is_bytes:
+          try:
+            line = line.decode("utf-8")
+          except UnicodeError as error:
+            raise Invalid("store contains non-utf8 bytes") from error
+        if line and line[0] == "{":
+          try:
+            row, end = scan(line, 0)
+          except (StopIteration, json.JSONDecodeError) as error:
+            raise Invalid("damaged store line " + _str(number)) from error
+          last = _len(line) - 1
+          if (end == last and line[end] == "\n") or end == last + 1:
+            if _type(row.get("id")) is _str and _type(row.get("type")) is _str:
+              yield row
+              continue
+            raise Invalid("damaged store line " + _str(number))
+        if not line or line.isspace():
+          continue
+        try:
+          row = loads(line)
+        except json.JSONDecodeError as error:
+          raise Invalid("damaged store line " + _str(number)) from error
+        if not (
+          isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("type"), str)
+        ):
+          raise Invalid("damaged store line " + _str(number))
+        yield row
+  except (ValueError, RecursionError):
+    # The full read used to detect invalid UTF-8 before reporting any damaged row.
+    _drain_store(handle, remaining)
+    raise
+
+
+def load_entries(handle, *, kinds=None):
+  return [row for row in iter_entries(handle) if kinds is None or row["type"] in kinds]
 
 
 def by_id(rows):
@@ -393,8 +448,9 @@ def approved(rows, issue):
 
 
 def latest(rows, kind, issue):
-  found = [row for row in rows if row["type"] == kind and row.get("issue_id") == issue]
-  return found[-1] if found else None
+  return next(
+    (row for row in reversed(rows) if row["type"] == kind and row.get("issue_id") == issue), None
+  )
 
 
 def open_store(path, create):
@@ -862,10 +918,10 @@ def observation_history(rows):
   runs = {}
   for row in rows:
     kind = row["type"]
-    if kind not in ("observation", "observation_correction", "observation_evidence", "observation_run"):
+    if kind not in OBSERVATION_RECORDS:
       continue
     key = row["observation_id"]
-    if kind in ("observation", "observation_correction"):
+    if kind in OBSERVATION_STATES:
       history.setdefault(key, []).append(row)
     if isinstance(row.get("evidence"), dict):
       remember(points, key, row["evidence"])
@@ -875,8 +931,9 @@ def observation_history(rows):
 
 
 def current_observations(rows):
-  history, _points, _runs = observation_history(rows)
-  return [states[-1] for states in history.values()]
+  # Replacing an existing value keeps the observation's first position in file order.
+  current = {row["observation_id"]: row for row in rows if row["type"] in OBSERVATION_STATES}
+  return list(current.values())
 
 
 def plan_observations(rows, built):
@@ -1531,19 +1588,31 @@ def proposal(args):
   return append_one(args, build)
 
 
-def counts(rows, issue):
-  bucket = {name: 0 for name in VERIFICATIONS}
+def issue_records(rows, issues, kinds):
+  records = {}
   for row in rows:
-    if row["type"] == "discovery" and row["issue_id"] == issue:
-      bucket[row["verification"]] += 1
-  events = []
+    kind = row["type"]
+    if kind in kinds and (issue := row.get("issue_id")) in issues:
+      records.setdefault(issue, {}).setdefault(kind, []).append(row)
+  return records
+
+
+def event_ids_by_issue(rows, issues, records):
+  events = {}
   for row in rows:
-    if row["type"] == "event" and issue in row["issue_ids"] and row["id"] not in events:
-      events.append(row["id"])
-  for row in rows:
-    if row["type"] == "event_link" and row["issue_id"] == issue and row["event_id"] not in events:
-      events.append(row["event_id"])
-  return bucket, events
+    if row["type"] != "event":
+      continue
+    owners = row["issue_ids"]
+    if isinstance(owners, str):
+      owners = [issue for issue in issues if issue in owners]
+    for issue in owners:
+      if isinstance(issue, str) and issue in issues:
+        events.setdefault(issue, {})[row["id"]] = None
+  # Links extend each issue's event order after all directly owned events.
+  for issue, by_kind in records.items():
+    for row in by_kind.get("event_link", ()):
+      events.setdefault(issue, {})[row["event_id"]] = None
+  return events
 
 
 def row_issue_sessions(row):
@@ -1559,19 +1628,19 @@ def row_issue_sessions(row):
         if isinstance(s, str) and s.strip():
           yield row["issue_id"], s.strip()
   elif row["type"] == "event":
-    s = row.get("session")
-    if isinstance(s, str) and s.strip():
+    session = row.get("session")
+    if isinstance(session, str) and (session := session.strip()):
       for issue in row.get("issue_ids", []):
-        yield issue, s.strip()
+        yield issue, session
 
 
-def issue_sessions(rows, issue):
-  seen = []
+def sessions_by_issue(rows, issues):
+  sessions = {}
   for row in rows:
-    for owner, session in row_issue_sessions(row):
-      if owner == issue and session not in seen:
-        seen.append(session)
-  return seen
+    for issue, session in row_issue_sessions(row):
+      if isinstance(issue, str) and issue in issues:
+        sessions.setdefault(issue, {})[session] = None
+  return sessions
 
 
 def change_views(rows, now):
@@ -1583,33 +1652,37 @@ def change_views(rows, now):
       verdicts[row["change_id"]] = row
     elif row["type"] == "backfill":
       item = {"kind": row["kind"], "source": row["source"]}
-      known = filed.setdefault(row["change_id"], [])
-      if not any(same(item, old) for old in known):
-        known.append(item)
+      filed.setdefault(row["change_id"], {}).setdefault(stable(item), item)
+  observations = {}
+  if verdicts:
+    for obs in now:
+      change_id = obs["change_id"]
+      if change_id in verdicts:
+        observations.setdefault(change_id, []).append(obs)
   views = []
+  later_by_change = {}
   for row in rows:
     if row["type"] != "change":
       continue
     change_id = row["change_id"]
     latest_verdict = verdicts.get(change_id)
-    later = 0
-    if latest_verdict is not None:
+    if latest_verdict is not None and change_id not in later_by_change:
       cut = moment(latest_verdict["at"], "verdict.at")
       # 只有已載入新版的再犯（outcome 為 recurrence）算判定之後的新證據。
-      later = sum(
+      later_by_change[change_id] = sum(
         1
-        for obs in now
-        if obs["change_id"] == change_id
-        and obs["outcome"] == "recurrence"
+        for obs in observations.get(change_id, ())
+        if obs["outcome"] == "recurrence"
         and isinstance(obs.get("event_time"), str)
         and moment(obs["event_time"], "event_time") > cut
       )
+    later = later_by_change.get(change_id, 0)
     views.append(
       {
         "id": change_id,
         "issue_id": row["issue_id"],
         "effective_at": row["effective_at"],
-        "items": filed.get(change_id, []),
+        "items": list(filed.get(change_id, {}).values()),
         "verdict": "insufficient" if latest_verdict is None else latest_verdict["verdict"],
         "verdict_id": None if latest_verdict is None else latest_verdict["id"],
         "verdict_at": None if latest_verdict is None else latest_verdict["at"],
@@ -1647,8 +1720,7 @@ def open_proposals(view, proposals):
   return waiting
 
 
-def pending_decisions(rows, views):
-  proposals = latest_proposals(rows)
+def pending_decisions(proposals, views):
   out = {
     "ineffective": [],
     "harmful": [],
@@ -1692,7 +1764,7 @@ def pending_decisions(rows, views):
 def rule_anchor_list(rows):
   """Paragraph anchors of always-on-rule changes: the filed items (backfill) of kind always_on_rule."""
   changes = {row["change_id"]: row for row in rows if row["type"] == "change"}
-  found = []
+  found = {}
   for row in rows:
     if row["type"] != "backfill" or row["kind"] != "always_on_rule" or row["change_id"] not in changes:
       continue
@@ -1704,9 +1776,8 @@ def rule_anchor_list(rows):
       "path": row["source"]["path"],
       "quote": row["source"]["quote"],
     }
-    if not any(same(item, old) for old in found):
-      found.append(item)
-  return found
+    found.setdefault(stable(item), item)
+  return list(found.values())
 
 
 def rule_anchors(store):
@@ -1714,7 +1785,7 @@ def rule_anchors(store):
   if not os.path.lexists(target):
     return {"ok": True, "command": "rule-anchors", "anchors": []}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle)
+    rows = load_entries(handle, kinds={"change", "backfill"})
   return {"ok": True, "command": "rule-anchors", "anchors": rule_anchor_list(rows)}
 
 
@@ -1733,7 +1804,7 @@ def audit_query(audit_state, rules_repo, anchor_item, since):
   return result if isinstance(result, dict) else None
 
 
-def make_hook_pending(rows, audit_state, rules_repo):
+def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None):
   """Rules with a change anchor that were broken in >= 3 distinct sessions since the change (or the last refusal).
 
   Only proposes. A rule the audit could not resolve or has not analyzed is listed as unchecked, never as zero.
@@ -1743,7 +1814,8 @@ def make_hook_pending(rows, audit_state, rules_repo):
     return {"make_hook": [], "make_hook_unchecked": []}
   if not audit_state:
     return {"make_hook": [], "make_hook_unchecked": [{"reason": "audit-state-not-given"}]}
-  proposals = latest_proposals(rows)
+  if proposals is None:
+    proposals = latest_proposals(rows)
   latest = {}
   for item in anchors:
     key = (item["path"], item["quote"])
@@ -1798,17 +1870,13 @@ def make_hook_pending(rows, audit_state, rules_repo):
   return {"make_hook": proposed, "make_hook_unchecked": unchecked}
 
 
-def project_issue(rows, issue_row, current=None, views=None):
+def project_issue(issue_row, records, events, sessions, mine, changes):
   issue = issue_row["issue_id"]
-  bucket, events = counts(rows, issue)
-  sessions = issue_sessions(rows, issue)
-  decision = latest(rows, "decision", issue)
-  progress_row = latest(rows, "progress", issue)
-  now = current_observations(rows) if current is None else current
-  changes = [
-    view for view in (change_views(rows, now) if views is None else views) if view["issue_id"] == issue
-  ]
-  mine = [row for row in now if row["issue_id"] == issue]
+  bucket = {name: 0 for name in VERIFICATIONS}
+  for row in records.get("discovery", ()):
+    bucket[row["verification"]] += 1
+  decision = records.get("decision", (None,))[-1]
+  progress_row = records.get("progress", (None,))[-1]
   # 沒有事件時間的舊觀察，時間多半是寫入時間；另列、不算次數。
   observations = [row for row in mine if "event_time" in row]
   legacy = len(mine) - len(observations)
@@ -1847,44 +1915,33 @@ def project_issue(rows, issue_row, current=None, views=None):
   }
 
 
-def evidence_for(rows, issue):
-  own = {row["id"] for row in rows if row["type"] == "event" and issue in row["issue_ids"]}
-  linked = {
-    row["event_id"] for row in rows if row["type"] == "event_link" and row["issue_id"] == issue
-  }
-  return [
-    row for row in rows if row["type"] == "event_evidence" and row["event_id"] in own | linked
+LIST_KINDS = {
+  "issue", "discovery", "event", "event_link", "decision", "progress", "change", "verdict", "backfill",
+  *OBSERVATION_STATES,
+}
+
+DETAIL_FIELDS = {
+  "discoveries": "discovery",
+  "event_links": "event_link",
+  "decisions": "decision",
+  "progress_entries": "progress",
+  "change_entries": "change",
+  "verdict_entries": "verdict",
+  "backfill_entries": "backfill",
+  "proposal_decisions": "proposal_decision",
+  "observation_entries": "observation",
+  "observation_corrections": "observation_correction",
+}
+
+
+def detail(rows, records, event_ids, current):
+  out = {field: records.get(kind, []) for field, kind in DETAIL_FIELDS.items()}
+  out["events"] = [row for row in rows if row["type"] == "event" and row["id"] in event_ids]
+  out["event_evidence"] = [
+    row for row in rows if row["type"] == "event_evidence" and row["event_id"] in event_ids
   ]
-
-
-def detail(rows, issue):
-  return {
-    "discoveries": [row for row in rows if row["type"] == "discovery" and row["issue_id"] == issue],
-    "events": [row for row in rows if row["type"] == "event" and row["id"] in counts(rows, issue)[1]],
-    "event_evidence": evidence_for(rows, issue),
-    "event_links": [
-      row for row in rows if row["type"] == "event_link" and row["issue_id"] == issue
-    ],
-    "decisions": [row for row in rows if row["type"] == "decision" and row["issue_id"] == issue],
-    "progress_entries": [
-      row for row in rows if row["type"] == "progress" and row["issue_id"] == issue
-    ],
-    "change_entries": [row for row in rows if row["type"] == "change" and row["issue_id"] == issue],
-    "verdict_entries": [row for row in rows if row["type"] == "verdict" and row["issue_id"] == issue],
-    "backfill_entries": [
-      row for row in rows if row["type"] == "backfill" and row["issue_id"] == issue
-    ],
-    "proposal_decisions": [
-      row for row in rows if row["type"] == "proposal_decision" and row.get("issue_id") == issue
-    ],
-    "observation_entries": [
-      row for row in rows if row["type"] == "observation" and row["issue_id"] == issue
-    ],
-    "observation_corrections": [
-      row for row in rows if row["type"] == "observation_correction" and row["issue_id"] == issue
-    ],
-    "observation_latest": [row for row in current_observations(rows) if row["issue_id"] == issue],
-  }
+  out["observation_latest"] = current
+  return out
 
 
 def list_issues(
@@ -1904,21 +1961,49 @@ def list_issues(
         "with_changes": 0,
         "legacy_observations": 0,
       }
-      out["pending_decisions"] = pending_decisions([], [])
+      out["pending_decisions"] = pending_decisions({}, [])
     return out
+  kinds = LIST_KINDS
+  if issue is not None:
+    kinds = kinds | {"event_evidence", "proposal_decision"}
+  elif summary:
+    kinds = kinds | {"proposal_decision"}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle)
+    rows = load_entries(handle, kinds=kinds)
   selected = [
     row for row in rows if row["type"] == "issue" and (issue is None or row["issue_id"] == issue)
   ]
   require(issue is None or selected, "unknown issue reference: " + str(issue))
-  all_projected = []
   now = current_observations(rows)
   views = change_views(rows, now)
+  owners = {row["issue_id"] for row in selected}
+  record_kinds = (
+    DETAIL_FIELDS.values() if issue is not None else ("discovery", "event_link", "decision", "progress")
+  )
+  records = issue_records(rows, owners, record_kinds)
+  events = event_ids_by_issue(rows, owners, records) if owners else {}
+  sessions = sessions_by_issue(rows, owners) if owners else {}
+  observations, changes = {}, {}
+  for row in now:
+    if owners and row["issue_id"] in owners:
+      observations.setdefault(row["issue_id"], []).append(row)
+  for view in views:
+    if view["issue_id"] in owners:
+      changes.setdefault(view["issue_id"], []).append(view)
+  all_projected = []
+  issue_detail = None
   for row in selected:
-    projected = project_issue(rows, row, now, views)
+    owner = row["issue_id"]
+    direct = records.get(owner, {})
+    event_ids = events.get(owner, {})
+    current = observations.get(owner, [])
+    projected = project_issue(
+      row, direct, list(event_ids), list(sessions.get(owner, ())), current, changes.get(owner, [])
+    )
     if issue is not None:
-      projected["records"] = detail(rows, row["issue_id"])
+      if issue_detail is None:
+        issue_detail = detail(rows, direct, event_ids, current)
+      projected["records"] = issue_detail
     all_projected.append(projected)
   issues = all_projected
   if decision_filter is not None:
@@ -1955,8 +2040,9 @@ def list_issues(
       "legacy_observations": sum(item["observations"]["legacy"] for item in all_projected),
     }
     # 待決定清單看全庫的改動，不受 --issue 或 --decision 篩選影響。
-    out["pending_decisions"] = pending_decisions(rows, views)
-    out["pending_decisions"].update(make_hook_pending(rows, audit_state, rules_repo))
+    proposals = latest_proposals(rows)
+    out["pending_decisions"] = pending_decisions(proposals, views)
+    out["pending_decisions"].update(make_hook_pending(rows, audit_state, rules_repo, proposals=proposals))
   return out
 
 
@@ -2021,7 +2107,7 @@ def tracking_context(store, issue):
     require(issue is None, "unknown issue reference: " + str(issue))
     return {"ok": True, "command": "tracking-context", "issues": [], "changes": []}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle)
+    rows = load_entries(handle, kinds={"issue", "discovery", "event", "decision", "progress", "change", "backfill"})
   require(
     issue is None or any(row["type"] == "issue" and row["issue_id"] == issue for row in rows),
     "unknown issue reference: " + str(issue),
@@ -2035,22 +2121,29 @@ def tracking_context(store, issue):
     for row in rows
     if row["type"] == "change" and (issue is None or row["issue_id"] == issue)
   ]
+  change_ids = {}
+  for item in changes:
+    change_ids.setdefault(item["issue_id"], []).append(item["id"])
+  selected = [row for row in rows if row["type"] == "issue" and (issue is None or row["issue_id"] == issue)]
+  owners = {row["issue_id"] for row in selected}
+  sessions = sessions_by_issue(rows, owners) if owners else {}
+  records = issue_records(rows, owners, ("decision", "progress"))
   issues = []
-  for row in rows:
-    if row["type"] != "issue" or (issue is not None and row["issue_id"] != issue):
-      continue
-    mine = [change["id"] for change in changes if change["issue_id"] == row["issue_id"]]
-    sessions = issue_sessions(rows, row["issue_id"])
-    decision = latest(rows, "decision", row["issue_id"])
-    progress_row = latest(rows, "progress", row["issue_id"])
+  for row in selected:
+    owner = row["issue_id"]
+    mine = change_ids.get(owner, [])
+    source_sessions = list(sessions.get(owner, ()))
+    direct = records.get(owner, {})
+    decision = direct.get("decision", (None,))[-1]
+    progress_row = direct.get("progress", (None,))[-1]
     # 與 list --summary 同一個門檻：已決定、有改動或跨 4 場以上的問題才是 cross 要比對的背景。
-    if issue is None and decision is None and not mine and len(sessions) < 4:
+    if issue is None and decision is None and not mine and len(source_sessions) < 4:
       continue
     issues.append(
       {
-        "id": row["issue_id"],
+        "id": owner,
         "title": row["title"],
-        "source_sessions": sessions,
+        "source_sessions": source_sessions,
         "decision": None if decision is None else decision["action"],
         "progress": None if progress_row is None else progress_row["state"],
         "change_ids": mine,
@@ -2075,7 +2168,7 @@ def issue_index(store, out_dir):
   rows = []
   if os.path.lexists(folder) and os.path.lexists(os.path.join(folder, RECORDS)):
     with locked(store) as (_folder, handle):
-      rows = load_entries(handle)
+      rows = load_entries(handle, kinds={"issue", "decision", "discovery", "event"})
   titles, sessions, since, decided = {}, {}, {}, {}
   for row in rows:
     if row["type"] == "issue":
@@ -2085,9 +2178,9 @@ def issue_index(store, out_dir):
       decided[row["issue_id"]] = row["action"]
       since[row["issue_id"]] = []
     for issue, session in row_issue_sessions(row):
-      bucket = sessions.setdefault(issue, [])
+      bucket = sessions.setdefault(issue, {})
       if session not in bucket:
-        bucket.append(session)
+        bucket[session] = None
         if issue in decided:
           since[issue].append(session)
   out = Path(out_dir).expanduser()
@@ -2102,7 +2195,7 @@ def issue_index(store, out_dir):
     if line["sessions"]:
       model_lines.append(json.dumps(line, ensure_ascii=False))
     machine.append({"id": issue, "title": titles[issue], "decision": decision,
-                    "source_sessions": sessions.get(issue, []), "sessions_since_decision": since.get(issue, [])})
+                    "source_sessions": list(sessions.get(issue, ())), "sessions_since_decision": since.get(issue, [])})
   index_path, sessions_path = out / ISSUE_INDEX, out / ISSUE_SESSIONS
   index_path.write_text("".join(line + "\n" for line in model_lines), encoding="utf-8")
   sessions_path.write_text(json.dumps({"issues": machine}, ensure_ascii=False) + "\n", encoding="utf-8")

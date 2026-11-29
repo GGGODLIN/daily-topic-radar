@@ -1117,6 +1117,61 @@ class NativeClaudeFallbackTest(unittest.TestCase):
         # 第一次試了 cfg_a 撞限後熔斷，第二次直接跳過 cfg_a 只打 cfg_b
         self.assertEqual(calls, [str(cfg_a), str(cfg_b), str(cfg_b)])
 
+    def test_batch_first_versions_handles_merges_glob_recreate_and_corrupt_git(self):
+        repo = self.tmp / 'claude-repo'
+        mem = repo / 'memory'
+        mem.mkdir(parents=True)
+        def git(*args, env=None):
+            e = {**os.environ, **(env or {})}
+            subprocess.run(['git', '-C', str(repo), *args], check=True, env=e, capture_output=True)
+        git('init', '-q', '-b', 'main')
+        git('config', 'user.email', 't@t.t')
+        git('config', 'user.name', 't')
+        e1 = {'GIT_AUTHOR_DATE': '2026-10-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-10-01T00:00:00Z'}
+        e2 = {'GIT_AUTHOR_DATE': '2026-10-02T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-10-02T00:00:00Z'}
+        e3 = {'GIT_AUTHOR_DATE': '2026-10-03T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-10-03T00:00:00Z'}
+        e4 = {'GIT_AUTHOR_DATE': '2026-10-04T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-10-04T00:00:00Z'}
+
+        # c1: add base notes + recreate target + xa.md (for glob pathspec test)
+        (mem / 'orig.md').write_text('body\n' * 10, encoding='utf-8')
+        (mem / 'recreate.md').write_text('v1\n', encoding='utf-8')
+        (mem / 'xa.md').write_text('xa\n', encoding='utf-8')
+        git('add', '.', env=e1)
+        git('commit', '-q', '-m', 'c1', env=e1)
+
+        # Create a real merge commit (must NOT disable batch path!)
+        git('checkout', '-q', '-b', 'side')
+        (mem / 'side.md').write_text('side note\n', encoding='utf-8')
+        git('add', '.', env=e2)
+        git('commit', '-q', '-m', 'c2-side', env=e2)
+        git('checkout', '-q', 'main')
+        git('mv', 'memory/orig.md', 'memory/renamed.md')
+        (mem / 'recreate.md').unlink()
+        git('add', '-A', env=e3)
+        git('commit', '-q', '-m', 'c3-main', env=e3)
+        git('merge', '--no-ff', '-q', '-m', 'merge-side', 'side', env=e3)
+
+        # c4: recreate deleted path + add glob-like filename x[ab].md
+        (mem / 'recreate.md').write_text('completely new unrelated text\n', encoding='utf-8')
+        (mem / 'x[ab].md').write_text('glob literal\n', encoding='utf-8')
+        git('add', '.', env=e4)
+        git('commit', '-q', '-m', 'c4', env=e4)
+
+        paths = ['memory/renamed.md', 'memory/side.md', 'memory/recreate.md', 'memory/x[ab].md']
+        with mock.patch.object(mo, 'CLAUDE_REPO', repo):
+            batch = mo._batch_first_versions(paths)
+            # Batch resolves normal + renamed + merged-branch files despite merge commits.
+            self.assertIn('memory/renamed.md', batch)
+            self.assertIn('memory/side.md', batch)
+            self.assertEqual(batch['memory/renamed.md'], mo.first_version('memory/renamed.md'))
+            self.assertEqual(batch['memory/side.md'], mo.first_version('memory/side.md'))
+            # Glob wildcard & delete-recreate (>1 add) are excluded from batch so caller falls back to --follow.
+            self.assertNotIn('memory/x[ab].md', batch)
+            self.assertNotIn('memory/recreate.md', batch)
+            # Corrupt/non-repo path returns empty dict cleanly (triggering fallback without crashing).
+            with mock.patch.object(mo, 'CLAUDE_REPO', self.tmp / 'nonexistent-repo'):
+                self.assertEqual(mo._batch_first_versions(paths), {})
+
 
 if __name__ == '__main__':
     unittest.main()

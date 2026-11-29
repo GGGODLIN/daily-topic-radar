@@ -639,6 +639,49 @@ class LoadRulesBatchRegressionTest(unittest.TestCase):
       r1["by_id"][first_id]["__mutated__"] = True
       self.assertNotIn("__mutated__", r2["by_id"][first_id])
 
+  def test_streaming_status_preserves_types_empty_state_arg_and_sql_truthy(self):
+    import sqlite3
+    import tempfile
+
+    mod = self._load_module()
+    with tempfile.TemporaryDirectory() as td:
+      st = Path(td) / "state"
+      st.mkdir()
+      conn = mod.connect(st, write=True)
+      with conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(sources)")]
+        row = {
+          "inode": 1, "generation": 1, "path": "/a.jsonl", "name": "a.jsonl", "session_id": "s1",
+          "mtime_ns": 1, "status": "complete", "included": 1, "classification": "human-main",
+          "latest_complete": 1, "limitations": "[]", "excluded_thinking": 0,
+        }
+        vals = [row.get(c, 0 if c in ("device", "size", "file_size", "doc_offset", "mtime_ns", "included", "latest_complete", "excluded_thinking", "prefix_bytes", "generation", "inode") else "") for c in cols]
+        conn.execute(f"INSERT INTO sources ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+        conn.execute(
+          "INSERT INTO segments (inode, generation, line, block, byte_offset, doc_start, doc_end, role, record_type, record_uuid, tool_use_id, tool_name, status, limitations) "
+          "VALUES (1, 1, '12abc', 0, 1.5, 0, 5, 'user', 'text', 'u1', '', '', 'parsed', '[]')"
+        )
+        conn.execute(
+          "INSERT INTO findings (inode, generation, source_line, status, observation, target, independent_recurrence, quote, check_direction, issue_ref, lane) "
+          "VALUES (1, 1, 7, 'unresolved', 'obs', 'tgt', 0, 'legacy-quote', 'dir', 0, 'primary')"
+        )
+      expected = mod.snapshot(conn)
+      conn.close()
+
+      # Streaming status must match in-memory snapshot() byte-for-byte and keep REAL/TEXT values intact.
+      res = subprocess.run([sys.executable, str(AUDIT), "--state", str(st), "status"], capture_output=True, text=True, check=True)
+      parsed = json.loads(res.stdout)
+      self.assertEqual(parsed, expected)
+      self.assertEqual(parsed["segments"][0]["line"], "12abc")
+      self.assertEqual(parsed["segments"][0]["offset"], 1.5)
+      # _sql_truthy treats INTEGER 0 issue_ref as falsy, so report still rebuilds legacy quote reference.
+      rep = subprocess.run([sys.executable, str(AUDIT), "--state", str(st), "report"], capture_output=True, text=True, check=True)
+      self.assertIn("candidate unresolved obs", rep.stdout)
+
+      # --state "" resolves to cwd (Path("") == Path(".")), matching baseline.
+      res_empty = subprocess.run([sys.executable, str(AUDIT), "--state", "", "status", "--summary-only"], cwd=str(st), capture_output=True, text=True, check=True)
+      self.assertEqual(json.loads(res_empty.stdout)["source_counts"]["total"], 1)
+
 
 if __name__ == "__main__":
   unittest.main()

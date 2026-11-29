@@ -25,7 +25,9 @@ import time
 import urllib.parse
 import weakref
 from collections import deque
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 
 # 工程預設，不是容量實測。輸出預留不放進請求本文。
@@ -4372,82 +4374,109 @@ def cmd_run(args):
   print(json.dumps({"command": "run", "fragments": fragments["new"], "concurrency": concurrency}))
   return 0
 
-def snapshot_candidates(connection, statuses=None, include_uncertain=True):
-  candidates = []
-  latest = {}
-  if table_exists(connection, "findings"):
-    columns = table_columns(connection, "findings")
-    issue_col = "findings.issue_ref" if "issue_ref" in columns else "'' AS issue_ref"
-    lane_col = "findings.lane" if "lane" in columns else "'primary' AS lane"
-    status_clause = (
-      f" AND sources.status IN ({', '.join('?' for _ in statuses)})"
-      if statuses else ""
-    )
-    # CROSS JOIN 固定以 findings 主鍵順序做外層掃描並查 sources 覆蓋索引，避免反過來隨機跳讀 7 GB 檔案再建暫存樹排序。
-    query = f"""
-      SELECT findings.id, findings.inode, findings.status, findings.independent_recurrence,
-             findings.target, findings.observation, findings.check_direction, findings.quote,
-             findings.source_line, {issue_col}, sources.session_id, sources.status AS source_status,
-             {lane_col}
-      FROM findings
-      CROSS JOIN sources ON sources.inode = findings.inode AND sources.generation = findings.generation
-      WHERE sources.included = 1{status_clause}
-      ORDER BY findings.id
-    """
-    for row in connection.execute(query, tuple(statuses or ())).fetchall():
-      reference = row[9] or event_ref(row[10], row[8], row[7])
-      latest[(row[1], row[12], reference)] = row
+def _sql_truthy(expr):
+  return (
+    f"CASE typeof({expr}) "
+    f"WHEN 'null' THEN 0 WHEN 'integer' THEN {expr} != 0 "
+    f"WHEN 'real' THEN {expr} != 0.0 ELSE length({expr}) > 0 END"
+  )
+
+
+def latest_candidates(connection, extra_columns="", *, statuses=None, include_uncertain=True, include_source_ref=False):
+  if not table_exists(connection, "findings"):
+    return
+  columns = table_columns(connection, "findings")
+  issue_col = "findings.issue_ref" if "issue_ref" in columns else "''"
+  lane_col = "findings.lane" if "lane" in columns else "'primary'"
+  quote_col = "findings.quote"
+  if not include_source_ref and "issue_ref" in columns:
+    # The count and report only need the quote when rebuilding a legacy reference.
+    quote_col = f"CASE WHEN {_sql_truthy(issue_col)} THEN NULL ELSE findings.quote END"
+  status_clause = (
+    f" AND sources.status IN ({', '.join('?' for _ in statuses)})"
+    if statuses else ""
+  )
+  # CROSS JOIN 固定以 findings 主鍵順序做外層掃描並查 sources 覆蓋索引，避免反過來隨機跳讀 7 GB 檔案再建暫存樹排序。
+  query = f"""
+    SELECT findings.inode, {lane_col} AS lane, {issue_col} AS issue_ref, sources.session_id,
+           findings.source_line, {quote_col} AS quote, findings.status, findings.independent_recurrence
+           {extra_columns}
+    FROM findings
+    CROSS JOIN sources ON sources.inode = findings.inode AND sources.generation = findings.generation
+    WHERE sources.included = 1{status_clause}
+    ORDER BY findings.id
+  """
   kept_statuses = {"unresolved", "uncertain"} if include_uncertain else {"unresolved"}
-  for row in latest.values():
-    keep = row[2] in kept_statuses or (row[2] == "resolved" and row[3])
-    if not keep:
-      continue
-    source_ref = event_ref(row[10], row[8], row[7])
-    candidates.append(
-      {
-        "status": row[2],
-        "observation": row[5],
-        "target": row[4],
-        "independent_recurrence": bool(row[3]),
-        "quote": row[7],
-        "check_direction": row[6],
-        "source_line": row[8],
-        "session_id": row[10],
-        "issue_ref": row[9] or source_ref,
-        "source_ref": source_ref,
-        "source_status": row[11],
-        "lane": row[12],
-      }
-    )
-  return candidates
+  latest = {}
+  cursor = connection.execute(query, tuple(statuses or ()))
+  if not extra_columns:
+    cursor.row_factory = None
+  for row in cursor:
+    reference = row[2] or event_ref(row[3], row[4], row[5])
+    key = row[0], row[1], reference
+    # Keep each key's first position even when a later finding changes whether it is shown.
+    if row[6] in kept_statuses or (row[6] == "resolved" and row[7]):
+      latest[key] = row if extra_columns else True
+    else:
+      latest[key] = None
+  for (_, _, reference), row in latest.items():
+    if row is not None:
+      yield reference, row
+
+
+def iter_snapshot_candidates(connection, statuses=None, include_uncertain=True):
+  columns = ", findings.observation, findings.target, findings.check_direction, sources.status AS source_status"
+  for reference, row in latest_candidates(
+    connection, columns, statuses=statuses, include_uncertain=include_uncertain, include_source_ref=True,
+  ):
+    source_ref = event_ref(row["session_id"], row["source_line"], row["quote"]) if row["issue_ref"] else reference
+    yield {
+      "status": row["status"],
+      "observation": row["observation"],
+      "target": row["target"],
+      "independent_recurrence": bool(row["independent_recurrence"]),
+      "quote": row["quote"],
+      "check_direction": row["check_direction"],
+      "source_line": row["source_line"],
+      "session_id": row["session_id"],
+      "issue_ref": reference,
+      "source_ref": source_ref,
+      "source_status": row["source_status"],
+      "lane": row["lane"],
+    }
+
+
+def snapshot_candidates(connection, statuses=None, include_uncertain=True):
+  return list(iter_snapshot_candidates(connection, statuses, include_uncertain))
+
+
+def iter_snapshot_sources(connection):
+  if not table_exists(connection, "sources"):
+    return
+  query = """
+    SELECT name, path, generation, file_size, doc_offset, included,
+           classification, status, latest_complete, limitations, excluded_thinking
+    FROM sources
+    ORDER BY path
+  """
+  for row in connection.execute(query):
+    yield {
+      "name": row["name"],
+      "path": row["path"],
+      "generation": row["generation"],
+      "source_size": row["file_size"],
+      "doc_offset": row["doc_offset"],
+      "included": bool(row["included"]),
+      "classification": row["classification"],
+      "status": row["status"],
+      "latest_complete": bool(row["latest_complete"]),
+      "limitations": json.loads(row["limitations"] or "[]"),
+      "excluded_thinking": row["excluded_thinking"],
+    }
 
 
 def snapshot_sources(connection):
-  sources = []
-  if table_exists(connection, "sources"):
-    query = """
-      SELECT name, path, generation, file_size, doc_offset, included,
-             classification, status, latest_complete, limitations, excluded_thinking
-      FROM sources
-      ORDER BY path
-    """
-    for row in connection.execute(query):
-      sources.append(
-        {
-          "name": row["name"],
-          "path": row['path'],
-          "generation": row['generation'],
-          "source_size": row["file_size"],
-          "doc_offset": row["doc_offset"],
-          "included": bool(row["included"]),
-          "classification": row["classification"],
-          "status": row["status"],
-          "latest_complete": bool(row["latest_complete"]),
-          "limitations": json.loads(row["limitations"] or "[]"),
-          "excluded_thinking": row["excluded_thinking"],
-        }
-      )
-  return sources
+  return list(iter_snapshot_sources(connection))
 
 
 def snapshot_summary(connection):
@@ -4464,72 +4493,104 @@ def snapshot_summary(connection):
       by_status[row["status"] or ""] = n
   return {
     "source_counts": {"total": total, "included": included, "by_status": by_status},
-    "candidate_count": len(snapshot_candidates(connection)),
+    "candidate_count": sum(1 for _ in latest_candidates(connection)),
   }
+
+
+def iter_snapshot_segments(connection):
+  if not table_exists(connection, "segments"):
+    return
+  query = """
+    SELECT sources.name, segments.line, segments.block, segments.byte_offset,
+           segments.doc_start, segments.doc_end, segments.role, segments.record_type,
+           segments.record_uuid, segments.tool_use_id, segments.tool_name,
+           segments.status, segments.limitations
+    FROM segments
+    JOIN sources ON sources.inode = segments.inode
+    ORDER BY segments.id
+  """
+  cursor = connection.execute(query)
+  cursor.row_factory = None
+  for (name, line, block, offset, doc_start, doc_end, role, record_type, record_uuid,
+       tool_use_id, tool_name, status, limitations) in cursor:
+    yield {
+      "name": name,
+      "line": line,
+      "block": block,
+      "offset": offset,
+      "doc_start": doc_start,
+      "doc_end": doc_end,
+      "role": role,
+      "record_type": record_type,
+      "record_uuid": record_uuid,
+      "tool_use_id": tool_use_id,
+      "tool_name": tool_name,
+      "status": status,
+      "limitations": json.loads(limitations) if limitations and limitations != "[]" else [],
+    }
+
+
+def iter_snapshot_replies(connection):
+  if not table_exists(connection, "model_replies"):
+    return
+  query = """
+    SELECT model_replies.*, sources.name, sources.session_id
+    FROM model_replies
+    JOIN sources ON sources.inode = model_replies.inode AND sources.generation = model_replies.generation
+    WHERE sources.included = 1
+    ORDER BY sources.path, model_replies.doc_start
+  """
+  for row in connection.execute(query):
+    reply = dict(row)
+    limitations = reply["limitations"]
+    reply["limitations"] = [] if limitations == "[]" else json.loads(limitations)
+    yield reply
+
+
+def snapshot_fields(connection):
+  hints = connection.execute("SELECT COUNT(*) FROM hints").fetchone()[0] if table_exists(connection, "hints") else 0
+  yield "hints", hints
+  yield "sources", iter_snapshot_sources(connection)
+  yield "candidates", iter_snapshot_candidates(connection)
+  yield "segments", iter_snapshot_segments(connection)
+  yield "retained_replies", iter_snapshot_replies(connection)
+  yield "rules", rules_snapshot(connection)
+  batch = history_snapshot(connection)
+  if batch is not None:
+    yield "history_batch", batch
 
 
 def snapshot(connection):
-  hints = connection.execute("SELECT COUNT(*) FROM hints").fetchone()[0] if table_exists(connection, "hints") else 0
-  sources = snapshot_sources(connection)
-  candidates = snapshot_candidates(connection)
-  segments = []
-  if table_exists(connection, "segments"):
-    query = """
-      SELECT segments.*, sources.name
-      FROM segments
-      JOIN sources ON sources.inode = segments.inode
-      ORDER BY segments.id
-    """
-    for row in connection.execute(query):
-      segments.append(
-        {
-          "name": row["name"],
-          "line": row["line"],
-          "block": row["block"],
-          "offset": row["byte_offset"],
-          "doc_start": row["doc_start"],
-          "doc_end": row["doc_end"],
-          "role": row["role"],
-          "record_type": row["record_type"],
-          "record_uuid": row['record_uuid'],
-          "tool_use_id": row["tool_use_id"],
-          "tool_name": row["tool_name"],
-          "status": row["status"],
-          "limitations": json.loads(row["limitations"] or "[]"),
-        }
-      )
-  replies = []
-  if table_exists(connection, "model_replies"):
-    query = """
-      SELECT model_replies.*, sources.name, sources.session_id
-      FROM model_replies
-      JOIN sources ON sources.inode = model_replies.inode AND sources.generation = model_replies.generation
-      WHERE sources.included = 1
-      ORDER BY sources.path, model_replies.doc_start
-    """
-    for row in connection.execute(query):
-      reply = dict(row)
-      reply["limitations"] = json.loads(reply["limitations"])
-      replies.append(reply)
-  data = {
-    "hints": hints,
-    "sources": sources,
-    "candidates": candidates,
-    "segments": segments,
-    "retained_replies": replies,
-    "rules": rules_snapshot(connection),
-  }
-  batch = history_snapshot(connection)
-  if batch is not None:
-    data["history_batch"] = batch
-  return data
+  return {key: list(value) if isinstance(value, Iterator) else value for key, value in snapshot_fields(connection)}
+
+
+def write_snapshot(connection, output):
+  # Encode bounded batches with the standard encoder, keeping json.dumps' spacing and key order.
+  write = output.write
+  write("{")
+  field_separator = ""
+  for key, value in snapshot_fields(connection):
+    write(f'{field_separator}"{key}": ')
+    field_separator = ", "
+    if isinstance(value, Iterator):
+      write("[")
+      row_separator = ""
+      batch_size = 32 if key == "retained_replies" else 256
+      while batch := list(islice(value, batch_size)):
+        write(row_separator)
+        write(json.dumps(batch, ensure_ascii=False)[1:-1])
+        row_separator = ", "
+      write("]")
+    else:
+      write(json.dumps(value, ensure_ascii=False))
+  write("}\n")
 
 
 def empty_rules():
   return {"last_seen": [], "weekly_segments": [], "sessions": [], "tags": []}
 
 
-def rules_snapshot(connection):
+def rules_snapshot(connection, *, report_only=False):
   rules = empty_rules()
   if table_exists(connection, "rule_sessions"):
     query = """
@@ -4560,9 +4621,13 @@ def rules_snapshot(connection):
       ORDER BY rule_coverage.week
     """
     rules["weekly_segments"] = [{"week": row["week"], "segments": row["segments"]} for row in connection.execute(query)]
+  if report_only:
+    return rules
   if table_exists(connection, "rule_tags"):
     query = """
-      SELECT rule_tags.*
+      SELECT rule_tags.rule_id, rule_tags.rule_path, rule_tags.rule_heading, rule_tags.verdict,
+             rule_tags.source_line, rule_tags.source_ref, rule_tags.quote,
+             rule_tags.conversation_time, rule_tags.commit_sha
       FROM rule_tags
       JOIN sources ON sources.inode = rule_tags.inode AND sources.generation = rule_tags.generation
       WHERE sources.included = 1
@@ -4583,7 +4648,10 @@ def rules_snapshot(connection):
         }
       )
   if table_exists(connection, "rule_last_seen"):
-    query = "SELECT * FROM rule_last_seen ORDER BY conversation_time, rule_id"
+    query = (
+      "SELECT rule_id, rule_path, rule_heading, conversation_time, commit_sha, verdict "
+      "FROM rule_last_seen ORDER BY conversation_time, rule_id"
+    )
     rules["last_seen"] = [
       {
         "rule": row["rule_id"],
@@ -4625,9 +4693,34 @@ def cmd_status(args):
   if connection is None:
     print(json.dumps({"hints": 0, "sources": [], "candidates": [], "segments": [], "retained_replies": [], "rules": empty_rules()}))
     return 0
-  print(json.dumps(snapshot(connection), ensure_ascii=False))
-  connection.close()
+  try:
+    write_snapshot(connection, sys.stdout)
+  finally:
+    connection.close()
   return 0
+
+
+def report_reply_counts(connection):
+  if connection is None or not table_exists(connection, "model_replies"):
+    return 0, 0
+  return connection.execute("""
+    SELECT COUNT(*) FILTER (WHERE model_replies.status COLLATE BINARY = 'parsed'),
+           COUNT(*) FILTER (WHERE model_replies.status COLLATE BINARY = 'review')
+    FROM model_replies
+    JOIN sources ON sources.inode = model_replies.inode AND sources.generation = model_replies.generation
+    WHERE sources.included = 1
+  """).fetchone()
+
+
+def iter_report_sources(connection):
+  if not table_exists(connection, "sources"):
+    return
+  yield from connection.execute("""
+    SELECT name, status, included, classification, latest_complete, limitations, excluded_thinking
+    FROM sources
+    WHERE status COLLATE BINARY IS NOT 'deferred'
+    ORDER BY path
+  """)
 
 
 def cmd_report(args):
@@ -4639,40 +4732,41 @@ def cmd_report(args):
   )
   print("本機尚無圖片遮敏能力，原始圖片不外送；含圖來源明列未分析／partial。")
   connection = read_connection(args)
-  data = {"hints": 0, "sources": [], "candidates": [], "rules": empty_rules()} if connection is None else snapshot(connection)
-  if connection is not None:
-    connection.close()
-  replies = data.get("retained_replies", [])
-  parsed = sum(reply["status"] == "parsed" for reply in replies)
-  review = sum(reply["status"] == "review" for reply in replies)
-  print(f"retained-replies parsed={parsed} review={review}")
-  print("完整回覆已保留；review 是待整理，不是沒有摩擦，也不計入規則零使用覆蓋。")
-  batch = data.get("history_batch")
-  if batch is not None:
-    print(
-      f"history-batch days={batch['days']} since={batch['since']} until={batch['until']} "
-      f"status={batch['status']} total={batch['total']} complete={batch['complete']} "
-      f"partial={batch['partial']} failed={batch['failed']} missing={batch['missing']} "
-      f"remaining={batch['remaining']} deferred={batch['deferred']} uncertain_time={batch['uncertain_time']}"
-    )
-    print("批次在 review 停點不自動擴窗；部分分析與時間不明的來源仍須列入 review，不能當完整覆蓋。")
-  for row in data["sources"]:
-    if row["status"] == "deferred":
-      continue
-    print(
-      f"{row['name']} status={row['status']} included={row['included']} "
-      f"classification={row['classification']} latest_complete={row['latest_complete']} "
-      f"limitations={','.join(row['limitations']) or '-'} thinking={row['excluded_thinking']}"
-    )
-  for item in data["candidates"]:
-    print(f"candidate {item['status']} {item['observation']}")
+  try:
+    parsed, review = report_reply_counts(connection)
+    print(f"retained-replies parsed={parsed} review={review}")
+    print("完整回覆已保留；review 是待整理，不是沒有摩擦，也不計入規則零使用覆蓋。")
+    batch = history_snapshot(connection) if connection is not None else None
+    if batch is not None:
+      print(
+        f"history-batch days={batch['days']} since={batch['since']} until={batch['until']} "
+        f"status={batch['status']} total={batch['total']} complete={batch['complete']} "
+        f"partial={batch['partial']} failed={batch['failed']} missing={batch['missing']} "
+        f"remaining={batch['remaining']} deferred={batch['deferred']} uncertain_time={batch['uncertain_time']}"
+      )
+      print("批次在 review 停點不自動擴窗；部分分析與時間不明的來源仍須列入 review，不能當完整覆蓋。")
+    sources = iter_report_sources(connection) if connection is not None else ()
+    for row in sources:
+      limitations = json.loads(row["limitations"] or "[]")
+      print(
+        f"{row['name']} status={row['status']} included={bool(row['included'])} "
+        f"classification={row['classification']} latest_complete={bool(row['latest_complete'])} "
+        f"limitations={','.join(limitations) or '-'} thinking={row['excluded_thinking']}"
+      )
+    candidates = latest_candidates(connection, ", findings.observation") if connection is not None else ()
+    for _, row in candidates:
+      print(f"candidate {row['status']} {row['observation']}")
+    rules = rules_snapshot(connection, report_only=True) if connection is not None else empty_rules()
+  finally:
+    if connection is not None:
+      connection.close()
   print(
     "規則標記覆蓋：週別是對話時間（session 最早 timestamp）的 ISO 週（UTC），只算模型呼叫成功且格式通過的段；"
     "commit 是該對話時間前最新的規則 commit，屬最佳候選，不宣稱確定生效版。"
   )
-  for item in data["rules"]["weekly_segments"]:
+  for item in rules["weekly_segments"]:
     print(f"rules-week {item['week']} segments={item['segments']}")
-  for item in data["rules"]["sessions"]:
+  for item in rules["sessions"]:
     print(
       f"rules-session {item['name']} commit={item['commit'] or '-'} "
       f"conversation_time={item['conversation_time'] or '-'} unavailable={item['unavailable'] or '-'}"
