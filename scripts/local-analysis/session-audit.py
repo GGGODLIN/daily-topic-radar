@@ -156,8 +156,8 @@ PROSE_KEY_UUID_RE = re.compile(
   r"(?i)(?<![A-Za-z0-9_])((?:api[ _-]?)?key(?:\s*[:=]\s*|\s+))"
   r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9A-Za-z-])"
 )
-AUTHORIZATION_RE = re.compile(r"(?im)\bAuthorization\s*:\s*[^\r\n]+")
-COOKIE_RE = re.compile(r"(?im)\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]+")
+AUTHORIZATION_RE = re.compile(r"(?im)\bAuthorization\s*:(?!\s*\[REDACTED\])\s*[^\r\n]+")
+COOKIE_RE = re.compile(r"(?im)\b(?:Cookie|Set-Cookie)\s*:(?!\s*\[REDACTED\])\s*[^\r\n]+")
 URI_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@/\s]+)@")
 # JWS/JWT header 為 Base64URL 編碼的 JSON 物件 `{...}`（如 `{"` -> `eyJ`、`{ "` -> `eyAi`、`{\n` -> `ew`），要求首段具此結構以避免誤遮 Python/Java 點分測試與類別名。
 JWT_RE = re.compile(
@@ -1681,10 +1681,10 @@ def finding_failure(item, chunk_text):
   for entry in evidence:
     if not isinstance(entry, dict):
       return "missing-required"
-    quote = entry.get("quote")
-    if not isinstance(quote, str) or not quote or not isinstance(entry.get("source_line"), int):
+    quote, source_line = entry.get("quote"), entry.get("source_line")
+    if not isinstance(quote, str) or not quote or isinstance(source_line, bool) or not isinstance(source_line, int):
       return "missing-required"
-    if not quote_on_line(chunk_text, entry["source_line"], quote):
+    if not quote_on_line(chunk_text, source_line, quote):
       return "quote-not-in-snapshot"
   return None
 
@@ -1731,8 +1731,16 @@ def parse_analysis(content, chunk_text):
   return obj, failures
 
 
+# 正文也可能引用 [line=…]，只有逐字稿產生的完整標頭才是區塊邊界。
+TRANSCRIPT_HEADER_RE = re.compile(
+  r"^\[line=(\d+) block=\d+ offset=\d+ role=[^\n]*? type=[^\n]*? uuid=[^\n]*? "
+  r"tool=([^\n]*?) tool_use_id=[^\n]*? is_error=(?:true|false)\]\n",
+  re.MULTILINE,
+)
+
+
 def quote_on_line(text, source_line, quote):
-  matches = list(re.finditer(r"\[line=(\d+)\b", text))
+  matches = list(TRANSCRIPT_HEADER_RE.finditer(text))
   if not matches:
     return False
   for index, match in enumerate(matches):
@@ -1745,7 +1753,7 @@ def quote_on_line(text, source_line, quote):
 
 
 def quote_only_in_tool_use(text, source_line, quote):
-  matches = list(re.finditer(r"\[line=(\d+)\b[^\n]*?\btool=([^\s\]]+)[^\n]*\]\n", text))
+  matches = list(TRANSCRIPT_HEADER_RE.finditer(text))
   if not matches:
     return False
   saw_tool_hit = False
@@ -2267,6 +2275,26 @@ def instruction_budget():
   prefix = "continuity:\n" + ("x" * CONTINUITY_RESERVE) + "\n\n<transcript>\n\n</transcript>"
   reserve = len(SYSTEM_PROMPT.encode()) + len(prefix.encode()) + OUTPUT_RESERVE
   return max(1000, REQUEST_UTF8_BUDGET - reserve)
+
+
+def fragment_window(doc_bytes, cursor, limit):
+  # 舊版本可能把游標留在多位元組字元的中間。
+  while cursor > 0 and doc_bytes[cursor] & 0xC0 == 0x80:
+    cursor -= 1
+  stop = min(cursor + instruction_budget(), limit)
+  end = stop
+  while cursor < end < len(doc_bytes) and doc_bytes[end] & 0xC0 == 0x80:
+    end -= 1
+  if end == cursor:
+    # 預算若裝不下一個字，仍須送出一個完整字元才能推進游標。
+    end = stop
+    while end < limit and doc_bytes[end] & 0xC0 == 0x80:
+      end += 1
+  if stop < limit:
+    newline = doc_bytes.rfind(b"\n", cursor, end)
+    if newline >= cursor + (stop - cursor) // 2:
+      end = newline + 1
+  return cursor, doc_bytes[cursor:end]
 
 
 def request_payload(model, continuity, chunk, images, rules_block=None):
@@ -3222,18 +3250,7 @@ def analyze_one(connection, row, raw, url, key, model, fragments, deadline, frag
       mark(connection, row["inode"], "missing" if unchanged is None else "pending", False, {"missing" if unchanged is None else "source-changed-during-analysis"}, thinking)
       connection.commit()
       return produced
-    window = doc_bytes[cursor : min(cursor + instruction_budget(), limit)]
-    # 切在 UTF-8 邊界，並盡量沿換行，避免把一個字切開。
-    end = len(window)
-    while end > 0 and end < len(window) and window[end] & 0xC0 == 0x80:
-      end -= 1
-    # 整段塞得進預算就不要在標題後面的換行切開，否則 quote 留在沒送出的半段。
-    if cursor + instruction_budget() < limit:
-      newline = window.rfind(b"\n")
-      if newline >= len(window) // 2:
-        end = newline + 1
-    if end <= 0:
-      end = len(window)
+    cursor, window = fragment_window(doc_bytes, cursor, limit)
     inherited = b""
     for part in parts:
       if part["doc_start"] < cursor < part["doc_end"]:
@@ -3241,7 +3258,7 @@ def analyze_one(connection, row, raw, url, key, model, fragments, deadline, frag
         if header_end > part["doc_start"]:
           inherited = doc_bytes[part["doc_start"] : header_end + 1]
         break
-    attempt = (inherited + window[:end]).decode("utf-8", "replace")
+    attempt = (inherited + window).decode("utf-8")
     accepted = None
     accepted_source = 0
     used_images = []
@@ -3454,16 +3471,7 @@ def analyze_shadow_one(connection, row, raw, shadow_lane, model, fragments, dead
       upsert_shadow_cursor(connection, row["inode"], generation, shadow_lane, cursor, continuity[:CONTINUITY_RESERVE], "pending")
       connection.commit()
       return produced
-    window = doc_bytes[cursor : min(cursor + instruction_budget(), limit)]
-    end = len(window)
-    while end > 0 and end < len(window) and window[end] & 0xC0 == 0x80:
-      end -= 1
-    if cursor + instruction_budget() < limit:
-      newline = window.rfind(b"\n")
-      if newline >= len(window) // 2:
-        end = newline + 1
-    if end <= 0:
-      end = len(window)
+    cursor, window = fragment_window(doc_bytes, cursor, limit)
     inherited = b""
     for part in parts:
       if part["doc_start"] < cursor < part["doc_end"]:
@@ -3471,7 +3479,7 @@ def analyze_shadow_one(connection, row, raw, shadow_lane, model, fragments, dead
         if header_end > part["doc_start"]:
           inherited = doc_bytes[part["doc_start"] : header_end + 1]
         break
-    attempt = (inherited + window[:end]).decode("utf-8", "replace")
+    attempt = (inherited + window).decode("utf-8")
     accepted = None
     accepted_source = 0
     used_images = []

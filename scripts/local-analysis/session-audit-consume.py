@@ -483,6 +483,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     has_shadow, shadow_map = load_shadow_status_map(cur)
     f_cols = table_columns(cur, "findings")
     lane_expr = "COALESCE(NULLIF(f.lane, ''), 'primary')" if "lane" in f_cols else "'primary'"
+    latest_lane_clause = (
+      f"AND COALESCE(NULLIF(latest.lane, ''), 'primary') = {lane_expr}" if "lane" in f_cols else ""
+    )
+    iref_expr = "COALESCE(NULLIF(f.issue_ref, ''), f.inode || ':' || f.source_line)"
+    latest_recurrence_expr = "latest.independent_recurrence" if "independent_recurrence" in f_cols else "0"
 
     f_params = []
     after_f_clause = ""
@@ -491,11 +496,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
       f_params.append(args.after_finding_id)
     f_params.append(since_mtime)
 
+    # A consumed or out-of-slice update can still determine the issue's current status.
     raw_f_rows = cur.execute(
       f"""
       SELECT f.id, s.path, s.classification, f.source_line, f.target,
              f.observation, f.check_direction, f.quote,
-             COALESCE(NULLIF(f.issue_ref, ''), f.inode || ':' || f.source_line) AS iref,
+             {iref_expr} AS iref,
              f.inode, f.generation, {lane_expr} AS lane, s.mtime
       FROM findings f
       JOIN sources s ON s.inode = f.inode AND s.generation = f.generation
@@ -505,6 +511,15 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         AND f.consumed_at IS NULL
         {after_f_clause}
         AND s.mtime >= ?
+        AND NOT (
+          SELECT latest.status IS 'resolved' AND {latest_recurrence_expr} IS 0
+          FROM findings latest
+          WHERE latest.inode = f.inode AND latest.generation = f.generation
+            AND COALESCE(NULLIF(latest.issue_ref, ''), latest.inode || ':' || latest.source_line) = {iref_expr}
+            {latest_lane_clause}
+          ORDER BY latest.id DESC
+          LIMIT 1
+        )
       ORDER BY f.id ASC
       """,
       tuple(f_params),
@@ -731,13 +746,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def sanitize_source_key(raw_key: str, fallback_idx: int, date_str: str) -> str:
-  cleaned = (raw_key or "").strip().lower()
-  if not cleaned.startswith("session-audit-consume:"):
-    cleaned = f"session-audit-consume:{cleaned}" if cleaned else f"session-audit-consume:{date_str}-{fallback_idx}"
-  cleaned = re.sub(r"[^a-z0-9:._-]+", "-", cleaned).strip("-._:")
-  if not re.match(r"^[a-z0-9]", cleaned):
-    cleaned = f"s-{cleaned}"
-  return cleaned[:128]
+  prefix = "session-audit-consume:"
+  suffix = (raw_key or "").strip().lower().removeprefix(prefix)
+  suffix = re.sub(r"[^a-z0-9:._-]+", "-", suffix)[:128 - len(prefix)].rstrip("-._:")
+  if not suffix:
+    suffix = f"{date_str}-{fallback_idx}"
+  return prefix + suffix
 
 
 def extract_findings_from_report(report_path: str) -> list:

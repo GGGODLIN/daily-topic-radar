@@ -14,6 +14,7 @@ import yaml
 from social_info.db import Database
 from social_info.fetchers.base import Item
 from social_info.observation_pool import ObservationPool
+from social_info.url_utils import canonical_url
 from social_info.vendor import new_term_radar_terms as terms
 
 _HF_NOISE = re.compile(
@@ -359,12 +360,13 @@ def merge_leads_by_url(leads: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_url: dict[str, dict[str, Any]] = {}
     for lead in leads:
         url = ((lead.get("evidence") or [{}])[0]).get("url") or ""
-        prior = by_url.get(url) if url else None
+        key = canonical_url(url)
+        prior = by_url.get(key) if key else None
         if prior is None:
             row = {**lead, "evidence": list(lead.get("evidence") or [])}
             merged.append(row)
-            if url:
-                by_url[url] = row
+            if key:
+                by_url[key] = row
             continue
         prior.setdefault("aliases", []).append(lead["term"])
         prior["sources"] = sorted(set(prior["sources"]) | set(lead.get("sources") or []))

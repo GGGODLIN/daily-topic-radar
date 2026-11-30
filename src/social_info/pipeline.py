@@ -372,10 +372,10 @@ def resolve_stale_and_empty(
         elif row["net_new"] == 0:
             stale[row["source"]] = SourceStat(row["source"], fetched)
     for r in results:
-        if not r.ok:
-            continue
         stale.pop(r.source_id, None)
         empty.pop(r.source_id, None)
+        if not r.ok:
+            continue
         if r.items_count() == 0:
             empty[r.source_id] = SourceStat(r.source_id, 0)
         elif r.net_new == 0:

@@ -295,6 +295,9 @@ def page_line_parts(line, line_bytes, cur_bytes, cur_lines):
       yield None, 0
     yield line, line_bytes
     return
+  if cur_lines >= MAX_PAGE_LINES:
+    yield None, 0
+    cur_bytes = 0
   start = 0
   while start < len(line):
     budget = MAX_PAGE_BYTES - cur_bytes
@@ -1956,17 +1959,25 @@ def strict_match(event, quotes):
   return any(q in text for text in canonical_strings(event["text"]) for q in quotes)
 
 
-def loose_span(event, quotes):
-  """The exact source text a quote names once markdown markers and whitespace are ignored, if it occurs once."""
-  targets = [t for t in (FORMAT_NOISE.sub("", q) for q in quotes) if len(t) >= LOOSE_MIN_CHARS]
+def loose_spans(event, quotes):
+  """Yield up to two matches from the first canonical view that contains one."""
+  targets = {t for t in (FORMAT_NOISE.sub("", q) for q in quotes) if len(t) >= LOOSE_MIN_CHARS}
+  if not targets:
+    return
   for text in canonical_strings(event["text"]):
     kept = [i for i, ch in enumerate(text) if not FORMAT_NOISE.match(ch)]
     squeezed = "".join(text[i] for i in kept)
+    found = False
     for target in targets:
       start = squeezed.find(target)
-      if start >= 0 and squeezed.find(target, start + 1) < 0:
-        return text[kept[start]:kept[start + len(target) - 1] + 1]
-  return None
+      while start >= 0:
+        yield text[kept[start]:kept[start + len(target) - 1] + 1]
+        if found:
+          return
+        found = True
+        start = squeezed.find(target, start + 1)
+    if found:
+      return
 
 
 def only(rows):
@@ -1976,9 +1987,9 @@ def only(rows):
 def correct_quote(events, source_line, quotes):
   """A cited quote's single unambiguous home; None leaves the decision to a model."""
   near = lambda e: abs(e["source_line"] - source_line) <= NEAR_LINES
-  cited = [(e, span) for e in events if e["source_line"] == source_line for span in [loose_span(e, quotes)] if span]
+  cited = list(islice(((e, span) for e in events if e["source_line"] == source_line for span in loose_spans(e, quotes)), 2))
   if cited:
-    return "format-same-line", cited[0]
+    return ("format-same-line", cited[0]) if len(cited) == 1 else (None, None)
   if len(FORMAT_NOISE.sub("", quotes[0])) < LOOSE_MIN_CHARS:
     return None, None
   exact = [(e, None) for e in events if strict_match(e, quotes)]
@@ -1988,9 +1999,9 @@ def correct_quote(events, source_line, quotes):
   for rule, rows in (("unique-line", within if only(exact) else []), ("nearest-line", [r for r in exact if near(r[0])])):
     if only(rows):
       return rule, only(rows)
-  loose = [(e, span) for e in events if near(e) for span in [loose_span(e, quotes)] if span]
-  if only(loose):
-    return "format-nearest-line", only(loose)
+  loose = list(islice(((e, span) for e in events if near(e) for span in loose_spans(e, quotes)), 2))
+  if len(loose) == 1:
+    return "format-nearest-line", loose[0]
   return None, None
 
 
@@ -2012,6 +2023,8 @@ def normalize_evidence(evidence, item, canonical):
   rule, found = correct_quote(canonical[session], source_line, quotes)
   require(rule is not None, f"{QUOTE_MISS} (source_line={source_line}, quote={quote!r})")
   event, span = found
+  if rule == "format-same-line" and "event_time" in evidence:
+    require(moment(evidence["event_time"]) == moment(event["event_time"]), "event_time differs from source")
   # The original report keeps the agent's text; only the validated copy is corrected, and says so.
   return {**evidence, "session": session, "source_line": event["source_line"], "quote": span or quote,
           "event_time": event["event_time"], "scope": event["scope"],

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 import feedparser
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 from social_info._time import struct_time_to_utc, utcnow
 from social_info.config import SourceConfig
@@ -73,6 +73,8 @@ def _drop_rss_footer(soup: BeautifulSoup) -> None:
 
 
 def _render_html(node, parts: list[str], code_blocks: list[str]) -> None:
+    if isinstance(node, Comment):
+        return
     if isinstance(node, NavigableString):
         parts.append(str(node))
         return
