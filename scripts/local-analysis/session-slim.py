@@ -42,14 +42,13 @@ def has_image(value):
 def slim_line(line):
   body = line.rstrip(b"\n")
   tail = line[len(body):]
-  if b'"api-request' in body[:200]:
+  if b'"api-request' in body:
     try:
-      kind = str(json.loads(body).get("type", ""))
+      record = json.loads(body)
     except ValueError:
       return line
-    if kind.startswith("api-request") and len(body) > len(REPLAY_STUB):
-      return REPLAY_STUB + tail
-    return line
+    if isinstance(record, dict) and str(record.get("type", "")).startswith("api-request"):
+      return REPLAY_STUB + tail if len(body) > len(REPLAY_STUB) else line
   at = body.find(KEY)
   if at < 0:
     return line

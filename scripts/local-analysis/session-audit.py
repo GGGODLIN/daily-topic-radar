@@ -115,7 +115,7 @@ ZERO_USE_HEADING = "## 🪦 零使用規則候選"
 ZERO_USE_NOTE = "連續 4 個有覆蓋的週沒遇到場合；觀察範圍內未見場合的候選，不是已證明的死碼"
 ZERO_USE_TEXT_LIMIT = 120
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 # Python json 的物件必須以 " 或 } 接續，陣列以值或 ] 接續；空白只認 JSON 的四種。
 JSON_START_RE = re.compile(r"\{(?=[ \t\n\r]*[\"}])|\[(?=[ \t\n\r]*[\[{\"\-0-9tfnNI\]])")
@@ -144,9 +144,10 @@ TOKEN_RE = re.compile(
 # 是不是金鑰由 _generic_sk_key 再看尾段有沒有亂碼狀的長段，一般連字詞（`super-resolution-v2026`）過不了。
 GENERIC_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9_./-])sk-[a-z][a-z0-9]{2,}-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_/-])")
 JSON_SECRET_RE = re.compile(
-  r"(?i)(([\"'])([A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|active[_-]?key|management[_-]?key|token|secret"
+  r"(?i)(([\"'])([A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|active[_-]?key|access[_.-]+key|management[_-]?key|token|secret"
   r"|private[_-]?key|privatekey|vapid[_-]?private|cookie|authorization"
-  r"|初始密碼|預設密碼|臨時密碼|登入密碼|密碼|口令|金鑰|密鑰|私鑰)[A-Za-z0-9_.-]*)\2\s*:\s*)([\"'])([^\"']*)([\"'])"
+  r"|初始密碼|預設密碼|臨時密碼|登入密碼|密碼|口令|金鑰|密鑰|私鑰)[A-Za-z0-9_.-]*"
+  r"|[A-Za-z0-9_.-]*[A-Za-z0-9][_.-]+(?:pass|pwd))\2\s*:\s*)([\"'])([^\"']*)([\"'])"
 )
 # Magpie providers.json 等設定把憑證欄位命名為裸 key；只遮無空白／冒號／斜線且英數混合的長值，保留一般識別字與 v2:... 快取鍵。
 BARE_KEY_SECRET_RE = re.compile(r"(?i)([\"']key[\"']\s*:\s*)([\"'])([^\"'\r\n]+)([\"'])")
@@ -346,7 +347,7 @@ SENSITIVE_SUFFIXES = (
 SENSITIVE_BARE_KEYS = frozenset(SENSITIVE_SUFFIXES) - {"PASS", "PWD"}
 SENSITIVE_KEY_ENDINGS = tuple(f"_{suffix}" for suffix in SENSITIVE_SUFFIXES) + ("_TOKENS",)
 # 前置篩選一律用 re.I 正則直接掃原字串，不建整份文件小寫複本（免多佔一份全文記憶體並對齊 regex Unicode 大小寫語意）。
-_JSON_SECRET_HINT_RE = re.compile(rf"pass|key|token|secret|private|cookie|authorization|{CJK_SECRET_NAMES}", re.I)
+_JSON_SECRET_HINT_RE = re.compile(rf"pass|pwd|key|token|secret|private|cookie|authorization|{CJK_SECRET_NAMES}", re.I)
 _BARE_KEY_HINT_RE = re.compile(r"[\"']key", re.I)
 _AUTHORIZATION_HINT_RE = re.compile(r"authorization", re.I)
 _COOKIE_HINT_RE = re.compile(r"cookie", re.I)
@@ -707,7 +708,7 @@ def non_literal_assignment_value(raw_val, sep="", following="", *, following_pos
 # 偵測比遮罩嚴：遮罩寧可多遮，偵測要少誤報。只認 env 檔寫法（大寫名、等號、帶前綴的憑證字尾），
 # 「token: 說明文字」「PASS: 測試名」這類冒號寫法在歷史資料裡幾乎都是誤報（2026-10-08 量到 1347 行、106 個 session）。
 ENV_SECRET_RE = re.compile(
-  r"(?m)(?<![A-Za-z0-9_])([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:PASS|PWD|PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY|VAPID_PRIVATE|MANAGEMENT_KEY|BEARER_TOKEN_BEDROCK))"
+  r"(?m)(?<![A-Za-z0-9_])([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:PASS|PWD|PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACTIVE_KEY|ACCESS_KEY|PRIVATE_KEY|VAPID_PRIVATE|MANAGEMENT_KEY|BEARER_TOKEN_BEDROCK))"
   r"\s*=\s*[\"']?([^\s\"'`]+)"
 )
 
@@ -1988,9 +1989,19 @@ def build_document(raw, metadata_only=False, time_window=None, window_info=None,
         for key in ("stdout", "stderr", "text", "command")
         if isinstance(attachment.get(key), str)
       ]
-      if attachment.get("type") == "queued_command" and isinstance(attachment.get("prompt"), str):
+      prompt = attachment.get("prompt")
+      queued = attachment.get("type") == "queued_command"
+      if queued and isinstance(prompt, list):
+        texts = [
+          block["text"] for block in prompt
+          if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        if len(texts) != len(prompt):
+          limits.add("unreadable-attachment")
+        prompt = "\n".join(texts) if texts else None
+      if queued and isinstance(prompt, str):
         # agent 忙時使用者先打好的訊息，送達時只存成附件；跳過它就漏掉使用者原話。
-        consume_block(attachment["prompt"], number, 0, offset, end, parts, images, limits, {**ctx, "role": "user-queued"})
+        consume_block(prompt, number, 0, offset, end, parts, images, limits, {**ctx, "role": "user-queued"})
       elif blobs:
         consume_block("\n".join(blobs), number, 0, offset, end, parts, images, limits, ctx)
       elif attachment.get("type") not in METADATA_ATTACHMENTS:
@@ -2492,14 +2503,24 @@ def rules_commit(repo, moment):
   return sha, None
 
 
+def next_fence(line, fence):
+  match = FENCE_RE.match(line)
+  if match:
+    marker, rest = match.groups()
+    if not fence:
+      return marker
+    if marker.startswith(fence) and not rest.strip():
+      return ""
+  return fence
+
+
 def markdown_sections(text):
   sections = [("", [])]
   stack = []
-  fenced = False
+  fence = ""
   for line in text.splitlines():
-    if FENCE_RE.match(line):
-      fenced = not fenced
-    match = None if fenced else HEADING_RE.match(line)
+    fence = next_fence(line, fence)
+    match = None if fence else HEADING_RE.match(line)
     if not match:
       sections[-1][1].append(line)
       continue
@@ -2513,14 +2534,13 @@ def markdown_sections(text):
 
 def split_item_rule_texts(item_lines):
   merged = "\n".join(item_lines).rstrip()
-  fenced = False
+  fence = ""
   first_sub = None
   sub_indent = 0
   for idx, line in enumerate(item_lines):
-    was_fenced = fenced
-    if FENCE_RE.match(line):
-      fenced = not fenced
-    if idx == 0 or was_fenced or fenced:
+    was_fenced = bool(fence)
+    fence = next_fence(line, fence)
+    if idx == 0 or was_fenced or fence:
       continue
     match = SUB_LIST_ITEM_RE.match(line)
     if match:
@@ -2541,12 +2561,11 @@ def split_item_rule_texts(item_lines):
     topic = topic[:36].rstrip()
   chunks = []
   current_sub = []
-  fenced = False
+  fence = ""
   for line in item_lines[first_sub:]:
-    was_fenced = fenced
-    if FENCE_RE.match(line):
-      fenced = not fenced
-    match = None if (was_fenced or fenced) else SUB_LIST_ITEM_RE.match(line)
+    was_fenced = bool(fence)
+    fence = next_fence(line, fence)
+    match = None if was_fenced or fence else SUB_LIST_ITEM_RE.match(line)
     if match and len(match.group(1)) <= sub_indent:
       if current_sub:
         chunks.append(current_sub)
@@ -2573,7 +2592,7 @@ def section_rule_groups(lines):
   groups = []
   current = None
   kind = None
-  fenced = False
+  fence = ""
 
   def flush():
     nonlocal current, kind
@@ -2588,16 +2607,15 @@ def section_rule_groups(lines):
     kind = None
 
   for line in lines:
-    was_fenced = fenced
-    if FENCE_RE.match(line):
-      fenced = not fenced
+    was_fenced = bool(fence)
+    fence = next_fence(line, fence)
     if not was_fenced and LIST_ITEM_RE.match(line):
       flush()
       current = [line]
       kind = "item"
     elif kind == "item" and (was_fenced or not line.strip() or line[0] in " \t"):
       current.append(line)
-    elif was_fenced or fenced or not line.strip():
+    elif was_fenced or fence or not line.strip():
       flush()
     else:
       block = "table" if line.lstrip().startswith("|") else "paragraph"
@@ -3678,7 +3696,7 @@ def parse_workdir_routes(text):
   # 格式 leg:根目錄:改送模型,…；工作目錄在根目錄底下的 session 改送另一個模型（名額、冷卻仍算原腿）。
   routes = []
   for item in filter(None, (part.strip() for part in text.split(","))):
-    leg, root, target = (item.split(":") + ["", ""])[:3]
+    leg, root, target = (item.split(":", 2) + ["", ""])[:3]
     if not leg or not target or not root.startswith("/") or root.rstrip("/") != root or root == "/":
       fail("workdir-routes-invalid")
     routes.append((leg, root, target))

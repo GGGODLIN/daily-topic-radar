@@ -308,16 +308,16 @@ class Database:
         for row in cur.fetchall():
             source = row["source"]
             last_ok = self.conn.execute(
-                "SELECT MAX(started_at) AS ts FROM fetch_runs "
-                "WHERE source = ? AND status = 'ok'",
+                "SELECT id, started_at FROM fetch_runs "
+                "WHERE source = ? AND status = 'ok' ORDER BY id DESC LIMIT 1",
                 (source,),
             ).fetchone()
-            last_ok_at = last_ok["ts"] if last_ok else None
-            if last_ok_at:
+            last_ok_at = last_ok["started_at"] if last_ok else None
+            if last_ok:
                 consecutive = self.conn.execute(
                     "SELECT COUNT(*) AS n FROM fetch_runs "
-                    "WHERE source = ? AND started_at > ? AND status != 'ok'",
-                    (source, last_ok_at),
+                    "WHERE source = ? AND id > ? AND status != 'ok'",
+                    (source, last_ok["id"]),
                 ).fetchone()["n"]
             else:
                 consecutive = self.conn.execute(

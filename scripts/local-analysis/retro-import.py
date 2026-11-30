@@ -207,15 +207,56 @@ def copied_review(finding, path, line):
   return {"finding": dict(finding), "path": path, "line": line}
 
 
+def review_anchors(lines):
+  # The decoded report has no offsets. Walk the original fields to keep each quote on its own file line.
+  text = "\n".join(lines)
+  decode = json.JSONDecoder().raw_decode
+  whitespace = re.compile(r"[ \t\r\n]*")
+
+  def skip_ws(pos):
+    return whitespace.match(text, pos).end()
+
+  def fields(pos):
+    result = {}
+    pos = skip_ws(pos + 1)
+    while text[pos] != "}":
+      key, end = decode(text, pos)
+      start = skip_ws(skip_ws(end) + 1)
+      value, end = decode(text, start)
+      result[key] = (value, start, end)
+      pos = skip_ws(end)
+      if text[pos] == ",":
+        pos = skip_ws(pos + 1)
+    return result
+
+  def keep_anchor(record, index):
+    value, start, end = record.get("pattern_id", (None, 0, 0))
+    if isinstance(value, str):
+      anchors[index] = (text.count("\n", 0, start) + 1, text[start:end])
+
+  anchors = {}
+  root = fields(skip_ws(0))
+  keep_anchor(root, None)
+  findings, start, _ = root.get("findings", (None, 0, 0))
+  if isinstance(findings, list):
+    pos = skip_ws(start + 1)
+    for index, finding in enumerate(findings):
+      if isinstance(finding, dict):
+        keep_anchor(fields(pos), index)
+      _, end = decode(text, pos)
+      pos = skip_ws(skip_ws(end) + 1)
+  return anchors
+
+
 def matching_reviews(review, pattern_id):
   matches = []
   if review.get("pattern_id") == pattern_id:
-    matches.append(review)
+    matches.append((None, review))
   findings = review.get("findings")
   if isinstance(findings, list):
     matches.extend(
-      finding
-      for finding in findings
+      (index, finding)
+      for index, finding in enumerate(findings)
       if isinstance(finding, dict) and finding.get("pattern_id") == pattern_id
     )
   return matches
@@ -225,24 +266,20 @@ def review_hits(files, pattern_id):
   hits = []
   copied = []
   limitations = []
-  token = json.dumps(pattern_id, ensure_ascii=False)
   for relative, path, lines, review in files:
     matches = matching_reviews(review, pattern_id)
     if not matches:
       continue
-    found = next(
-      (
-        number
-        for number, line in enumerate(lines, 1)
-        if token in line and ('"pattern_id"' in line or '"id"' in line)
-      ),
-      None,
-    )
-    if found is None:
-      limitations.append("review has no pattern id line: " + relative + " " + pattern_id)
-      continue
-    hits.append({"path": path, "line": found, "quote": token})
-    copied.extend(copied_review(finding, path, found) for finding in matches)
+    anchors = review_anchors(lines)
+    for index, finding in matches:
+      if index not in anchors:
+        limitations.append("review has no pattern id line: " + relative + " " + pattern_id)
+        continue
+      line, quote = anchors[index]
+      point = {"path": path, "line": line, "quote": quote}
+      if point not in hits:
+        hits.append(point)
+      copied.append(copied_review(finding, path, line))
   return hits, copied, limitations
 
 
@@ -469,8 +506,8 @@ def event_proposals(run, run_id):
     review = load_json(path, relative)
     findings = review.get("findings")
     require(isinstance(findings, list), relative + " findings must be a list")
-    lines = text_lines(path)
-    for finding in findings:
+    anchors = review_anchors(text_lines(path))
+    for index, finding in enumerate(findings):
       require(isinstance(finding, dict), "critic finding must be an object")
       if finding.get("verdict") != "CONFIRMED":
         continue
@@ -478,21 +515,13 @@ def event_proposals(run, run_id):
       require(isinstance(pattern_id, str) and pattern_id, "confirmed finding needs pattern_id")
       evidence = finding.get("evidence")
       require(isinstance(evidence, list), "confirmed finding needs evidence")
-      token = json.dumps(pattern_id, ensure_ascii=False)
-      line = next(
-        (
-          number
-          for number, row in enumerate(lines, 1)
-          if token in row and ('"pattern_id"' in row or '"id"' in row)
-        ),
-        None,
-      )
-      require(line is not None, "confirmed finding has no review line: " + pattern_id)
+      require(index in anchors, "confirmed finding has no review line: " + pattern_id)
+      line, quote = anchors[index]
       proposals.append(
         {
           "run_id": run_id,
           "pattern_id": pattern_id,
-          "review": {"path": os.path.realpath(path), "line": line, "quote": token},
+          "review": {"path": os.path.realpath(path), "line": line, "quote": quote},
           "evidence": evidence,
         }
       )

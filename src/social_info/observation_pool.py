@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from social_info._time import parse_iso_utc
 from social_info.config import Config, SourceConfig
 from social_info.db import Database
+from social_info.fetchers import github_search
 from social_info.fetchers.base import FetchResult, Item
 
 # state.db stores the report source name. Radar config uses fetcher types.
@@ -80,7 +83,9 @@ CREATE TABLE IF NOT EXISTS source_runs (
 """
 
 
-def _handle_matches(source_cfg: SourceConfig, handle: str) -> bool:
+def _handle_matches(
+    source_cfg: SourceConfig, handle: str, fetched_at: datetime | None,
+) -> bool:
     """Match the handle shape the live fetcher writes. Ambiguous rows stay unknown."""
     bare = handle.lstrip("@").lower()
     handles = source_cfg.params.get("handles") or []
@@ -99,8 +104,16 @@ def _handle_matches(source_cfg: SourceConfig, handle: str) -> bool:
         }
         return handle in expected
     if source_cfg.type == "github_search" and handle.startswith("query:"):
-        queries = source_cfg.params.get("queries") or []
-        return any(handle == f"query:{str(query)[:50]}" for query in queries)
+        if fetched_at is None:
+            return False
+        for template in source_cfg.params.get("queries") or []:
+            try:
+                query = github_search._substitute_template(str(template), now=fetched_at)
+            except (ValueError, OverflowError):
+                continue
+            if handle == github_search.query_handle(query):
+                return True
+        return False
     if source_cfg.type == "trendshift" and handle.startswith("rising:rank-") and handle.removeprefix("rising:rank-").isdigit():
         return True
     if source_cfg.type == "skills_sh":
@@ -132,9 +145,10 @@ def _seed_identity(row: dict[str, Any], config: Config | None) -> tuple[str, str
     kind = tracked_source_type(source)
     matches = []
     if config is not None and kind:
+        fetched_at = parse_iso_utc(row.get("fetched_at"), None) if kind == "github_search" else None
         matches = [
             source_cfg for source_cfg in config.sources
-            if source_cfg.type == kind and _handle_matches(source_cfg, handle)
+            if source_cfg.type == kind and _handle_matches(source_cfg, handle, fetched_at)
         ]
     if len(matches) == 1:
         return matches[0].id, matches[0].type, True

@@ -1274,13 +1274,13 @@ def require_approved(rows, issue):
 
 
 def progress_id(rows, issue, body):
-  # Caller 沒給 progress id。同一 issue、同一狀態與同一來源視為重播；換內容才用序號另立。
+  # Caller 沒給 progress id。完整內容相同才視為重播，否則用序號另立。
   matches = [
     row
     for row in rows
     if row["type"] == "progress"
     and row["issue_id"] == issue
-    and same({key: row.get(key) for key in body}, body)
+    and same(row, entry("progress", row["id"], body))
   ]
   if matches:
     return matches[-1]["id"]

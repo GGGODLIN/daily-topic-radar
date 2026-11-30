@@ -61,8 +61,9 @@ def _to_item(
         for t in (entry.get("themes") or [])
         if isinstance(t, dict) and t.get("name")
     ]
-    resources_url = f"{url.rstrip('/')}/resources"
-    rules_url = f"{url.rstrip('/')}/rules"
+    base_url = url.partition("?")[0].partition("#")[0].rstrip("/")
+    resources_url = f"{base_url}/resources"
+    rules_url = f"{base_url}/rules"
 
     parts = [
         f"Org: {org}",

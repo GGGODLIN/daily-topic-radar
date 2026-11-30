@@ -62,14 +62,21 @@ def _drop_rss_footer(soup: BeautifulSoup) -> None:
     when it is the last block. The same link or sentence earlier in the post
     is content; a document-wide match would delete it.
     """
-    blocks = [node for node in soup.find_all(["p", "div"]) if node.parent == soup]
-    if not blocks:
-        return
-    if _is_read_full(blocks[-1]):
-        blocks[-1].decompose()
-        blocks.pop()
-    if blocks and _is_post_count(blocks[-1]):
-        blocks[-1].decompose()
+    read_full_removed = False
+    for node in reversed(soup.contents):
+        if node.name in {"p", "div"}:
+            if not read_full_removed and _is_read_full(node):
+                node.decompose()
+                read_full_removed = True
+                continue
+            if _is_post_count(node):
+                node.decompose()
+                return
+        # The renderer also recognizes content without visible HTML text.
+        parts: list[str] = []
+        _render_html(node, parts, [])
+        if "".join(parts).strip():
+            return
 
 
 def _render_html(node, parts: list[str], code_blocks: list[str]) -> None:

@@ -51,9 +51,9 @@ def _group_key_for_source(source: str, source_handle: str, language: str) -> str
         return "github_trending"
     if language.startswith("zh-TW"):
         return "zh_tw"
+    if source == "wewe_rss":
+        return "wechat"
     if language.startswith("zh-CN"):
-        if source == "wewe_rss":
-            return "wechat"
         return "zh_cn"
     if source == "rss":
         handle = source_handle or ""

@@ -33,6 +33,10 @@ def _substitute_template(query: str, now: datetime | None = None) -> str:
     return _DATE_TEMPLATE_RE.sub(repl, query)
 
 
+def query_handle(query: str) -> str:
+    return f"query:{query[:50]}"
+
+
 def _gh_search(query: str, per_page: int = 30) -> dict[str, Any]:
     """Sync gh api call. Kept out of async path via asyncio.to_thread.
 
@@ -98,7 +102,7 @@ async def fetch(source: SourceConfig, http=None) -> list[Item]:
                     url=url,
                     canonical_url=canonical_url(url),
                     source="github_search",
-                    source_handle=f"query:{query[:50]}",
+                    source_handle=query_handle(query),
                     source_tier=source.tier,
                     posted_at=pushed_at,
                     fetched_at=now,
