@@ -35,7 +35,7 @@ DEFAULT_GEMINI_PRO_MODEL = "group/gemini-pro:medium"
 DEFAULT_TERRA_MODEL = "gpt-6.1-terra"
 DEFAULT_SOL_MODEL = "gpt-6.1-sol"
 DEFAULT_EFFORTS = {"read": "medium", "merge": "medium", "verify": "xhigh"}
-DEFAULT_REPAIR_MODEL = "devin-plugin/swe-2:high"
+DEFAULT_REPAIR_MODEL = "codex/gpt-6.2-sol:high"
 WORKFLOW_TEMPLATE = Path.home() / ".claude/workflows/retro-workflow.js"
 REFERENCES = [str(Path.home() / ".claude/references/retro-workflow" / name)
               for name in ("matt-retro.md", "writing-for-agents.md")]
@@ -860,7 +860,8 @@ def prepare(args):
             "merge": args.merge_model if args.merge_model is not None else DEFAULT_GEMINI_PRO_MODEL,
             "verify": args.verify_model if args.verify_model is not None else format_model(table["GPT_SOL"], efforts["verify"])}
   # Quote-only repairs find and copy one sentence; on the 16 historical cases the program could not settle,
-  # free swe-2 passed all 16 after re-validation, reading ranges only (2026-11-05 replay).
+  # free swe-2 passed all 16 after re-validation, reading ranges only (2026-11-05 replay). SWE-2 is no longer
+  # free from 2026-12-01 and the only Devin seat lapses 12-21, so the seat moved to Sol (not replayed on these 16).
   models["repair"] = args.repair_model if args.repair_model is not None else DEFAULT_REPAIR_MODEL
   # On the 11-22 inputs Astra's cross-synthesis linked scattered findings to open tracked issues (64 primary
   # patterns vs Sol's 52/50, 12 of 14 Astra-only ones held up); taxonomy and decide showed no gain, so only
