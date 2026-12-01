@@ -336,20 +336,15 @@ setup_world
 run_channel diff ok; R="$(report)"
 assert_contains "untouched mutation-testing → accepted section says 無" "無" "$(printf '%s\n' "$R" | sed -n '/^### 使用者已知情接受/,$p' | sed -n '3p')"
 
-# ---------------------------------------------------------------- 9. 報告 heading 被 trigger hook 的排檔條件比中
+# ---------------------------------------------------------------- 9. 報告 heading 仍保持穩定（2026-12-02 已從 daily-local 剝離改走獨立週末 TUI /harness-publish）
+setup_world
+run_channel diff ok; R="$(report)"
+assert_has_line "the candidate report emits the canonical candidate heading" "$H_CAND" "$R"
+run_channel gatefail ok; R="$(report)"
+assert_has_line "the failure report emits the canonical failure heading" "$H_FAIL" "$R"
 if [ -f "$HOOK" ]; then
   CTX="$(printf '{"prompt":"每日本機分析"}' | bash "$HOOK" 2>/dev/null | jq -r '.hookSpecificOutput.additionalContext // ""')"
-  setup_world
-  run_channel diff ok; R="$(report)"
-  assert_contains "hook injection contains the candidate heading verbatim" "$H_CAND" "$CTX"
-  assert_contains "hook injection contains the failure heading verbatim" "$H_FAIL" "$CTX"
-  assert_contains "hook injection names the report file pattern" "-publish-candidate.md" "$CTX"
-  assert_has_line "the report's heading is the string the hook matches" "$H_CAND" "$R"
-  run_channel gatefail ok; R="$(report)"
-  assert_has_line "the failure report's heading is the string the hook matches" "$H_FAIL" "$R"
-  assert_contains "hook tells main not to act on the candidate" "$LABEL" "$CTX"
-else
-  fail "trigger hook not found at $HOOK"
+  assert_not_contains "daily-local trigger hook no longer carries publish-candidate section" "-publish-candidate.md" "$CTX"
 fi
 
 # ---------------------------------------------------------------- 10. 同日手動提早跑 + 排程跑
