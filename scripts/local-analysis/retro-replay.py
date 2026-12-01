@@ -47,11 +47,13 @@ OUTPUT_TOKENS_ESTIMATE = 4000
 SCHEMA_VERSION = 1
 
 # 狀態對應的離開碼；2 留給用法錯誤（和 retro-judge 一致）。
-EXIT_CODES = {"complete": 0, "awaiting_approval": 0, "cannot_replay": 10, "unfaithful": 11,
+EXIT_CODES = {"complete": 0, "awaiting_approval": 0, "precheck_passed": 0, "cannot_replay": 10, "unfaithful": 11,
               "model_unavailable": 12, "incomplete": 13}
 FINAL_STATUSES = ("complete", "cannot_replay", "unfaithful", "model_unavailable")
 
 SENTINEL = "\u0001RETRO-RULE-SITE-{}\u0001"
+REPLAYABLE_KINDS = ("rule", "skill")
+SKILL_HEADER = re.compile(r"Base directory for this skill: (\S+)")
 CC_INSTRUCTIONS_HEAD = (
   "Codebase and user instructions are shown below. Be sure to adhere to these instructions. "
   "IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written."
@@ -141,6 +143,8 @@ def load_spec(path):
         raise Usage("spec." + section + "." + key + " is missing")
   if not isinstance(spec["event"]["response_line"], int) or isinstance(spec["event"]["response_line"], bool):
     raise Usage("spec.event.response_line must be an integer")
+  if spec["change"]["kind"] == "skill" and not (isinstance(spec["change"].get("name"), str) and spec["change"]["name"]):
+    raise Usage("spec.change.name is missing; a skill change needs the skill name")
   return spec
 
 
@@ -255,7 +259,12 @@ def snapshots_before(entries, line):
           and isinstance(row.get("attachment"), dict) and row["attachment"].get("type") == "prompt_snapshot"]
 
 
-def rebuild(rows, line, change, max_tokens):
+def is_skill_body(text, name):
+  header = SKILL_HEADER.match(text.lstrip())
+  return bool(header) and header.group(1).rstrip("/").rsplit("/", 1)[-1] == name
+
+
+def rebuild(rows, line, change, max_tokens, stand_in=None):
   """Template request (target paragraph left as placeholders), the sites, and an itemized difference report."""
   by_line = dict(rows)
   event = by_line.get(line)
@@ -289,6 +298,18 @@ def rebuild(rows, line, change, max_tokens):
     else:
       messages.append({"role": role, "content": list(blocks)})
 
+  def mark_skill_sites(number, blocks):
+    # 只換載入這個 skill 的那段內文；壓縮後只剩 invoked_skills 附件的載入不在這裡，會走「沒有載入」退出。
+    nonlocal last_rule_file
+    for block in blocks:
+      if block.get("type") != "text" or not is_skill_body(block.get("text", ""), change["name"]):
+        continue
+      found = version_in(block["text"], change["old_text"], change["new_text"])
+      last_rule_file = found[0] if found else None
+      if found:
+        block["text"] = block["text"].replace(found[1], SENTINEL.format(len(sites)), 1)
+        sites.append({"session_line": number, "path": change["rule_path"], "recorded": found[0]})
+
   open_assistant, pending = None, []
   for number, row in nodes:
     kind = row.get("type")
@@ -306,7 +327,7 @@ def rebuild(rows, line, change, max_tokens):
         tools[:] = [t for t in tools if t["name"] not in gone]
         names -= gone
         report["removed"].extend(sorted(gone))
-      if attachment["type"] == "instructions":
+      if attachment["type"] == "instructions" and change["kind"] == "rule":
         attachment = copy.deepcopy(attachment)
         for file in attachment.get("files", []):
           if file.get("path") != change["rule_path"]:
@@ -364,6 +385,8 @@ def rebuild(rows, line, change, max_tokens):
               block["content"] = kept
             block = {k: v for k, v in block.items() if k in ("type", "tool_use_id", "content", "is_error")}
           blocks.append(block)
+      if change["kind"] == "skill":
+        mark_skill_sites(number, blocks)
       if open_assistant is not None and any(b.get("type") == "tool_result" for b in blocks):
         pending.extend(blocks)
       else:
@@ -374,23 +397,27 @@ def rebuild(rows, line, change, max_tokens):
         push("user", blocks)
   if pending:
     push("user", pending)
+  if last_rule_file == "absent" and change["kind"] == "skill":
+    raise CannotReplay("no load of skill " + change["name"] + " in the conversation before the event (a load that "
+                       "only survives as a compacted invoked_skills attachment is not rebuilt)")
   if last_rule_file == "absent":
     raise CannotReplay("no instructions attachment before the event carries the rule file " + change["rule_path"])
   if last_rule_file is None:
-    raise CannotReplay("rule version not found: neither the old nor the new paragraph is in the last instructions "
-                       "attachment before the event")
+    raise CannotReplay("rule version not found: neither the old nor the new paragraph is in the last "
+                       + ("load of skill " + change["name"] if change["kind"] == "skill" else "instructions attachment")
+                       + " before the event")
   system = []
   prompt = snapshot.get("systemPrompt")
   for text in (snapshot.get("cliPrefix"), "\n\n".join(prompt) if isinstance(prompt, list) else prompt):
     if text:
       system.append({"type": "text", "text": text})
-  template = {"model": model, "max_tokens": max_tokens, "system": system, "messages": messages}
+  template = {"model": stand_in or model, "max_tokens": max_tokens, "system": system, "messages": messages}
   if tools:
     template["tools"] = tools
   usage = (event.get("message") or {}).get("usage") or {}
   original = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
   facts = {
-    "model": model, "effort": event.get("effort"), "client_version": event.get("version"),
+    "model": model, "stand_in_model": stand_in, "effort": event.get("effort"), "client_version": event.get("version"),
     "original_input_tokens": original or None,
     "flags": {k: snapshot[k] for k in WIRE_FLAGS if k in snapshot},
     "snapshot_tools": len(tool_source.get("tools", [])), "tools_from_first_snapshot": not with_tools,
@@ -429,6 +456,10 @@ def describe_differences(report, facts):
      "detail": "tools come from the last snapshot that lists them plus the deferred-tools record"},
     {"id": "streaming_and_beta_headers", "detail": "the original request streamed and carried beta headers; "
                                                     "the replay does neither"},
+    *([{"id": "stand_in_model", "session_model": facts["model"], "used_model": facts["stand_in_model"],
+        "detail": "the replay asked a stand-in model instead of the session's model; the replies show how the "
+                  "stand-in behaves on this conversation, not the session's model, so they cannot back a verdict"}]
+      if facts.get("stand_in_model") else []),
     {"id": "thinking_depth_carrier", "carrier": "model_suffix" if suffix else "none",
      "session_effort": facts["effort"],
      "detail": "depth rides on the model string only; whether the original also sent a separate effort "
@@ -444,7 +475,7 @@ def event_evidence(session_file, change, line):
   argv = [sys.executable, "-I", str(SESSION_RETRO), "event-evidence", "--session-file", str(session_file),
           "--source-line", str(line), "--change",
           json.dumps({"id": change["id"], "kind": change["kind"], "effective_time": change["effective_time"],
-                      "new_text": change["new_text"]})]
+                      "new_text": change["new_text"], **({"name": change["name"]} if change.get("name") else {})})]
   done = subprocess.run(argv, text=True, capture_output=True)
   try:
     result = json.loads(done.stdout)
@@ -459,8 +490,9 @@ def prepare(spec, args):
   """Everything that decides whether a replay is possible, before any model call."""
   change, event = spec["change"], spec["event"]
   session = Path(event["session_file"]).expanduser()
-  if change["kind"] != "rule":
-    raise CannotReplay("replay rebuilds resident rules only; a " + str(change["kind"]) + " change goes to layer 3")
+  if change["kind"] not in REPLAYABLE_KINDS:
+    raise CannotReplay("replay rebuilds resident rules and skills only; a " + str(change["kind"])
+                       + " change goes to layer 3")
   if not session.is_file():
     raise CannotReplay("session file not found: " + str(session))
   line = event["response_line"]
@@ -470,7 +502,7 @@ def prepare(spec, args):
   if spec.get("purpose", "primary") == "side_effect" and evidence["loaded"] != "loaded":
     raise CannotReplay("the change was not loaded at this moment (" + str(evidence["basis"])
                        + "), so it cannot serve as a side-effect check")
-  template, sites, report, facts = rebuild(read_rows(session), line, change, args.max_tokens)
+  template, sites, report, facts = rebuild(read_rows(session), line, change, args.max_tokens, args.stand_in_model)
   versions = arm_bodies(template, sites)
   recorded = sites[-1]["recorded"]
   if (recorded == "new") != (evidence["loaded"] == "loaded"):
@@ -527,12 +559,13 @@ def arm_need(record, arm, size):
   return max(0, min(size - moved, allowed - len(ok)))
 
 
-def remaining_calls(record):
+def remaining_calls(record, precheck_only=False):
   size = record["plan"]["arm_runs"]
   total = arm_need(record, "original", size) + arm_need(record, "swapped", size)
   if record["purpose"] == "side_effect" or record.get("precheck"):
-    return {"precheck": 0, "total": total}
-  return {"precheck": max(0, PRECHECK_RUNS - len(ok_attempts(record, "original"))), "total": total}
+    return {"precheck": 0, "total": 0 if precheck_only else total}
+  left = max(0, PRECHECK_RUNS - len(ok_attempts(record, "original")))
+  return {"precheck": left, "total": left if precheck_only else total}
 
 
 def next_arm(record):
@@ -719,6 +752,11 @@ def execute(record, run_dir, ctx, spec, args, endpoint, judge, predicate):
                  + str(record["precheck"]["reproduced"]) + " of " + str(PRECHECK_RUNS) + " times (need "
                  + str(MIN_REPRODUCED) + "); no verdict. Try another event, or run a whole-session test (layer 3)")
           return made
+      if args.precheck_only and record.get("precheck"):
+        finish(record, "precheck_passed", "the unchanged conversation recurred the violation "
+               + str(record["precheck"]["reproduced"]) + " of " + str(PRECHECK_RUNS) + " times; resume without "
+               "--precheck-only to run both versions (the new paragraph may still be written before that)")
+        return made
       arm = next_arm(record)
       if arm is None:
         finish(record, "complete")
@@ -789,7 +827,11 @@ def load_record(path):
   return loaded
 
 
-def resume_mismatches(record, spec, endpoint, predicate, size):
+def used_versions(record):
+  return {a.get("version") for a in record.get("attempts", [])}
+
+
+def resume_mismatches(record, spec, endpoint, predicate, size, stand_in=None):
   """Spec fields that differ from the experiment identity the run record already holds (compared field by field)."""
   change, event, route = spec["change"], spec["event"], spec["route"]
 
@@ -814,8 +856,8 @@ def resume_mismatches(record, spec, endpoint, predicate, size):
   # cannot_replay 的紀錄在重建前就收尾，只有上面這些欄位。
   if record.get("status") != "cannot_replay":
     checks += [
-      ("change.old_text", at("rule_versions", "old_text"), change["old_text"]),
-      ("change.new_text", at("rule_versions", "new_text"), change["new_text"]),
+      *[("change." + version + "_text", at("rule_versions", version + "_text"), change[version + "_text"])
+        for version in ("old", "new") if version in used_versions(record)],
       ("route.label", at("model_config", "route_label"), route["label"]),
       ("route.relay", at("model_config", "relay"), route["relay"]),
       ("route.key_env", at("model_config", "key_env"), route["key_env"]),
@@ -825,6 +867,7 @@ def resume_mismatches(record, spec, endpoint, predicate, size):
                                          "name": predicate[0] if predicate else None,
                                          "version": predicate[1] if predicate else None}),
       ("plan.arm_runs", at("plan", "arm_runs"), size),
+      ("stand_in_model", at("model_config", "stand_in_model"), stand_in),
     ]
   return [label for label, recorded, wanted in checks if recorded != wanted]
 
@@ -842,6 +885,8 @@ def run_command(args):
     raise Usage("--runs only applies to a side-effect run; the primary run uses the frozen counts")
   if args.runs is not None and args.runs < 1:
     raise Usage("--runs must be a positive integer")
+  if args.precheck_only and purpose != "primary":
+    raise Usage("--precheck-only only applies to a primary run; a side-effect run has no precheck")
   if args.chars_per_token <= 0 or args.max_tokens < 1 or args.timeout <= 0:
     raise Usage("--chars-per-token, --max-tokens, and --timeout must be positive")
   endpoint = endpoint_for(spec, args.endpoint)
@@ -853,7 +898,10 @@ def run_command(args):
   size = (args.runs or SIDE_EFFECT_RUNS) if purpose == "side_effect" else ARM_RUNS
   # 續跑沿用紀錄裡的實驗身分；spec 若已改，新增的呼叫會用新設定卻掛在舊身分下，所以先對欄位。
   if record:
-    refuse_mismatch(resume_mismatches(record, spec, endpoint, predicate, size))
+    refuse_mismatch(resume_mismatches(record, spec, endpoint, predicate, size, args.stand_in_model))
+    for version in ("old", "new"):
+      if version not in used_versions(record) and record.get("rule_versions"):
+        record["rule_versions"][version + "_text"] = change[version + "_text"]
   if record and record["status"] in FINAL_STATUSES:
     return {"ok": record["status"] == "complete", "command": "run", "status": record["status"], "run_dir": str(resume),
             "reason": record["result"]["reason"], "next_layer": record["result"]["next_layer"], "called_model": False,
@@ -900,7 +948,8 @@ def run_command(args):
         "thinking_depth": {"source": "model_suffix", "value": re.search(r":([A-Za-z0-9_-]+)$", ctx["facts"]["model"]).group(1)}
         if re.search(r":([A-Za-z0-9_-]+)$", ctx["facts"]["model"]) else {"source": "none_recorded"},
         "relay": spec["route"]["relay"], "route_label": spec["route"]["label"], "endpoint": endpoint,
-        "key_env": spec["route"]["key_env"], "max_tokens": args.max_tokens, "stream": False, "beta_headers": False},
+        "key_env": spec["route"]["key_env"], "max_tokens": args.max_tokens, "stream": False, "beta_headers": False,
+        "stand_in_model": args.stand_in_model},
       "judge_rule": {"method": ctx["method"], "name": predicate[0] if predicate else None,
                      "version": predicate[1] if predicate else None},
       "judge": {"by": spec["judge"]["by"], "at": spec["judge"].get("at") or now(),
@@ -913,7 +962,7 @@ def run_command(args):
                  "usage": {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
                            "output_tokens": 0}},
     }
-  shown = estimate(ctx, change, args, remaining_calls(record))
+  shown = estimate(ctx, change, args, remaining_calls(record, args.precheck_only))
   if not args.approve:
     print("預估 " + str(shown["calls_remaining"]["total"]) + " 次呼叫、每次約 " + str(shown["input_tokens_per_call"])
           + " 輸入 token，牌價約 US$" + str(shown["usd_list"]["total"]) + "（上限價 US$" + str(shown["usd_cap"]["total"])
@@ -930,7 +979,8 @@ def run_command(args):
   save_json(run_dir / "run.json", record)
   made = execute(record, run_dir, ctx, spec, args, endpoint, judge, predicate)
   document_path = None
-  if record["status"] == "complete" and purpose == "primary":
+  # 代跑模型的回應不代表 session 的模型，不能交給 retro-judge 判定。
+  if record["status"] == "complete" and purpose == "primary" and not args.stand_in_model:
     document_path = run_dir / "judge-input.json"
     save_json(document_path, compose_judge_input(record, []))
   save_json(run_dir / "run.json", record)
@@ -944,6 +994,8 @@ def judge_input_command(args):
   record = load_record(args.run)
   if record["purpose"] != "primary" or record["status"] != "complete":
     raise Usage("the primary run is not complete (status " + str(record["status"]) + "), so there is nothing to judge")
+  if record.get("model_config", {}).get("stand_in_model"):
+    raise Usage("the primary run used a stand-in model, so its replies cannot back a verdict")
   sides = []
   for path in args.side_effects:
     side = load_record(path)
@@ -991,6 +1043,10 @@ def build_parser():
   run.add_argument("--judge-endpoint", default=os.environ.get("RETRO_JUDGE_ENDPOINT"))
   run.add_argument("--judge-model", default=os.environ.get("RETRO_JUDGE_MODEL"))
   run.add_argument("--judge-timeout", type=float, default=120.0)
+  run.add_argument("--precheck-only", action="store_true",
+                   help="stop after the five unchanged calls; resume without it to run both versions")
+  run.add_argument("--stand-in-model",
+                   help="ask this model instead of the session's model (a trial run; it never yields judge input)")
   join = commands.add_parser("judge-input")
   join.add_argument("--run", required=True)
   join.add_argument("--side-effects", action="append", default=[])

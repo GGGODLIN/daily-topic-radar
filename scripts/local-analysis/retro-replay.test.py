@@ -1145,5 +1145,126 @@ class BoundaryAndMutationGuards(ReplayCase):
     self.assertFalse(target.with_name(target.name + ".tmp").exists())
 
 
+
+SKILL_NAME = "review-implement"
+SKILL_PATH = "/home/tester/.claude/skills/review-implement/SKILL.md"
+SKILL_EFFECTIVE = "2026-11-03T00:00:00Z"  # after the fixture event, so the session carries the old paragraph
+
+
+def skill_session_rows(paragraph=OLD_TEXT, load=True):
+  """The rule fixture without the rule file, plus a Skill call whose body carries the target paragraph."""
+  rows = session_rows("none", with_rule=False)
+  event = rows[EVENT_LINE - 1]
+  head, tail = rows[:EVENT_LINE - 1], rows[EVENT_LINE - 1:]
+  if load:
+    body = ("Base directory for this skill: /home/tester/.claude/skills/" + SKILL_NAME + "\n\n# review-implement\n\n"
+            "Intro line.\n\n" + paragraph + "\n\nTail line.\n")
+    head = head + [
+      {"type": "assistant", "requestedModel": MODEL, "message": {"id": "msg_skill", "role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_skill", "name": "Skill", "input": {"skill": SKILL_NAME}}]}},
+      {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_skill", "content": "Launching skill: " + SKILL_NAME}]}},
+      {"type": "user", "isMeta": True, "message": {"role": "user", "content": [{"type": "text", "text": body}]}},
+    ]
+  rows = head + tail
+  for number, row in enumerate(rows, 1):
+    row.update(uuid=f"u{number}", parentUuid=f"u{number - 1}" if number > 1 else None, sessionId="fixture-session")
+    row.setdefault("timestamp", "2026-11-02T00:04:0" + str(number % 10) + "Z")
+  return rows, rows.index(event) + 1
+
+
+class SkillReplay(ReplayCase):
+  def skill_spec(self, relay, rows_line=None, **change):
+    rows, line = rows_line or skill_session_rows()
+    session = self.write_session(rows, name="skill-session.jsonl")
+    body = {"id": "chg-skill-1", "kind": "skill", "name": SKILL_NAME, "effective_time": SKILL_EFFECTIVE,
+            "rule_path": SKILL_PATH, "old_text": OLD_TEXT, "new_text": NEW_TEXT, **change}
+    spec = self.spec(relay, session, change=body)
+    return self.mutated(spec, lambda b: b["event"].update(response_line=line))
+
+  def test_skill_change_swaps_only_the_skill_paragraph(self):
+    relay = self.relay()
+    result, payload = self.replay(self.skill_spec(relay))
+    self.assertEqual(payload.get("status"), "complete", result.stdout + result.stderr)
+    arms = self.split_requests(relay)
+    self.assertEqual((len(arms["new"]), len(arms["old"])), (10, 10))
+    new_text = json.dumps(arms["new"][0]["body"], ensure_ascii=False)
+    old_text = json.dumps(arms["old"][0]["body"], ensure_ascii=False)
+    escaped_new, escaped_old = json.dumps(NEW_TEXT, ensure_ascii=False)[1:-1], json.dumps(OLD_TEXT)[1:-1]
+    self.assertEqual(new_text.replace(escaped_new, escaped_old), old_text)
+    self.assertIn("Base directory for this skill", old_text)
+    record = self.record()
+    self.assertEqual(record["change"]["kind"], "skill")
+    self.assertEqual(record["rule_versions"]["recorded"], "old")
+    self.assertEqual(len(record["replacements"]), 1)
+
+  def test_skill_change_without_a_name_is_a_usage_error(self):
+    relay = self.relay()
+    spec = self.mutated(self.skill_spec(relay), lambda b: b["change"].pop("name"))
+    result, _ = self.replay(spec)
+    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+    self.assertEqual(relay.requests, [])
+
+  def test_skill_never_loaded_before_the_event_points_to_layer_3(self):
+    relay = self.relay()
+    result, payload = self.replay(self.skill_spec(relay, rows_line=skill_session_rows(load=False)))
+    self.assertEqual(payload.get("status"), "cannot_replay", result.stdout + result.stderr)
+    self.assertEqual(payload.get("next_layer"), 3)
+    self.assertIn("no load of skill " + SKILL_NAME, payload.get("reason", ""))
+    self.assertEqual(relay.requests, [])
+
+  def test_precheck_only_stops_after_the_precheck_and_resume_adds_the_new_text_later(self):
+    relay = self.relay()
+    placeholder = OLD_TEXT + " PLACEHOLDER-NOT-YET-WRITTEN"
+    spec = self.skill_spec(relay, new_text=placeholder)
+    result, payload = self.replay(spec, "--precheck-only", approve=False)
+    self.assertEqual(payload["estimate"]["calls_remaining"]["total"], 5, result.stdout + result.stderr)
+    result, payload = self.replay(spec, "--precheck-only")
+    self.assertEqual(payload.get("status"), "precheck_passed", result.stdout + result.stderr)
+    self.assertEqual(result.returncode, 0)
+    self.assertEqual(len(relay.requests), 5)
+    self.assertTrue(all(version_in(r["body"]) == "old" for r in relay.requests))
+    self.assertFalse(self.judge_input_path().exists())
+    self.assertTrue(self.record()["precheck"]["passed"])
+    # The new paragraph was never sent, so writing it now does not change any sample already taken.
+    written = self.mutated(spec, lambda b: b["change"].update(new_text=NEW_TEXT))
+    final, done = self.run_cli("run", "--spec", written, "--out-dir", self.out, "--resume", self.out / "run-1",
+                               "--gap", 0, "--retry-wait", 0, "--chars-per-token", 4, "--approve")
+    self.assertEqual(done.get("status"), "complete", final.stdout + final.stderr)
+    self.assertEqual(len(relay.requests), 20)
+    self.assertEqual(self.record()["rule_versions"]["new_text"], NEW_TEXT)
+    # Once the new paragraph has been sent, it is part of the experiment and cannot change any more.
+    again = self.mutated(spec, lambda b: b["change"].update(new_text=NEW_TEXT + " Changed."))
+    refused, _ = self.run_cli("run", "--spec", again, "--out-dir", self.out, "--resume", self.out / "run-1",
+                              "--approve")
+    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+    self.assertIn("change.new_text", refused.stderr)
+
+  def test_precheck_only_does_not_apply_to_a_side_effect_run(self):
+    relay = self.relay()
+    result, _ = self.replay(self.spec(relay, purpose="side_effect"), "--precheck-only")
+    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+    self.assertIn("only applies to a primary run", result.stderr)
+    self.assertEqual(relay.requests, [])
+
+  def test_stand_in_model_is_sent_recorded_and_never_yields_judge_input(self):
+    relay = self.relay()
+    result, payload = self.replay(self.skill_spec(relay), "--stand-in-model", "relay/stand-in-model")
+    self.assertEqual(payload.get("status"), "complete", result.stdout + result.stderr)
+    self.assertEqual({r["body"]["model"] for r in relay.requests}, {"relay/stand-in-model"})
+    record = self.record()
+    self.assertEqual(record["model_config"]["model"], MODEL)
+    self.assertEqual(record["model_config"]["stand_in_model"], "relay/stand-in-model")
+    self.assertIn("stand_in_model", [d["id"] for d in record["differences"]])
+    self.assertFalse(self.judge_input_path().exists())
+    self.assertIsNone(payload.get("judge_input"))
+    # Resuming under another stand-in, or without one, is a different experiment.
+    for extra in (["--stand-in-model", "relay/another"], []):
+      with self.subTest(extra=extra):
+        refused, _ = self.run_cli("run", "--spec", self.skill_spec(relay), "--out-dir", self.out, "--resume",
+                                  self.out / "run-1", "--approve", *extra)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+
+
 if __name__ == "__main__":
   unittest.main()
