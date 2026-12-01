@@ -124,6 +124,18 @@ class ContractRepairTests(fixtures.SessionAuditCliTest):
     self.assertNotIn('JSONAUTHSECRET', sent)
     self.assertIn('SAFE_MARKER', sent)
 
+  def test_deeply_nested_embedded_json_redacts_without_recursion_error(self):
+    depth = 1200
+    payload = '[' * depth + '{"authorization":"DEEPJSONSECRET"}' + ']' * depth
+    text = f'Nested: {payload} SAFE_DEEP_MARKER'
+    fixtures.write_jsonl(self.projects / 'work' / 's1.jsonl', fixtures.user_line(text))
+    server, url = self.provider(lambda body: (fixtures.analysis([]), 200))
+    res = self.cli(['run', *self.flags(url)])
+    self.assertEqual(res.returncode, 0, res.stderr)
+    sent = b''.join(server.bodies).decode()
+    self.assertNotIn('DEEPJSONSECRET', sent)
+    self.assertIn('SAFE_DEEP_MARKER', sent)
+
   def test_replay_and_memory_view_copies_are_not_sent_and_line_numbers_hold(self):
     replay = {'type': 'api-request-blob', 'sessionId': 's1', 'hash': 'h1',
               'message': {'role': 'user', 'content': 'REPLAY_COPY'}}

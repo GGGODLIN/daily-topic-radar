@@ -1177,18 +1177,81 @@ def redact_ax_tree_secrets(text):
 
 
 def _iter_strings(value):
-  if isinstance(value, str):
-    yield value
-  elif isinstance(value, dict):
-    for item in value.values():
-      yield from _iter_strings(item)
-  elif isinstance(value, list):
-    for item in value:
-      yield from _iter_strings(item)
+  # 用顯式堆疊遍歷，避免 C _json 解出的深巢狀 JSON（>1000 層）撞上 Python 遞迴上限。
+  stack = [value]
+  while stack:
+    current = stack.pop()
+    if isinstance(current, str):
+      yield current
+    elif isinstance(current, dict):
+      items = list(current.values())
+      items.reverse()
+      stack.extend(items)
+    elif isinstance(current, list):
+      items = list(current)
+      items.reverse()
+      stack.extend(items)
 
 
 # 同一筆工具輸出（例如信件的主旨與正文分欄）先一起收碼，再逐欄遮；用 context 變數傳，redact_text 的簽名維持單參數（測試與呼叫端會替換它）。
 _OTP_OBJECT_CODES = contextvars.ContextVar("otp_object_codes", default=frozenset())
+
+
+def _redact_leaf_or_key(value, key_name):
+  if key_name:
+    norm_key = re.sub(r"[^A-Za-z0-9]+", "_", key_name).upper().strip("_")
+    if PHONE_OBJ_KEY_RE.match(norm_key) and isinstance(value, str) and COMPACT_PHONE_VAL_RE.match(value.strip()):
+      return True, "[PHONE]"
+    if (
+      (sensitive_key(key_name) and not is_exempt_sensitive_value(key_name, value, raw_text=False))
+      or (key_name.strip().lower() == "key" and bare_key_secret(value))
+    ):
+      return True, "[REDACTED]"
+  if isinstance(value, (dict, list)):
+    return False, None
+  if isinstance(value, str):
+    return True, redact_text(value)
+  return True, value
+
+
+def _redact_obj_iter(value, key_name=None):
+  done, resolved = _redact_leaf_or_key(value, key_name)
+  if done:
+    return resolved
+  root = {} if isinstance(value, dict) else [None] * len(value)
+  stack = [(root, value)]
+  while stack:
+    target, source = stack.pop()
+    if isinstance(source, dict):
+      title_hint = source.get("title") if isinstance(source.get("title"), str) else ""
+      children = []
+      for key, item in source.items():
+        if key == "code" and isinstance(item, str) and title_hint:
+          item = _redact_browser_positional_secrets(item, context_hint=title_hint)
+        child_done, child_val = _redact_leaf_or_key(item, key)
+        if child_done:
+          target[key] = child_val
+        else:
+          child_container = {} if isinstance(item, dict) else [None] * len(item)
+          target[key] = child_container
+          children.append((child_container, item))
+      if children:
+        children.reverse()
+        stack.extend(children)
+    else:
+      children = []
+      for idx, item in enumerate(source):
+        child_done, child_val = _redact_leaf_or_key(item, None)
+        if child_done:
+          target[idx] = child_val
+        else:
+          child_container = {} if isinstance(item, dict) else [None] * len(item)
+          target[idx] = child_container
+          children.append((child_container, item))
+      if children:
+        children.reverse()
+        stack.extend(children)
+  return root
 
 
 def redact_obj(value, key_name=None):
@@ -1197,31 +1260,10 @@ def redact_obj(value, key_name=None):
     if codes:
       token = _OTP_OBJECT_CODES.set(codes)
       try:
-        return redact_obj(value, key_name)
+        return _redact_obj_iter(value, key_name)
       finally:
         _OTP_OBJECT_CODES.reset(token)
-  if key_name:
-    norm_key = re.sub(r"[^A-Za-z0-9]+", "_", key_name).upper().strip("_")
-    if PHONE_OBJ_KEY_RE.match(norm_key) and isinstance(value, str) and COMPACT_PHONE_VAL_RE.match(value.strip()):
-      return "[PHONE]"
-    if (
-      (sensitive_key(key_name) and not is_exempt_sensitive_value(key_name, value, raw_text=False))
-      or (key_name.strip().lower() == "key" and bare_key_secret(value))
-    ):
-      return "[REDACTED]"
-  if isinstance(value, dict):
-    title_hint = value.get("title") if isinstance(value.get("title"), str) else ""
-    out = {}
-    for key, item in value.items():
-      if key == "code" and isinstance(item, str) and title_hint:
-        item = _redact_browser_positional_secrets(item, context_hint=title_hint)
-      out[key] = redact_obj(item, key)
-    return out
-  if isinstance(value, list):
-    return [redact_obj(item) for item in value]
-  if isinstance(value, str):
-    return redact_text(value)
-  return value
+  return _redact_obj_iter(value, key_name)
 
 
 def guard_state(path, write):
