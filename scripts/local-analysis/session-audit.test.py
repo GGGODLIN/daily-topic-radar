@@ -3466,6 +3466,21 @@ class SessionAuditCliTest(unittest.TestCase):
     kept = mod.redact_obj({"input_tokens": 158458398, "max_tokens": "32768", "cache_read_input_tokens": 12})
     self.assertEqual(kept, {"input_tokens": 158458398, "max_tokens": "32768", "cache_read_input_tokens": 12})
 
+  def test_redaction_preserves_agent_usage_footer(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_agent_usage", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-11-30 retro c6 第 7 步：*_TOKENS 規則把每則子代理回報尾端的計數也遮掉；只放行已知計數欄位名，數字救援碼照遮。
+    usage = "<usage>subagent_tokens: 123456\ntool_uses: 2\nduration_ms: 654321</usage>"
+    result = {"type": "tool_result", "tool_use_id": "call_demo", "content": [{"type": "text", "text": f"Task finished.\n\n{usage}"}]}
+    row = {"type": "user", "message": {"role": "user", "content": [result]}}
+    document, *_ = mod.build_document((json.dumps(row) + "\n").encode("utf-8"))
+    self.assertIn(usage, document)
+    self.assertEqual(mod.redact_text("subagent_tokens=123456"), "subagent_tokens=123456")
+    self.assertEqual(mod.redact_obj({"subagent_tokens": 123456}), {"subagent_tokens": 123456})
+    self.assertNotIn("87654321", mod.redact_text("RECOVERY_TOKENS=87654321"))
+    self.assertEqual(mod.redact_obj({"subagent_tokens": "Zx9QwErTy7"})["subagent_tokens"], "[REDACTED]")
+
   def test_redaction_double_quoted_secret_flags_inside_command_substitution(self):
     spec = importlib.util.spec_from_file_location("session_audit_mod_dq_flags", str(SCRIPT))
     mod = importlib.util.module_from_spec(spec)
