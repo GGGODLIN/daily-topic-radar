@@ -263,7 +263,8 @@ class ReplayCase(unittest.TestCase):
     return path
 
   def run_cli(self, *args, env=None):
-    environment = {**os.environ, KEY_ENV: KEY, **(env or {})}
+    # 前置判讀模型壞掉的情境會照正式節奏等 25 分鐘重試；測試歸零。
+    environment = {**os.environ, KEY_ENV: KEY, "RETRO_JUDGE_RETRY_WAITS": "0,0,0,0", **(env or {})}
     result = subprocess.run([sys.executable, "-I", str(SCRIPT), *[str(a) for a in args]],
                             text=True, capture_output=True, env=environment)
     payload = json.loads(result.stdout) if result.stdout.strip().startswith("{") else {}

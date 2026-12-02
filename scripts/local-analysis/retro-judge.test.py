@@ -216,7 +216,9 @@ class JudgeCLI(unittest.TestCase):
       argv += ["--timeout", str(timeout)]
     if apply:
       argv.append("--apply")
-    result = subprocess.run(argv, text=True, capture_output=True, env={**os.environ, **(env or {})})
+    # 暫時性失敗會照正式節奏等 25 分鐘重試；測試歸零，次數仍是 4 次。
+    no_wait = {"RETRO_JUDGE_RETRY_WAITS": "0,0,0,0"}
+    result = subprocess.run(argv, text=True, capture_output=True, env={**os.environ, **no_wait, **(env or {})})
     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
     self.assertNotIn("Traceback", result.stderr)
     if code == 0:
@@ -607,7 +609,7 @@ class JudgeCLI(unittest.TestCase):
       old=group("old-run-", violated=6, followed=4, marked=True),
       new=group("new-run-", violated=2, followed=8, marked=True),
     )
-    no_wait = {"RETRO_JUDGE_429_WAITS": "0,0,0,0"}
+    no_wait = {"RETRO_JUDGE_RETRY_WAITS": "0,0,0,0"}
 
     def limited(times):
       def reply(index, raw):
@@ -632,8 +634,35 @@ class JudgeCLI(unittest.TestCase):
     self.assertEqual(len(stuck.requests), 10)
     self.assertEqual((self.store / "records.jsonl").read_bytes(), before)
 
-    # 其他 HTTP 錯誤不重試。
-    broken = self.fake(lambda index, raw: (500, {"error": "boom"}, 0) if index == 2 else FakeModel().by_marker(index, raw))
+    # 2026-12-02 retro：Gemini 上游塞車時 20 次呼叫幾乎每輪都有一次 503 或逾時，整份作廢後重跑 4 小時都沒判成。
+    # 上游暫時性失敗（5xx、逾時）只重送那一次呼叫，前面已判的不重來。
+    def flaky(failing_index, status=None, delay=0):
+      def reply(index, raw):
+        if index == failing_index:
+          return (status or 200), ({"error": "overloaded"} if status else None), delay
+        return FakeModel().by_marker(index, raw)
+      return reply
+
+    overloaded = self.fake(flaky(2, status=503))
+    out = self.judge(spec, model=overloaded, apply=True, env=no_wait)
+    self.assertEqual(out["verdict"], "effective")
+    self.assertEqual(len(overloaded.requests), 21)
+
+    slow = self.fake(flaky(2, delay=3))
+    out = self.judge(spec, model=slow, timeout=1, env=no_wait)
+    self.assertEqual(out["verdict"], "effective")
+    self.assertEqual(len(slow.requests), 21)
+
+    # 一直 503 也照舊失敗、不寫判定。
+    down = self.fake(lambda index, raw: (503, {"error": "overloaded"}, 0) if index >= 2 else FakeModel().by_marker(index, raw))
+    error = self.judge(spec, model=down, apply=True, code=3, env=no_wait)
+    self.assertEqual(error["failure"], "http_error")
+    self.assertIn("503", error["error"])
+    self.assertEqual(len(down.requests), 7)
+    self.assertEqual((self.store / "records.jsonl").read_bytes(), before)
+
+    # 請求本身有錯（4xx）重送也不會好，不重試。
+    broken = self.fake(lambda index, raw: (400, {"error": "bad request"}, 0) if index == 2 else FakeModel().by_marker(index, raw))
     error = self.judge(spec, model=broken, apply=True, code=3, env=no_wait)
     self.assertEqual(error["failure"], "http_error")
     self.assertEqual(len(broken.requests), 3)
