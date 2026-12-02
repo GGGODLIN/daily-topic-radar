@@ -16,8 +16,8 @@
 # 若以本機 HEAD 為基準，尚未推上去的匯出內容會讓下週比對出「沒有差異」而靜默消失。本機另保留一條無關歷史的舊 main 分支，HEAD 被切過去時基準也會變垃圾。
 # 本 channel 唯讀、不 fetch、不連網，所以 origin/main 只和最後一次 fetch 一樣新；報告會註明，並在 HEAD 與 origin/main 不同時多標一行 ⚠️。
 #
-# 第 3 關的提示、模型路由（原生 Claude 用 native Opus、其餘啟動方式走本機 CLIProxyAPI 的 Luna(max)）與判讀都在
-# ~/.claude/scripts/harness-export/gate3-review.sh，與 publish.sh 共用；路由仍與 recap-daily.sh 的 run_recap 同一套。
+# 第 3 關的提示、模型路由（原生 Claude 用 native Opus、其餘啟動方式走本機 relay，依控制列「背景：品質／省錢」選 Sol 或 5.6 Luna）與判讀都在
+# ~/.claude/scripts/harness-export/gate3-review.sh，與 publish.sh 共用；原生／relay 的路由骨架仍與 recap-daily.sh 的 run_recap 同一套。
 # 以下 PUBLISH_CANDIDATE_* 覆寫只給測試與手動把路徑導到別處用。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd /

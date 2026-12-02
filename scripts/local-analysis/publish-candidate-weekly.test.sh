@@ -399,13 +399,18 @@ cat > "$W/keys.env" <<'KEYS'
 CLIPROXY_BASE_URL=http://127.0.0.1:8317
 CLIPROXY_KEY_CC=fixture-token
 KEYS
-printf 'GPT_LUNA=fixture-luna\n' > "$W/gpt-models.env"
-run_channel diff ok CC_VENDOR=ccp-free PUBLISH_CANDIDATE_KEYS_FILE="$W/keys.env" PUBLISH_CANDIDATE_GPT_MODELS_FILE="$W/gpt-models.env"
+# relay 模型跟控制列「背景：品質／省錢」走；狀態檔指向暫存檔，測試不讀真實開關。
+printf '{"mode":"eco"}' > "$W/bg-mode.json"
+run_channel diff ok CC_VENDOR=ccp-free PUBLISH_CANDIDATE_KEYS_FILE="$W/keys.env" GATE3_BG_MODE_STATE_FILE="$W/bg-mode.json"
 ROUTE="$(cat "$W/route.capture" 2>/dev/null)"
-assert_contains "relay route uses Luna(max)" "model=fixture-luna(max)" "$ROUTE"
+assert_contains "relay route in saving mode uses 5.6 Luna(max)" "model=gpt-5.6-luna(max)" "$ROUTE"
 assert_contains "relay route goes to the local relay" "base_url=http://127.0.0.1:8317" "$ROUTE"
+printf '{"mode":"quality"}' > "$W/bg-mode.json"
+run_channel diff ok CC_VENDOR=ccp-free PUBLISH_CANDIDATE_KEYS_FILE="$W/keys.env" GATE3_BG_MODE_STATE_FILE="$W/bg-mode.json"
+ROUTE="$(cat "$W/route.capture" 2>/dev/null)"
+assert_contains "relay route in quality mode uses Sol(max)" "model=gpt-6.2-sol(max)" "$ROUTE"
 printf 'CLIPROXY_BASE_URL=http://example.invalid:8317\nCLIPROXY_KEY_CC=x\n' > "$W/keys.env"
-run_channel diff ok CC_VENDOR=ccp-free PUBLISH_CANDIDATE_KEYS_FILE="$W/keys.env" PUBLISH_CANDIDATE_GPT_MODELS_FILE="$W/gpt-models.env"; R="$(report)"
+run_channel diff ok CC_VENDOR=ccp-free PUBLISH_CANDIDATE_KEYS_FILE="$W/keys.env" GATE3_BG_MODE_STATE_FILE="$W/bg-mode.json"; R="$(report)"
 assert_contains "non-local relay URL is refused → gate 3 not completed" "第 3 關未完成" "$R"
 
 # ---------------------------------------------------------------- 13. 已接受路徑的 FINDING 原文照樣給使用者看
