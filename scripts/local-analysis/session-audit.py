@@ -3776,6 +3776,11 @@ def refresh(connection, projects, self_id, time_window=None):
   return found
 
 
+def legs_for_mode(normal, eco, bg_mode):
+  # 控制列切到省錢時改走較便宜的群組；沒設省錢線就照常，切換不會讓某條線消失。
+  return eco if bg_mode == "eco" and eco else normal
+
+
 def parse_legs(text):
   legs = []
   for item in filter(None, (part.strip() for part in text.split(","))):
@@ -4099,9 +4104,10 @@ def cmd_run(args):
       resume_shadow(session_key, analyzer)
 
     # 平常只追新 session，走 free、名額小；開回填批次時才換成高併發的直連腿，批次進 review 後下一輪自動退回。
-    configured = parse_legs(args.backfill_legs if mode["backfill"] and args.backfill_legs else args.direct_legs)
+    backfill_legs = legs_for_mode(args.backfill_legs, args.eco_backfill_legs, bg_mode)
+    configured = parse_legs(backfill_legs if mode["backfill"] and backfill_legs else args.direct_legs)
     # 備用線只給增量用：平常不接新工作，主線冷卻中或積壓太久才補上。回填本來就是多條平行線，不再疊一層。
-    standby = [] if mode["backfill"] else parse_legs(args.standby_legs)
+    standby = [] if mode["backfill"] else parse_legs(legs_for_mode(args.standby_legs, args.eco_standby_legs, bg_mode))
     standby_slots = dict(standby)
     primary = {alias for alias, _ in configured}
     base = args.max_sessions
@@ -5561,6 +5567,9 @@ def build_parser():
   parser.add_argument("--backfill-legs", default="")
   # 增量的備用線，格式同 --direct-legs：主線冷卻中，或最早一份等待中的新來源等超過上線時才接工作，降到下線以內才停。
   parser.add_argument("--standby-legs", default="")
+  # bg-mode.json 為 eco 時取代 --backfill-legs／--standby-legs 的省錢線，格式相同；不給就沿用原線。
+  parser.add_argument("--eco-backfill-legs", default="")
+  parser.add_argument("--eco-standby-legs", default="")
   parser.add_argument("--shadow-legs", default="")
   parser.add_argument("--shadow-started-at", default="")
   parser.add_argument(

@@ -20,6 +20,13 @@ STANDBY = 'audit-tail:10'
 HOUR = 3600
 
 
+def load_session_audit():
+  module_spec = importlib.util.spec_from_file_location('session_audit_module', Path(__file__).with_name('session-audit.py'))
+  module = importlib.util.module_from_spec(module_spec)
+  module_spec.loader.exec_module(module)
+  return module
+
+
 def served(model, content):
   return json.dumps({"model": f"served-{model}", "choices": [{"finish_reason": "stop", "message": {"content": content}}]})
 
@@ -110,6 +117,32 @@ class StandbyTests(population.PopulationTests):
     self.assertEqual({model for model, _ in seen}, {'gemini-pro-low', 'audit-tail'})
     self.assertLessEqual(peak['gemini-pro-low'], 2)
     self.assertEqual(self.statuses(url), {'complete'})
+
+  def run_in_mode(self, url, mode):
+    bg_mode_file = self.state.parent / f'bg-mode-{mode}.json'
+    bg_mode_file.write_text(json.dumps({'mode': mode}))
+    flags = [*self.flags(url), '--direct-legs', PRIMARY, '--standby-legs', STANDBY,
+             '--eco-standby-legs', 'audit-tail-eco:10', '--bg-mode-file', str(bg_mode_file), '--max-sessions', '2']
+    done = self.cli(['run', *flags], timeout=60)
+    self.assertEqual(done.returncode, 0, done.stderr)
+
+  def test_eco_mode_sends_the_backlog_to_the_eco_standby(self):
+    self.sessions(12, age=20 * HOUR)
+    url, seen, _ = self.tracking()
+    self.run_in_mode(url, 'eco')
+    self.assertEqual({model for model, _ in seen}, {'gemini-pro-low', 'audit-tail-eco'})
+
+  def test_quality_mode_keeps_the_quality_standby(self):
+    self.sessions(12, age=20 * HOUR)
+    url, seen, _ = self.tracking()
+    self.run_in_mode(url, 'quality')
+    self.assertEqual({model for model, _ in seen}, {'gemini-pro-low', 'audit-tail'})
+
+  def test_eco_lines_replace_their_quality_lines_only_in_eco_mode(self):
+    audit = load_session_audit()
+    self.assertEqual(audit.legs_for_mode('swe2-high:5', 'swe2-high-eco:5', 'eco'), 'swe2-high-eco:5')
+    self.assertEqual(audit.legs_for_mode('swe2-high:5', 'swe2-high-eco:5', 'quality'), 'swe2-high:5')
+    self.assertEqual(audit.legs_for_mode('swe2-high:5', '', 'eco'), 'swe2-high:5', 'No eco line configured keeps the quality line')
 
   def test_backlog_switch_holds_between_the_lines_and_closes_below_the_off_line(self):
     _, url = self.provider()
