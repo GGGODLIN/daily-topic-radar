@@ -11,7 +11,7 @@ PROJECTS="${SESSION_AUDIT_PROJECTS:-$HOME/.claude/projects}"
 STARTED_AT="${SESSION_AUDIT_STARTED_AT:?SESSION_AUDIT_STARTED_AT must be the deployment cutoff}"
 SHADOW_STARTED_AT="${SESSION_AUDIT_SHADOW_STARTED_AT:-2026-11-15T00:00:00+08:00}"
 
-# 平常只追新增 session：主線是 Magpie 的 bg-audit-primary（Hydrogen:high，最多同時 2 個）；quality 模式另開獨立副軌 bg-audit-shadow（2 槽）。
+# 平常只追新增 session：主線是 Magpie 的 bg-audit-primary（成員以 Magpie group/bg-audit-primary 設定為準，最多同時 2 個）；quality 模式另開獨立副軌 bg-audit-shadow（2 槽）。
 # 一回 402／429／503 就冷卻並改走備用 audit-tail（10 槽，成員以 Magpie group/audit-tail 設定為準）；最早一份等待中的新 session 等超過 16 小時也開備用，降到 2 小時以內才關
 # （使用者 2026-10-17 決定，經 GPT-6 審查修訂）。開回填批次時改走兩條平行直連線各 5 槽（swe2-high:5,mimo26-pool:5），批次進 review 後下一輪自動退回。
 # 控制列切到省錢（bg-mode.json 為 eco）時，備用線與回填線改走 *-eco 群組（使用者 2026-12-02 拍板：品質用 Sol 6.2、省錢用 Luna，GPT 吃緊時可切回）。
