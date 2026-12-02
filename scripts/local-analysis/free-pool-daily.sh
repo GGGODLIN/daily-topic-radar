@@ -1,7 +1,9 @@
 #!/bin/bash
 # free-pool-daily.sh — /daily-local workflow 的 free-pool channel（2026-09-21 建）。
 #
-# kind: 'shell'——零 LLM。偵測 free、free-smart、glm53-pool、mimopro-pool 各腿的三層死法：
+# kind: 'shell'——零 LLM。偵測 16 個免費／經濟／號池群組（free、free-smart、glm53-pool、mimopro-pool、
+#   un-free、ysk-free、ds-free、luna-free 等）各腿的三層死法，並先跑 magpie-rot-audit.py 核對獨立台帳
+#   到期日、公開零價 API 與 24h 跨商備援遮蔽（將已過期／轉收費對象排除在 hello 外防誤打扣費）：
 #   過程沒開（gateway / port）／認證・額度死（402、401/403、429）／腿在 gateway 上解析不到。
 # 拓樸（2026-10-15 改）：Magpie 當天正式接管號池（證據 ~/.magpie-machine/evidence/
 #   formal-pool-cutover-20261015.json、formal-retired-services-20261015.json、
@@ -72,7 +74,9 @@ RELAY_STATUS="${FREE_POOL_TOKEN_AUDIT:-$HOME/Desktop/projects/cliproxyapi-setup/
 ROT_AUDIT="${FREE_POOL_ROT_AUDIT:-$SCRIPT_DIR/magpie-rot-audit.py}"
 
 FINDINGS="$LOG_DIR/.free-pool-findings-$DATE.tmp"
+UNSAFE_TARGETS="$LOG_DIR/.free-pool-unsafe-$DATE.tmp"
 : > "$FINDINGS"
+: > "$UNSAFE_TARGETS"
 
 add_finding() { printf '%s\t%s\n' "$1" "$2" >> "$FINDINGS"; }
 
@@ -108,15 +112,43 @@ http_code() {
   elif [[ "$ar_code" != "200" ]]; then
     add_finding C "[agentrouter] liveliness 回 HTTP ${ar_code}"
   fi
+} > "$LOG" 2>&1 || true
 
+# 先跑腐化與公開零價對帳，將已過期／轉收費／漏登對象寫入 UNSAFE_TARGETS，避免下方 hello 誤打扣費。
+rot_probe_zero="1"
+[[ "$gateway_code" != "200" ]] && rot_probe_zero="0"
+rot_rc=0
+rot_raw=$(
+  LOCAL_ANALYSIS_DATE="$DATE" \
+  MAGPIE_ROT_PROVIDERS="$MAGPIE_PROVIDERS" \
+  FREE_POOL_MAGPIE_URL="$MAGPIE_URL" \
+  MAGPIE_ROT_PROBE_ZERO_TRAFFIC="$rot_probe_zero" \
+  MAGPIE_ROT_UNSAFE_OUT="$UNSAFE_TARGETS" \
+  "$PY" "$ROT_AUDIT" --daily-report 2>>"$LOG"
+) || rot_rc=$?
+if [[ "$rot_rc" -ne 0 || -z "$rot_raw" ]]; then
+  echo "magpie-rot-audit --daily-report 失敗（exit ${rot_rc}）：${ROT_AUDIT}" >> "$LOG"
+  rm -f "$FINDINGS" "$UNSAFE_TARGETS"
+  echo "free-pool: magpie-rot-audit --daily-report failed (exit ${rot_rc}), see $LOG" >&2
+  exit 1
+fi
+rot_section="$rot_raw"
+rot_clean=false
+grep -qx 'Magpie 來源腐化與到期對帳無異常' <<< "$rot_section" && rot_clean=true
+
+{
   # gateway 不通時逐腿 hello 只會產出一排連線失敗，掩蓋 A 級那一條；全池死已經夠響。
   hello_out=""
   if [[ "$gateway_code" == "200" ]]; then
     hello_rc=0
-    hello_out=$("$PY" - "$MAGPIE_PROVIDERS" "$MAGPIE_URL" <<'PY'
+    hello_out=$("$PY" - "$MAGPIE_PROVIDERS" "$MAGPIE_URL" "$UNSAFE_TARGETS" <<'PY'
 import json, os, sys, time, urllib.request, urllib.error
-providers_path, base = sys.argv[1], sys.argv[2].rstrip("/")
+providers_path, base, unsafe_path = sys.argv[1], sys.argv[2].rstrip("/"), sys.argv[3]
 key = os.environ.get("FREE_POOL_MAGPIE_KEY") or ""
+unsafe_set = set()
+if os.path.isfile(unsafe_path):
+    with open(unsafe_path, encoding="utf-8") as uf:
+        unsafe_set = {ln.strip() for ln in uf if ln.strip()}
 try:
     with open(providers_path) as f:
         cfg = json.load(f)
@@ -159,6 +191,10 @@ for member in members:
     pname = prov.get("name") or pid
     if prov.get("off") is True:
         print(f"hello - {pname} {member}: provider off，略過")
+        continue
+    b_leg = base_leg(member)
+    if pid in unsafe_set or member in unsafe_set or b_leg in unsafe_set:
+        print(f"hello - {pname} {member}: 已標記過期或轉收費風險，略過探測")
         continue
     body = json.dumps({
         "model": member,
@@ -218,7 +254,9 @@ PY
   while IFS=$'\t' read -r _tag _sev _msg; do
     [[ "$_tag" == "HELLO_FAIL" ]] && add_finding "$_sev" "$_msg"
   done <<< "$hello_out"
-} > "$LOG" 2>&1 || true
+} >> "$LOG" 2>&1 || true
+rm -f "$UNSAFE_TARGETS"
+printf '%s\n' "$rot_section" >> "$LOG"
 
 day_rc=0
 day_raw=$("$PY" "$RELAY_WATCH" report 2>>"$LOG") || day_rc=$?
@@ -245,24 +283,6 @@ audit_section="$audit_raw"
 printf '%s\n' "$audit_section" >> "$LOG"
 audit_clean=false
 grep -qx 'Token 與元件健康對帳無異常' <<< "$audit_section" && audit_clean=true
-
-rot_rc=0
-rot_raw=$(
-  LOCAL_ANALYSIS_DATE="$DATE" \
-  MAGPIE_ROT_PROVIDERS="$MAGPIE_PROVIDERS" \
-  FREE_POOL_MAGPIE_URL="$MAGPIE_URL" \
-  "$PY" "$ROT_AUDIT" --daily-report 2>>"$LOG"
-) || rot_rc=$?
-if [[ "$rot_rc" -ne 0 || -z "$rot_raw" ]]; then
-  echo "magpie-rot-audit --daily-report 失敗（exit ${rot_rc}）：${ROT_AUDIT}" >> "$LOG"
-  rm -f "$FINDINGS"
-  echo "free-pool: magpie-rot-audit --daily-report failed (exit ${rot_rc}), see $LOG" >&2
-  exit 1
-fi
-rot_section="$rot_raw"
-printf '%s\n' "$rot_section" >> "$LOG"
-rot_clean=false
-grep -qx 'Magpie 來源腐化與到期對帳無異常' <<< "$rot_section" && rot_clean=true
 
 if [[ -s "$FINDINGS" ]]; then
   {

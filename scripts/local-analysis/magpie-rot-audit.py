@@ -51,52 +51,59 @@ def parse_iso_ts(raw):
 def iter_usage_since(usage_path: Path, cutoff_dt: datetime.datetime):
   """Read usage.jsonl from EOF backwards in 4MB chunks until timestamps precede cutoff_dt."""
   if not usage_path.is_file():
-    return []
+    return [], False
   chunk_size = 4 * 1024 * 1024
   matched = []
-  with usage_path.open("rb") as f:
-    f.seek(0, os.SEEK_END)
-    pos = f.tell()
-    carry = b""
-    while pos > 0:
-      read_len = min(chunk_size, pos)
-      pos -= read_len
-      f.seek(pos)
-      buf = f.read(read_len) + carry
-      lines = buf.split(b"\n")
-      if pos > 0:
-        carry = lines[0]
-        lines = lines[1:]
-      else:
-        carry = b""
-      oldest_in_chunk = None
-      for raw_line in reversed(lines):
-        raw_line = raw_line.strip()
-        if not raw_line:
-          continue
-        try:
-          row = json.loads(raw_line)
-        except ValueError:
-          continue
-        ts = parse_iso_ts(row.get("t") or row.get("time") or row.get("timestamp"))
-        if ts is None:
-          continue
-        if oldest_in_chunk is None or ts < oldest_in_chunk:
-          oldest_in_chunk = ts
-        if ts >= cutoff_dt:
-          matched.append((ts, row))
-      if oldest_in_chunk is not None and oldest_in_chunk < cutoff_dt - datetime.timedelta(hours=6):
-        break
+  try:
+    with usage_path.open("rb") as f:
+      f.seek(0, os.SEEK_END)
+      pos = f.tell()
+      carry = b""
+      while pos > 0:
+        read_len = min(chunk_size, pos)
+        pos -= read_len
+        f.seek(pos)
+        buf = f.read(read_len) + carry
+        lines = buf.split(b"\n")
+        if pos > 0:
+          carry = lines[0]
+          lines = lines[1:]
+        else:
+          carry = b""
+        oldest_in_chunk = None
+        for raw_line in reversed(lines):
+          raw_line = raw_line.strip()
+          if not raw_line:
+            continue
+          try:
+            row = json.loads(raw_line)
+          except ValueError:
+            continue
+          ts = parse_iso_ts(row.get("t") or row.get("time") or row.get("timestamp"))
+          if ts is None:
+            continue
+          if oldest_in_chunk is None or ts < oldest_in_chunk:
+            oldest_in_chunk = ts
+          if ts >= cutoff_dt:
+            matched.append((ts, row))
+        if oldest_in_chunk is not None and oldest_in_chunk < cutoff_dt - datetime.timedelta(hours=6):
+          break
+  except OSError:
+    return [], False
   matched.reverse()
-  return matched
+  return matched, True
 
 
 def iter_routing_24h(routing_dir: Path, cutoff_24h: datetime.datetime, ref_date: datetime.date):
   if not routing_dir.is_dir():
-    return []
+    return [], ["routing 目錄不存在"]
   min_date = (ref_date - datetime.timedelta(days=2)).isoformat()
-  files = sorted(routing_dir.iterdir())
+  try:
+    files = sorted(routing_dir.iterdir())
+  except OSError as exc:
+    return [], [f"無法列舉 routing 目錄 ({type(exc).__name__})"]
   out = []
+  read_errors = []
   for p in files:
     name = p.name
     if not (name.endswith(".jsonl") or name.endswith(".jsonl.gz")):
@@ -119,9 +126,14 @@ def iter_routing_24h(routing_dir: Path, cutoff_24h: datetime.datetime, ref_date:
           if ts is not None and ts < cutoff_24h:
             continue
           out.append(rec)
-    except OSError:
-      continue
-  return out
+    except (OSError, EOFError) as exc:
+      read_errors.append(f"{name}:{type(exc).__name__}")
+  return out, read_errors
+
+
+def try_provider_id(try_obj: dict) -> str:
+  raw = str(try_obj.get("provider") or try_obj.get("id") or "")
+  return raw.split("@", 1)[0].split(":", 1)[0]
 
 
 def fetch_endpoint_fallback(base_models_url: str, mid: str):
@@ -142,19 +154,21 @@ def fetch_endpoint_fallback(base_models_url: str, mid: str):
 
 def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: datetime.date, warn_days: int):
   findings = []
+  unsafe_targets = {f"{pid}/{m}" for m in free_models}
   req = urllib.request.Request(url, headers={"User-Agent": "magpie-rot-audit/1.0"})
   try:
     with urllib.request.urlopen(req, timeout=15) as r:
       payload = json.loads(r.read().decode("utf-8", errors="replace"))
   except Exception as exc:
     findings.append(f"⚠ [公開查價失敗] `{pid}` 無法讀取定價目錄（{type(exc).__name__}）——零價狀態未驗證")
-    return findings
+    return findings, {pid} | unsafe_targets
 
   items = payload.get("data") if isinstance(payload, dict) else payload
   if not isinstance(items, list):
     findings.append(f"⚠ [公開查價失敗] `{pid}` 定價目錄格式非預期——零價狀態未驗證")
-    return findings
+    return findings, {pid} | unsafe_targets
 
+  flagged = set()
   catalog = {str(m.get("id")): m for m in items if isinstance(m, dict) and m.get("id")}
   for mid in sorted(set(free_models)):
     entry = catalog.get(mid)
@@ -162,19 +176,33 @@ def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: d
       entry = fetch_endpoint_fallback(url, mid)
     if entry is None:
       findings.append(f"⚠ [免費型號下架] `{pid}/{mid}` 已不在上游公開目錄")
+      flagged.add(f"{pid}/{mid}")
       continue
     pricing = entry.get("pricing")
     if not isinstance(pricing, dict):
       findings.append(f"⚠ [公開查價缺欄] `{pid}/{mid}` 公開目錄缺少 `pricing` 欄位")
+      flagged.add(pid)
+      flagged.add(f"{pid}/{mid}")
+      continue
+    raw_in = pricing.get("prompt") if "prompt" in pricing else pricing.get("input")
+    raw_out = pricing.get("completion") if "completion" in pricing else pricing.get("output")
+    if raw_in is None or raw_out is None:
+      findings.append(f"⚠ [公開查價缺欄] `{pid}/{mid}` 公開目錄缺少輸入或輸出單價欄位 `{pricing}`")
+      flagged.add(pid)
+      flagged.add(f"{pid}/{mid}")
       continue
     try:
-      p_in = float(pricing.get("prompt", pricing.get("input", "0")))
-      p_out = float(pricing.get("completion", pricing.get("output", "0")))
+      p_in = float(raw_in)
+      p_out = float(raw_out)
     except (TypeError, ValueError):
       findings.append(f"⚠ [公開查價異常] `{pid}/{mid}` 無法解析價格欄位 `{pricing}`")
+      flagged.add(pid)
+      flagged.add(f"{pid}/{mid}")
       continue
     if p_in != 0.0 or p_out != 0.0:
       findings.append(f"⚠ [限免轉收費] `{pid}/{mid}` 上游公開單價已非零（prompt={p_in}, completion={p_out}）")
+      flagged.add(pid)
+      flagged.add(f"{pid}/{mid}")
     exp_raw = entry.get("expiration_date")
     if isinstance(exp_raw, str) and len(exp_raw) >= 10:
       try:
@@ -182,11 +210,12 @@ def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: d
         days_left = (exp_date - ref_date).days
         if days_left < 0:
           findings.append(f"⚠ [限免型號已過期] `{pid}/{mid}` 公開 `expiration_date={exp_date.isoformat()}` 已過期")
+          flagged.add(f"{pid}/{mid}")
         elif days_left <= warn_days:
           findings.append(f"⚠ [限免型號即將到期] `{pid}/{mid}` 公開 `expiration_date={exp_date.isoformat()}`（剩 {days_left} 天）")
       except ValueError:
         pass
-  return findings
+  return findings, flagged
 
 
 def pick_probe_model(prov: dict, listed_models: set[str]):
@@ -325,6 +354,7 @@ def main(argv=None):
       pass
 
   findings = []
+  unsafe_targets = set()
 
   # 1. 台帳覆蓋與到期日檢查
   tracked_count = 0
@@ -332,21 +362,39 @@ def main(argv=None):
     meta = ledger_sources.get(pid)
     if not isinstance(meta, dict):
       findings.append(f"⚠ [台帳漏登] `{pid}` 已啟用但未登錄於 `magpie-sources-ledger.json`（請補計費模式與到期日）")
+      unsafe_targets.add(pid)
       continue
     tracked_count += 1
     exp_raw = meta.get("expires_at")
     warn_days = int(meta.get("warn_days_before", 7))
     overage = meta.get("overage_behavior") or "unknown"
     if isinstance(exp_raw, str) and exp_raw.strip():
-      try:
-        exp_date = datetime.date.fromisoformat(exp_raw.strip()[:10])
-        days_left = (exp_date - ref_date).days
-        if days_left < 0:
-          findings.append(f"⚠ [促銷已過期] `{pid}` 台帳到期日為 {exp_date.isoformat()}（已過期 {-days_left} 天）但仍啟用（overage={overage}）")
-        elif days_left <= warn_days:
-          findings.append(f"⚠ [即將到期] `{pid}` 將於 {exp_date.isoformat()} 到期（剩 {days_left} 天，overage={overage}）")
-      except ValueError:
-        findings.append(f"⚠ [台帳格式錯誤] `{pid}` 的 `expires_at={exp_raw!r}` 非有效 YYYY-MM-DD")
+      raw_s = exp_raw.strip()
+      if "T" in raw_s:
+        exp_dt = parse_iso_ts(raw_s)
+        if exp_dt is None:
+          findings.append(f"⚠ [台帳格式錯誤] `{pid}` 的 `expires_at={exp_raw!r}` 非有效 ISO-8601")
+          unsafe_targets.add(pid)
+        else:
+          delta_sec = (exp_dt - now_dt).total_seconds()
+          days_left = int(delta_sec // 86400)
+          if delta_sec <= 0:
+            findings.append(f"⚠ [促銷已過期] `{pid}` 台帳到期時刻為 {raw_s} 但仍啟用（overage={overage}）")
+            unsafe_targets.add(pid)
+          elif days_left <= warn_days:
+            findings.append(f"⚠ [即將到期] `{pid}` 將於 {raw_s} 到期（剩 {days_left} 天，overage={overage}）")
+      else:
+        try:
+          exp_date = datetime.date.fromisoformat(raw_s[:10])
+          days_left = (exp_date - ref_date).days
+          if days_left < 0:
+            findings.append(f"⚠ [促銷已過期] `{pid}` 台帳到期日為 {exp_date.isoformat()}（已過期 {-days_left} 天）但仍啟用（overage={overage}）")
+            unsafe_targets.add(pid)
+          elif days_left <= warn_days:
+            findings.append(f"⚠ [即將到期] `{pid}` 將於 {exp_date.isoformat()} 到期（剩 {days_left} 天，overage={overage}）")
+        except ValueError:
+          findings.append(f"⚠ [台帳格式錯誤] `{pid}` 的 `expires_at={exp_raw!r}` 非有效 YYYY-MM-DD")
+          unsafe_targets.add(pid)
 
   # 2. 空群組風險（群組啟用且有成員，但所有成員所屬 provider 均已 off）
   for g in groups_list:
@@ -404,12 +452,24 @@ def main(argv=None):
               free_models.append(sub)
       if free_models:
         warn_days = int(meta.get("warn_days_before", 7))
-        findings.extend(check_public_pricing(pid, pricing_url, free_models, ref_date, warn_days))
+        p_findings, p_flagged = check_public_pricing(pid, pricing_url, free_models, ref_date, warn_days)
+        findings.extend(p_findings)
+        unsafe_targets.update(p_flagged)
+
+  unsafe_out = (os.environ.get("MAGPIE_ROT_UNSAFE_OUT") or "").strip()
+  if unsafe_out:
+    try:
+      Path(unsafe_out).write_text("\n".join(sorted(unsafe_targets)) + ("\n" if unsafe_targets else ""), encoding="utf-8")
+    except OSError as exc:
+      print(f"magpie-rot-audit: failed writing unsafe targets ({unsafe_out}): {exc}", file=sys.stderr)
+      return 1
 
   # 4. 用量與路由對帳（7d 流量分母＋24h 402/410 終端錯誤＋24h 跨商備援遮蔽）
   cutoff_7d = now_dt - datetime.timedelta(days=7)
   cutoff_24h = now_dt - datetime.timedelta(hours=24)
-  usage_7d = iter_usage_since(usage_path, cutoff_7d)
+  usage_7d, usage_ok = iter_usage_since(usage_path, cutoff_7d)
+  if not usage_ok:
+    findings.append(f"⚠ [用量帳本缺失] 無法讀取 `{usage_path.name}`——7 天流量未驗證，已略過零流量主動探測以免盲打全池")
 
   req_count_7d = Counter()
   term_err_24h = defaultdict(Counter)
@@ -436,7 +496,9 @@ def main(argv=None):
       extra = f"（{sample}）" if sample else ""
       findings.append(f"⚠ [餘額／下架拒絕] 啟用中的 `{pid}` 過去 24 小時出現 HTTP {code} ×{cnt}{extra}")
 
-  routing_24h = iter_routing_24h(routing_dir, cutoff_24h, ref_date)
+  routing_24h, routing_errs = iter_routing_24h(routing_dir, cutoff_24h, ref_date)
+  if routing_errs:
+    findings.append(f"⚠ [路由紀錄讀取異常] `{', '.join(routing_errs[:3])}`——跨商備援遮蔽未完整驗證")
   fb_pairs = Counter()
   fb_reasons = defaultdict(Counter)
   for rec in routing_24h:
@@ -449,16 +511,16 @@ def main(argv=None):
     last_status = last.get("status") or rec.get("status") or 0
     if first_status == 200 or not (200 <= int(last_status) < 300):
       continue
-    p1 = first.get("provider") or ""
+    p1 = try_provider_id(first)
     m1 = first.get("model") or ""
-    p2 = last.get("provider") or ""
+    p2 = try_provider_id(last)
     if not p1 or not p2 or p1 == p2:
       continue
     if p1 not in enabled_pids:
       continue
     key_pair = (f"{p1}/{m1}" if m1 else p1, p2)
     fb_pairs[key_pair] += 1
-    err_s = str(first.get("error") or f"HTTP {first_status}")[:80]
+    err_s = str(first.get("error") or first.get("fail") or f"HTTP {first_status}")[:80]
     fb_reasons[key_pair][err_s] += 1
 
   for (leg1, p2), cnt in fb_pairs.most_common():
@@ -466,11 +528,14 @@ def main(argv=None):
       top_err = fb_reasons[(leg1, p2)].most_common(1)[0][0]
       findings.append(f"⚠ [備援遮蔽／灰故障] 首腿 `{leg1}` 過去 24 小時失敗並退至 `{p2}` 接手 ×{cnt}（主因：{top_err}）")
 
-  # 5. 7 天零流量啟用來源主動探測（使用者拍板 1.b）
-  zero_pids = [pid for pid in enabled_pids if req_count_7d[pid] == 0 and pid not in probed_already]
+  # 5. 7 天零流量啟用來源主動探測（使用者拍板 1.b；跳過已過期／轉收費／缺帳本者）
+  zero_pids = (
+    [pid for pid in enabled_pids if req_count_7d[pid] == 0 and pid not in probed_already and pid not in unsafe_targets]
+    if usage_ok else []
+  )
   probed_ok = 0
   skipped_decide = 0
-  if do_probe_zero and zero_pids:
+  if do_probe_zero and usage_ok and zero_pids:
     listed_models = set()
     try:
       with urllib.request.urlopen(f"{gateway_url}/models", timeout=10) as r:

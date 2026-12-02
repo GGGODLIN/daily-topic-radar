@@ -181,6 +181,7 @@ class MagpieRotAuditTest(unittest.TestCase):
       "providers": [
         {"id": "openrouter", "models": ["acme/free-chat:free"]},
         {"id": "dormant", "models": ["m1"]},
+        {"id": "stale-zero", "models": ["z1"]},
         {"id": "mystery-new", "models": ["x1"]},
         {"id": "retired", "off": True, "models": ["m2"]},
       ],
@@ -188,7 +189,7 @@ class MagpieRotAuditTest(unittest.TestCase):
         {"id": "dead-group", "members": ["retired/m2"]},
       ],
     }))
-    # Set dormant expired and kiro expiring within 7 days
+    # Set dormant expired (must NOT be probed!), stale-zero valid zero-traffic (will be probed -> 402), openrouter expiring in 2d
     self.ledger_file.write_text(json.dumps({
       "sources": {
         "openrouter": {
@@ -204,32 +205,39 @@ class MagpieRotAuditTest(unittest.TestCase):
           "warn_days_before": 7,
           "overage_behavior": "bills_payment_method",
         },
+        "stale-zero": {
+          "billing_mode": "free_isolated",
+          "expires_at": None,
+          "warn_days_before": 7,
+          "overage_behavior": "reject_402_or_429",
+        },
         "kiro": {
           "billing_mode": "promo_credit",
-          "expires_at": "2026-12-31",
+          "expires_at": "2026-12-31T23:59:59-08:00",
           "warn_days_before": 7,
           "overage_behavior": "reject_402_or_429",
         },
       }
     }))
-    # 24h 402 on openrouter + mystery-new has traffic so only dormant is zero-traffic
+    # 24h 402 on openrouter + mystery-new has traffic so dormant (expired) and stale-zero (active) have 0 traffic
     self.usage_file.write_text("\n".join([
       json.dumps({"t": "2026-12-03T12:00:00+08:00", "provider": "openrouter", "status": 402, "err": "Insufficient wallet balance"}),
       json.dumps({"t": "2026-12-03T12:05:00+08:00", "provider": "mystery-new", "status": 200}),
     ]) + "\n")
-    # 10 cross-provider fallbacks in gzipped routing file
+    # 10 cross-provider fallbacks in gzipped routing file using Magpie's real tries[].id ("<provider>@<acct>") schema
     with gzip.open(self.routing_dir / "2026-12-03.jsonl.gz", "wt", encoding="utf-8") as gz:
       for _ in range(10):
         gz.write(json.dumps({
           "t": "2026-12-03T11:00:00+08:00",
           "status": 200,
           "tries": [
-            {"provider": "openrouter", "model": "acme/free-chat:free", "status": 429, "error": "rate limited"},
-            {"provider": "mystery-new", "model": "x1", "status": 200},
+            {"id": "openrouter@pool-1", "model": "acme/free-chat:free", "status": 429, "fail": "rate limited"},
+            {"id": "mystery-new@acct-a", "model": "x1", "status": 200},
           ],
         }) + "\n")
 
-    res = self.run_audit()
+    unsafe_out = self.root / "unsafe.txt"
+    res = self.run_audit(extra_env={"MAGPIE_ROT_UNSAFE_OUT": str(unsafe_out)})
     self.assertEqual(res.returncode, 0, res.stderr)
     self.assertIn("[台帳漏登] `mystery-new`", res.stdout)
     self.assertIn("[即將到期] `openrouter` 將於 2026-12-05 到期", res.stdout)
@@ -238,7 +246,11 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.assertIn("[限免轉收費] `openrouter/acme/free-chat:free`", res.stdout)
     self.assertIn("[餘額／下架拒絕] 啟用中的 `openrouter` 過去 24 小時出現 HTTP 402 ×1", res.stdout)
     self.assertIn("[備援遮蔽／灰故障] 首腿 `openrouter/acme/free-chat:free` 過去 24 小時失敗並退至 `mystery-new` 接手 ×10", res.stdout)
-    self.assertIn("[零流量探測失敗] `dormant`", res.stdout)
+    self.assertIn("[零流量探測失敗] `stale-zero`", res.stdout)
+    # Expired dormant and untracked mystery-new must NOT be probed; unsafe_out lists expired/paid/untracked targets
+    self.assertEqual(self.srv.probed_models, ["stale-zero/z1"])
+    unsafe_lines = set(unsafe_out.read_text(encoding="utf-8").splitlines())
+    self.assertTrue({"dormant", "mystery-new", "openrouter", "openrouter/acme/free-chat:free"}.issubset(unsafe_lines))
 
   def test_boundary_below_fallback_threshold_and_decide_provider_skip(self):
     self.write_clean_fixture()
@@ -255,14 +267,36 @@ class MagpieRotAuditTest(unittest.TestCase):
           "t": "2026-12-03T11:00:00+08:00",
           "status": 200,
           "tries": [
-            {"provider": "openrouter", "model": "acme/free-chat:free", "status": 429, "error": "rate limited"},
-            {"provider": "dormant", "model": "m1", "status": 200},
+            {"id": "openrouter@acct1", "model": "acme/free-chat:free", "status": 429, "fail": "rate limited"},
+            {"id": "dormant", "model": "m1", "status": 200},
           ],
         }) + "\n")
     res = self.run_audit()
     self.assertEqual(res.returncode, 0, res.stderr)
     self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
     self.assertIn("決策端點略過 1", res.stdout)
+
+  def test_missing_usage_or_corrupt_routing_and_missing_pricing_keys_fail_loud(self):
+    self.write_clean_fixture()
+    # Pricing missing completion key -> must NOT default to 0!
+    self.srv.pricing_models = [
+      {"id": "acme/free-chat:free", "pricing": {"prompt": "0"}},
+    ]
+    # Remove usage.jsonl and plant a corrupt .jsonl.gz in routing/ + ISO timestamp expiry check
+    self.usage_file.unlink()
+    (self.routing_dir / "2026-12-03.jsonl.gz").write_bytes(b"not-a-valid-gzip")
+    led = json.loads(self.ledger_file.read_text())
+    led["sources"]["dormant"]["expires_at"] = "2026-12-03T08:57:39+08:00"
+    self.ledger_file.write_text(json.dumps(led))
+
+    res = self.run_audit(date="2026-12-03")
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[促銷已過期] `dormant` 台帳到期時刻為 2026-12-03T08:57:39+08:00", res.stdout)
+    self.assertIn("[公開查價缺欄] `openrouter/acme/free-chat:free`", res.stdout)
+    self.assertIn("[用量帳本缺失]", res.stdout)
+    self.assertIn("[路由紀錄讀取異常] `2026-12-03.jsonl.gz:", res.stdout)
+    # Missing usage.jsonl must block zero-traffic active probing so we never blindly ping all providers
+    self.assertEqual(self.srv.probed_models, [])
 
   def test_corrupt_ledger_or_providers_exits_nonzero_fail_loud(self):
     self.write_clean_fixture()

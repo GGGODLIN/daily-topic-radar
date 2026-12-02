@@ -187,12 +187,16 @@ PY
 cat > "$TMP/rot_audit_stub.py" <<'PY'
 import os
 import sys
+from pathlib import Path
 
 assert sys.argv[1:] == ["--daily-report"], sys.argv
 mode = os.environ.get("ROT_STUB_MODE", "clean")
 if mode == "fail":
     print("Traceback: rot audit crash", file=sys.stderr)
     sys.exit(1)
+unsafe_out = os.environ.get("MAGPIE_ROT_UNSAFE_OUT", "")
+if unsafe_out and mode == "anomaly":
+    Path(unsafe_out).write_text("fake-leg/fake-model\n", encoding="utf-8")
 print("## Magpie 來源腐化與到期對帳")
 print()
 print("> 資料來源：`providers.json`＋獨立台帳 `magpie-sources-ledger.json`＋近 7 天 `usage.jsonl`／24 小時 `routing/`。")
@@ -203,7 +207,7 @@ if mode == "clean":
 else:
     print("結論：⚠ 1 項腐化或到期提醒")
     print()
-    print("- ⚠ [即將到期] `vultr` 將於 2026-12-05 到期（剩 2 天，overage=cutoff_timer_armed）")
+    print("- ⚠ [限免轉收費] `fake-leg/fake-model` 上游公開單價已非零")
     print("自檢：啟用 provider 2 個｜台帳已對齊 2 個｜7 天零流量未探來源 0 個")
 PY
 
@@ -319,13 +323,17 @@ T_AUDIT_MODE="fail" run_wrapper clean ok; rc=$?
 [ "$rc" -ne 0 ] && pass "token audit crash fails the wrapper" || fail "token audit crash fails the wrapper — rc=$rc"
 assert_contains "token audit crash logged" "relay-status --daily-report 失敗" "$(cat "$log_file" 2>/dev/null)"
 
-# 6. magpie-rot-audit 有腐化或到期提醒時（即使其餘全綠）仍出報告並保留結尾 24h 段；崩潰時 fail-loud。
+# 6. magpie-rot-audit 先於 hello 執行：標記轉收費的腿不被 hello 誤打，仍出報告並保留結尾 24h 段；崩潰時 fail-loud。
 T_ROT_MODE="anomaly" run_wrapper clean ok; rc=$?
 out="$(cat "$out_file" 2>/dev/null)"
+rot_probed="$(sort -u "$TMP/models" 2>/dev/null)"
 [ "$rc" -eq 0 ] && pass "rot audit anomaly exits 0" || fail "rot audit anomaly exits 0 — rc=$rc"
 assert_not_contains "rot audit anomaly is not silent" "__SILENT__" "$out"
 assert_contains "rot audit section included" "## Magpie 來源腐化與到期對帳" "$out"
-assert_contains "rot audit expiry surfaced" "[即將到期] \`vultr\`" "$out"
+assert_contains "rot audit paid flip surfaced" "[限免轉收費] \`fake-leg/fake-model\`" "$out"
+assert_not_contains "unsafe paid leg skipped before hello probe" "fake-leg/fake-model" "$rot_probed"
+assert_contains "safe leg still probed by hello" "fake-legacy/legacy-model" "$rot_probed"
+assert_contains "unsafe skip logged in LOG" "fake-leg/fake-model: 已標記過期或轉收費風險，略過探測" "$(cat "$log_file" 2>/dev/null)"
 assert_day_section_preserved "rot audit anomaly keeps 24h section verbatim at tail" "$out" clean
 
 T_ROT_MODE="fail" run_wrapper clean ok; rc=$?
