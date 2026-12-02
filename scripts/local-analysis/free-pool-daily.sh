@@ -54,6 +54,7 @@ PY="/opt/homebrew/bin/python3"
 [[ -x "$PY" ]] || PY="$(command -v python3 || echo python3)"
 
 SI="/Users/linhancheng/code/social-info"
+SCRIPT_DIR="$SI/scripts/local-analysis"
 OUT_DIR="${FREE_POOL_OUT_DIR:-$SI/reports/local-analysis}"
 LOG_DIR="${FREE_POOL_LOG_DIR_PATH:-$SI/logs}"
 DATE="${LOCAL_ANALYSIS_DATE:-$(date +%F)}"
@@ -68,6 +69,7 @@ PORT_AR="${FREE_POOL_PORT_AR:-8002}"
 AR_URL="${FREE_POOL_AR_URL:-http://127.0.0.1:$PORT_AR}"
 RELAY_WATCH="${FREE_POOL_RELAY_WATCH:-$HOME/Desktop/projects/cliproxyapi-setup/tools/relay-watch/relay_watch.py}"
 RELAY_STATUS="${FREE_POOL_TOKEN_AUDIT:-$HOME/Desktop/projects/cliproxyapi-setup/tools/relay-status/relay_status.py}"
+ROT_AUDIT="${FREE_POOL_ROT_AUDIT:-$SCRIPT_DIR/magpie-rot-audit.py}"
 
 FINDINGS="$LOG_DIR/.free-pool-findings-$DATE.tmp"
 : > "$FINDINGS"
@@ -123,13 +125,28 @@ try:
 except Exception:
     print("HELLO_FAIL\tD\t[hello] Magpie providers.json 讀取或解析失敗——腿清單無法判定，全池 hello 證據未取得（fail-loud）")
     sys.exit(0)
+def base_leg(m):
+    for eff in (":low", ":medium", ":high", ":xhigh", ":max"):
+        if m.endswith(eff):
+            return m[:-len(eff)]
+    return m
+
+target_gids = (
+    "free", "free-smart", "glm53-pool", "mimopro-pool",
+    "un-free", "ysk-free", "ysk-free-fast", "ds-free", "luna-free",
+    "minimax31-pool", "translate-fast", "bg-mem-eco", "audit-tail-eco",
+    "legacy-free-max", "legacy-free-low", "legacy-free-smart-max",
+)
 members = []
-for gid in ("free", "free-smart", "glm53-pool", "mimopro-pool"):
+seen_bases = set()
+for gid in target_gids:
     for m in groups.get(gid, []):
-        if m not in members:
+        b = base_leg(m)
+        if b not in seen_bases:
+            seen_bases.add(b)
             members.append(m)
 if not members:
-    print("HELLO_FAIL\tD\t[hello] providers.json 內 free、free-smart、glm53-pool、mimopro-pool 都沒有任何 member——腿清單為空，全池 hello 證據未取得（fail-loud）")
+    print("HELLO_FAIL\tD\t[hello] providers.json 內所有免費／經濟池群組都沒有任何 member——腿清單為空，全池 hello 證據未取得（fail-loud）")
     sys.exit(0)
 try:
     with urllib.request.urlopen(base + "/models", timeout=10) as r:
@@ -229,6 +246,24 @@ printf '%s\n' "$audit_section" >> "$LOG"
 audit_clean=false
 grep -qx 'Token 與元件健康對帳無異常' <<< "$audit_section" && audit_clean=true
 
+rot_rc=0
+rot_raw=$(
+  LOCAL_ANALYSIS_DATE="$DATE" \
+  MAGPIE_ROT_PROVIDERS="$MAGPIE_PROVIDERS" \
+  FREE_POOL_MAGPIE_URL="$MAGPIE_URL" \
+  "$PY" "$ROT_AUDIT" --daily-report 2>>"$LOG"
+) || rot_rc=$?
+if [[ "$rot_rc" -ne 0 || -z "$rot_raw" ]]; then
+  echo "magpie-rot-audit --daily-report 失敗（exit ${rot_rc}）：${ROT_AUDIT}" >> "$LOG"
+  rm -f "$FINDINGS"
+  echo "free-pool: magpie-rot-audit --daily-report failed (exit ${rot_rc}), see $LOG" >&2
+  exit 1
+fi
+rot_section="$rot_raw"
+printf '%s\n' "$rot_section" >> "$LOG"
+rot_clean=false
+grep -qx 'Magpie 來源腐化與到期對帳無異常' <<< "$rot_section" && rot_clean=true
+
 if [[ -s "$FINDINGS" ]]; then
   {
     echo "# free-pool liveness ${DATE}"
@@ -242,11 +277,14 @@ if [[ -s "$FINDINGS" ]]; then
     if [[ "$audit_clean" == false ]]; then
       printf '%s\n\n' "$audit_section"
     fi
+    if [[ "$rot_clean" == false ]]; then
+      printf '%s\n\n' "$rot_section"
+    fi
     printf '%s\n' "$day_section"
   } > "$OUT"
   rm -f "$FINDINGS"
   echo "free-pool: findings written to $OUT"
-elif [[ "$day_clean" == false || "$audit_clean" == false ]]; then
+elif [[ "$day_clean" == false || "$audit_clean" == false || "$rot_clean" == false ]]; then
   {
     echo "# free-pool liveness ${DATE}"
     echo
@@ -254,6 +292,9 @@ elif [[ "$day_clean" == false || "$audit_clean" == false ]]; then
     echo
     if [[ "$audit_clean" == false ]]; then
       printf '%s\n\n' "$audit_section"
+    fi
+    if [[ "$rot_clean" == false ]]; then
+      printf '%s\n\n' "$rot_section"
     fi
     printf '%s\n' "$day_section"
   } > "$OUT"

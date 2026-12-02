@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""magpie-rot-audit.py — Magpie 已接入來源腐化、到期、灰故障與零流量主動健檢（唯讀提示型 detector）。
+
+Threat model（對齊 gate-authoring）：
+- 類型：提示型 detector（掛在 /daily-local 的 free-pool-daily.sh 內，非 CC PreToolUse hook）。
+- 只讀與診斷探測：不自動停用 provider、不刪路由、不改台帳；處置一律交人類拍板。
+- Fail-loud：台帳或 providers.json 缺檔／損壞時以非零退出；公開查價或零流量探測失敗一律列 ⚠，不靜默當成綠燈。
+- 明文不保證：公開 JSON 零價僅涵蓋文字輸入／輸出單價（不含 web_search 等附加費）；未提供公開價格 API 的預付／訂閱池靠台帳到期日與錯誤碼對帳，不保證即時讀到第三方後台餘額。
+"""
+
+import datetime
+import gzip
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+from pathlib import Path
+
+TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
+FALLBACK_MASK_THRESHOLD = 10
+
+
+def parse_iso_ts(raw):
+  if not raw or not isinstance(raw, str):
+    return None
+  s = raw.strip()
+  if s.endswith("Z"):
+    s = s[:-1] + "+00:00"
+  # Python 3.11+ handles nanoseconds in fromisoformat on some builds, trim >6 fractional digits safely.
+  if "." in s:
+    head, tail = s.split(".", 1)
+    tz_pos = -1
+    for idx in range(len(tail)):
+      if tail[idx] in "+-":
+        tz_pos = idx
+        break
+    if tz_pos != -1:
+      frac, tz_part = tail[:tz_pos], tail[tz_pos:]
+    else:
+      frac, tz_part = tail, ""
+    s = f"{head}.{frac[:6]}{tz_part}"
+  try:
+    dt = datetime.datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+  except ValueError:
+    return None
+
+
+def iter_usage_since(usage_path: Path, cutoff_dt: datetime.datetime):
+  """Read usage.jsonl from EOF backwards in 4MB chunks until timestamps precede cutoff_dt."""
+  if not usage_path.is_file():
+    return []
+  chunk_size = 4 * 1024 * 1024
+  matched = []
+  with usage_path.open("rb") as f:
+    f.seek(0, os.SEEK_END)
+    pos = f.tell()
+    carry = b""
+    while pos > 0:
+      read_len = min(chunk_size, pos)
+      pos -= read_len
+      f.seek(pos)
+      buf = f.read(read_len) + carry
+      lines = buf.split(b"\n")
+      if pos > 0:
+        carry = lines[0]
+        lines = lines[1:]
+      else:
+        carry = b""
+      oldest_in_chunk = None
+      for raw_line in reversed(lines):
+        raw_line = raw_line.strip()
+        if not raw_line:
+          continue
+        try:
+          row = json.loads(raw_line)
+        except ValueError:
+          continue
+        ts = parse_iso_ts(row.get("t") or row.get("time") or row.get("timestamp"))
+        if ts is None:
+          continue
+        if oldest_in_chunk is None or ts < oldest_in_chunk:
+          oldest_in_chunk = ts
+        if ts >= cutoff_dt:
+          matched.append((ts, row))
+      if oldest_in_chunk is not None and oldest_in_chunk < cutoff_dt - datetime.timedelta(hours=6):
+        break
+  matched.reverse()
+  return matched
+
+
+def iter_routing_24h(routing_dir: Path, cutoff_24h: datetime.datetime, ref_date: datetime.date):
+  if not routing_dir.is_dir():
+    return []
+  min_date = (ref_date - datetime.timedelta(days=2)).isoformat()
+  files = sorted(routing_dir.iterdir())
+  out = []
+  for p in files:
+    name = p.name
+    if not (name.endswith(".jsonl") or name.endswith(".jsonl.gz")):
+      continue
+    date_prefix = name[:10]
+    if len(date_prefix) == 10 and date_prefix[4] == "-" and date_prefix < min_date:
+      continue
+    opener = gzip.open if name.endswith(".gz") else open
+    try:
+      with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+          line = line.strip()
+          if not line:
+            continue
+          try:
+            rec = json.loads(line)
+          except ValueError:
+            continue
+          ts = parse_iso_ts(rec.get("t") or rec.get("time") or rec.get("started_at"))
+          if ts is not None and ts < cutoff_24h:
+            continue
+          out.append(rec)
+    except OSError:
+      continue
+  return out
+
+
+def fetch_endpoint_fallback(base_models_url: str, mid: str):
+  ep_url = f"{base_models_url.rstrip('/')}/{mid}/endpoints"
+  req = urllib.request.Request(ep_url, headers={"User-Agent": "magpie-rot-audit/1.0"})
+  try:
+    with urllib.request.urlopen(req, timeout=12) as r:
+      payload = json.loads(r.read().decode("utf-8", errors="replace"))
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, dict):
+      eps = data.get("endpoints") or []
+      if eps and isinstance(eps[0], dict) and isinstance(eps[0].get("pricing"), dict):
+        return {"id": data.get("id") or mid, "pricing": eps[0]["pricing"]}
+  except Exception:
+    return None
+  return None
+
+
+def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: datetime.date, warn_days: int):
+  findings = []
+  req = urllib.request.Request(url, headers={"User-Agent": "magpie-rot-audit/1.0"})
+  try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+      payload = json.loads(r.read().decode("utf-8", errors="replace"))
+  except Exception as exc:
+    findings.append(f"⚠ [公開查價失敗] `{pid}` 無法讀取定價目錄（{type(exc).__name__}）——零價狀態未驗證")
+    return findings
+
+  items = payload.get("data") if isinstance(payload, dict) else payload
+  if not isinstance(items, list):
+    findings.append(f"⚠ [公開查價失敗] `{pid}` 定價目錄格式非預期——零價狀態未驗證")
+    return findings
+
+  catalog = {str(m.get("id")): m for m in items if isinstance(m, dict) and m.get("id")}
+  for mid in sorted(set(free_models)):
+    entry = catalog.get(mid)
+    if entry is None:
+      entry = fetch_endpoint_fallback(url, mid)
+    if entry is None:
+      findings.append(f"⚠ [免費型號下架] `{pid}/{mid}` 已不在上游公開目錄")
+      continue
+    pricing = entry.get("pricing")
+    if not isinstance(pricing, dict):
+      findings.append(f"⚠ [公開查價缺欄] `{pid}/{mid}` 公開目錄缺少 `pricing` 欄位")
+      continue
+    try:
+      p_in = float(pricing.get("prompt", pricing.get("input", "0")))
+      p_out = float(pricing.get("completion", pricing.get("output", "0")))
+    except (TypeError, ValueError):
+      findings.append(f"⚠ [公開查價異常] `{pid}/{mid}` 無法解析價格欄位 `{pricing}`")
+      continue
+    if p_in != 0.0 or p_out != 0.0:
+      findings.append(f"⚠ [限免轉收費] `{pid}/{mid}` 上游公開單價已非零（prompt={p_in}, completion={p_out}）")
+    exp_raw = entry.get("expiration_date")
+    if isinstance(exp_raw, str) and len(exp_raw) >= 10:
+      try:
+        exp_date = datetime.date.fromisoformat(exp_raw[:10])
+        days_left = (exp_date - ref_date).days
+        if days_left < 0:
+          findings.append(f"⚠ [限免型號已過期] `{pid}/{mid}` 公開 `expiration_date={exp_date.isoformat()}` 已過期")
+        elif days_left <= warn_days:
+          findings.append(f"⚠ [限免型號即將到期] `{pid}/{mid}` 公開 `expiration_date={exp_date.isoformat()}`（剩 {days_left} 天）")
+      except ValueError:
+        pass
+  return findings
+
+
+def pick_probe_model(prov: dict, listed_models: set[str]):
+  pid = prov["id"]
+  delisted = set(prov.get("delisted") or []) if isinstance(prov.get("delisted"), list) else set()
+  models = prov.get("models")
+  if isinstance(models, list):
+    for m in models:
+      mid = m.get("id") if isinstance(m, dict) else (m if isinstance(m, str) else None)
+      if mid and mid not in delisted:
+        full = mid if mid.startswith(f"{pid}/") else f"{pid}/{mid}"
+        return full
+  elif isinstance(models, dict):
+    for mid, meta in models.items():
+      if mid in delisted or (isinstance(meta, dict) and meta.get("delisted")):
+        continue
+      full = mid if mid.startswith(f"{pid}/") else f"{pid}/{mid}"
+      return full
+  prefix = f"{pid}/"
+  candidates = sorted(m for m in listed_models if m.startswith(prefix) and m.removeprefix(prefix) not in delisted)
+  return candidates[0] if candidates else None
+
+
+def probe_zero_traffic_provider(base_url: str, key: str, prov: dict, listed_models: set[str]):
+  pid = prov["id"]
+  if prov.get("decide"):
+    return "skip_decide", f"{pid}: Decision API provider，略過 chat/completions 探測"
+  target_model = pick_probe_model(prov, listed_models)
+  if not target_model:
+    return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量）找不到可探測模型 ID（設定與 `/v1/models` 皆無可用型號）"
+  body = json.dumps({
+    "model": target_model,
+    "messages": [{"role": "user", "content": "ping"}],
+    "max_tokens": 64,
+    "temperature": 0,
+    "metadata": {"budget_mode": "diagnostic"},
+  }).encode("utf-8")
+  headers = {"Content-Type": "application/json", "User-Agent": "magpie-rot-audit/1.0"}
+  if key:
+    headers["Authorization"] = f"Bearer {key}"
+  req = urllib.request.Request(f"{base_url.rstrip('/')}/chat/completions", data=body, method="POST", headers=headers)
+  try:
+    with urllib.request.urlopen(req, timeout=45) as r:
+      data = json.loads(r.read().decode("utf-8", errors="replace"))
+      msg = ((data.get("choices") or [{}])[0].get("message")) or {}
+      content = (msg.get("content") or "").strip()
+      reasoning = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+      comp_tok = ((data.get("usage") or {}).get("completion_tokens")) or 0
+      if not content and not reasoning and comp_tok <= 0:
+        return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量，`{target_model}`）回 HTTP 200 但零輸出"
+      return "ok", f"{pid} ({target_model}) 200 OK"
+  except urllib.error.HTTPError as exc:
+    try:
+      err_txt = exc.read(160).decode("utf-8", errors="replace").replace("\n", " ").strip()
+    except Exception:
+      err_txt = ""
+    return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量，`{target_model}`）回 HTTP {exc.code}：{err_txt[:120]}"
+  except Exception as exc:
+    return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量，`{target_model}`）連線異常：{type(exc).__name__}"
+
+
+def main(argv=None):
+  argv = list(sys.argv[1:] if argv is None else argv)
+  if argv and argv[0] not in ("--daily-report",):
+    print(f"Unsupported arguments: {argv}", file=sys.stderr)
+    return 2
+
+  home = Path.home()
+  providers_path = Path(os.environ.get("MAGPIE_ROT_PROVIDERS") or (home / ".magpie-machine/home/.config/magpie/providers.json"))
+  plugins_path = Path(os.environ.get("MAGPIE_ROT_PLUGINS") or (home / ".magpie-machine/home/.config/magpie/plugins.json"))
+  usage_path = Path(os.environ.get("MAGPIE_ROT_USAGE") or (home / ".magpie-machine/home/.config/magpie/usage.jsonl"))
+  routing_dir = Path(os.environ.get("MAGPIE_ROT_ROUTING_DIR") or (home / ".magpie-machine/home/.config/magpie/routing"))
+  ledger_path = Path(os.environ.get("MAGPIE_ROT_LEDGER") or (home / "Desktop/projects/magpie-sources-ledger.json"))
+  gateway_url = (os.environ.get("MAGPIE_ROT_GATEWAY_URL") or os.environ.get("FREE_POOL_MAGPIE_URL") or "http://127.0.0.1:18417/v1").rstrip("/")
+  probed_already = {
+    x.strip()
+    for x in (os.environ.get("MAGPIE_ROT_ALREADY_PROBED") or "").split(",")
+    if x.strip()
+  }
+  do_probe_zero = (os.environ.get("MAGPIE_ROT_PROBE_ZERO_TRAFFIC") or "1").strip() not in ("0", "false", "off")
+  do_pricing_api = (os.environ.get("MAGPIE_ROT_CHECK_PRICING_API") or "1").strip() not in ("0", "false", "off")
+
+  key = (os.environ.get("MAGPIE_ROT_KEY") or os.environ.get("FREE_POOL_MAGPIE_KEY") or "").strip()
+  key_file = home / ".magpie-machine/probe-key.private"
+  if not key and key_file.is_file():
+    try:
+      key = key_file.read_text(encoding="utf-8").strip()
+    except OSError:
+      key = ""
+
+  date_str = (os.environ.get("MAGPIE_ROT_DATE") or os.environ.get("LOCAL_ANALYSIS_DATE") or "").strip()
+  if date_str:
+    try:
+      ref_date = datetime.date.fromisoformat(date_str)
+    except ValueError as exc:
+      print(f"magpie-rot-audit: invalid date {date_str!r}: {exc}", file=sys.stderr)
+      return 2
+    now_dt = datetime.datetime.combine(ref_date, datetime.time(23, 59, 59), tzinfo=TAIPEI)
+  else:
+    now_dt = datetime.datetime.now(TAIPEI)
+    ref_date = now_dt.date()
+
+  try:
+    cfg = json.loads(providers_path.read_text(encoding="utf-8"))
+    providers_list = cfg.get("providers")
+    groups_list = cfg.get("groups")
+    if not isinstance(providers_list, list) or not isinstance(groups_list, list):
+      raise ValueError("providers/groups must be lists")
+  except Exception as exc:
+    print(f"magpie-rot-audit: failed reading providers.json ({providers_path}): {exc}", file=sys.stderr)
+    return 1
+
+  try:
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger_sources = ledger.get("sources")
+    if not isinstance(ledger_sources, dict):
+      raise ValueError("ledger.sources must be object")
+  except Exception as exc:
+    print(f"magpie-rot-audit: failed reading ledger ({ledger_path}): {exc}", file=sys.stderr)
+    return 1
+
+  providers = {p["id"]: p for p in providers_list if isinstance(p, dict) and p.get("id")}
+  enabled_pids = [pid for pid, p in providers.items() if not p.get("off")]
+
+  active_plugin_ids = set()
+  if plugins_path.is_file():
+    try:
+      pdata = json.loads(plugins_path.read_text(encoding="utf-8"))
+      for entry in pdata.get("plugins") or []:
+        if isinstance(entry, dict) and not entry.get("off"):
+          spec = str(entry.get("spec") or "")
+          for known in ("kiro", "qoder"):
+            if known in spec:
+              active_plugin_ids.add(known)
+    except Exception:
+      pass
+
+  findings = []
+
+  # 1. 台帳覆蓋與到期日檢查
+  tracked_count = 0
+  for pid in sorted(set(enabled_pids) | active_plugin_ids):
+    meta = ledger_sources.get(pid)
+    if not isinstance(meta, dict):
+      findings.append(f"⚠ [台帳漏登] `{pid}` 已啟用但未登錄於 `magpie-sources-ledger.json`（請補計費模式與到期日）")
+      continue
+    tracked_count += 1
+    exp_raw = meta.get("expires_at")
+    warn_days = int(meta.get("warn_days_before", 7))
+    overage = meta.get("overage_behavior") or "unknown"
+    if isinstance(exp_raw, str) and exp_raw.strip():
+      try:
+        exp_date = datetime.date.fromisoformat(exp_raw.strip()[:10])
+        days_left = (exp_date - ref_date).days
+        if days_left < 0:
+          findings.append(f"⚠ [促銷已過期] `{pid}` 台帳到期日為 {exp_date.isoformat()}（已過期 {-days_left} 天）但仍啟用（overage={overage}）")
+        elif days_left <= warn_days:
+          findings.append(f"⚠ [即將到期] `{pid}` 將於 {exp_date.isoformat()} 到期（剩 {days_left} 天，overage={overage}）")
+      except ValueError:
+        findings.append(f"⚠ [台帳格式錯誤] `{pid}` 的 `expires_at={exp_raw!r}` 非有效 YYYY-MM-DD")
+
+  # 2. 空群組風險（群組啟用且有成員，但所有成員所屬 provider 均已 off）
+  for g in groups_list:
+    if not isinstance(g, dict) or g.get("off"):
+      continue
+    gid = g.get("id") or "?"
+    mems = [m for m in (g.get("members") or []) if isinstance(m, str) and "/" in m]
+    if not mems:
+      continue
+    active_mems = []
+    for m in mems:
+      mpid = m.split("/", 1)[0]
+      if mpid in providers and providers[mpid].get("off") is True:
+        continue
+      active_mems.append(m)
+    if not active_mems:
+      findings.append(f"⚠ [空群組風險] `group/{gid}` 全部 {len(mems)} 個靜態成員所屬 provider 皆已停用")
+
+  # 3. 公開零價 API 事前核對（如 openrouter :free）
+  if do_pricing_api:
+    for pid in enabled_pids:
+      meta = ledger_sources.get(pid) or {}
+      pricing_url = meta.get("pricing_api")
+      if not pricing_url:
+        continue
+      free_models = []
+      delisted = set(providers[pid].get("delisted") or []) if isinstance(providers[pid].get("delisted"), list) else set()
+      def strip_effort(mid_str: str) -> str:
+        for eff in (":low", ":medium", ":high", ":xhigh", ":max"):
+          if mid_str.endswith(eff):
+            return mid_str[:-len(eff)]
+        return mid_str
+
+      p_models = providers[pid].get("models")
+      if isinstance(p_models, dict):
+        for mid, mobj in p_models.items():
+          if mid in delisted or (isinstance(mobj, dict) and mobj.get("delisted")):
+            continue
+          clean_mid = strip_effort(mid.removeprefix(f"{pid}/"))
+          if clean_mid.endswith(":free"):
+            free_models.append(clean_mid)
+      elif isinstance(p_models, list):
+        for m in p_models:
+          mid = m.get("id") if isinstance(m, dict) else (m if isinstance(m, str) else "")
+          if mid in delisted:
+            continue
+          clean_mid = strip_effort(mid.removeprefix(f"{pid}/"))
+          if clean_mid.endswith(":free"):
+            free_models.append(clean_mid)
+      for g in groups_list:
+        for m in g.get("members") or []:
+          if isinstance(m, str) and m.startswith(f"{pid}/") and ":free" in m:
+            sub = strip_effort(m.split("/", 1)[1])
+            if sub not in delisted and sub.endswith(":free"):
+              free_models.append(sub)
+      if free_models:
+        warn_days = int(meta.get("warn_days_before", 7))
+        findings.extend(check_public_pricing(pid, pricing_url, free_models, ref_date, warn_days))
+
+  # 4. 用量與路由對帳（7d 流量分母＋24h 402/410 終端錯誤＋24h 跨商備援遮蔽）
+  cutoff_7d = now_dt - datetime.timedelta(days=7)
+  cutoff_24h = now_dt - datetime.timedelta(hours=24)
+  usage_7d = iter_usage_since(usage_path, cutoff_7d)
+
+  req_count_7d = Counter()
+  term_err_24h = defaultdict(Counter)
+  term_err_msg = {}
+
+  for ts, row in usage_7d:
+    if ts > now_dt:
+      continue
+    pid = row.get("provider") or ""
+    if not pid and isinstance(row.get("served"), str) and "/" in row["served"]:
+      pid = row["served"].split("/", 1)[0]
+    if pid:
+      req_count_7d[pid] += 1
+    if ts >= cutoff_24h and pid in enabled_pids:
+      status = row.get("status")
+      if status in (402, 410):
+        term_err_24h[pid][status] += 1
+        if (pid, status) not in term_err_msg and row.get("err"):
+          term_err_msg[(pid, status)] = str(row.get("err"))[:100]
+
+  for pid, scounts in sorted(term_err_24h.items()):
+    for code, cnt in sorted(scounts.items()):
+      sample = term_err_msg.get((pid, code), "")
+      extra = f"（{sample}）" if sample else ""
+      findings.append(f"⚠ [餘額／下架拒絕] 啟用中的 `{pid}` 過去 24 小時出現 HTTP {code} ×{cnt}{extra}")
+
+  routing_24h = iter_routing_24h(routing_dir, cutoff_24h, ref_date)
+  fb_pairs = Counter()
+  fb_reasons = defaultdict(Counter)
+  for rec in routing_24h:
+    tries = rec.get("tries")
+    if not isinstance(tries, list) or len(tries) < 2:
+      continue
+    first = tries[0] if isinstance(tries[0], dict) else {}
+    last = tries[-1] if isinstance(tries[-1], dict) else {}
+    first_status = first.get("status") or 0
+    last_status = last.get("status") or rec.get("status") or 0
+    if first_status == 200 or not (200 <= int(last_status) < 300):
+      continue
+    p1 = first.get("provider") or ""
+    m1 = first.get("model") or ""
+    p2 = last.get("provider") or ""
+    if not p1 or not p2 or p1 == p2:
+      continue
+    if p1 not in enabled_pids:
+      continue
+    key_pair = (f"{p1}/{m1}" if m1 else p1, p2)
+    fb_pairs[key_pair] += 1
+    err_s = str(first.get("error") or f"HTTP {first_status}")[:80]
+    fb_reasons[key_pair][err_s] += 1
+
+  for (leg1, p2), cnt in fb_pairs.most_common():
+    if cnt >= FALLBACK_MASK_THRESHOLD:
+      top_err = fb_reasons[(leg1, p2)].most_common(1)[0][0]
+      findings.append(f"⚠ [備援遮蔽／灰故障] 首腿 `{leg1}` 過去 24 小時失敗並退至 `{p2}` 接手 ×{cnt}（主因：{top_err}）")
+
+  # 5. 7 天零流量啟用來源主動探測（使用者拍板 1.b）
+  zero_pids = [pid for pid in enabled_pids if req_count_7d[pid] == 0 and pid not in probed_already]
+  probed_ok = 0
+  skipped_decide = 0
+  if do_probe_zero and zero_pids:
+    listed_models = set()
+    try:
+      with urllib.request.urlopen(f"{gateway_url}/models", timeout=10) as r:
+        listed_models = {
+          str(m.get("id"))
+          for m in (json.loads(r.read().decode("utf-8", errors="replace")).get("data") or [])
+          if isinstance(m, dict) and m.get("id")
+        }
+    except Exception:
+      listed_models = set()
+    for pid in zero_pids:
+      kind, detail = probe_zero_traffic_provider(gateway_url, key, providers[pid], listed_models)
+      if kind == "ok":
+        probed_ok += 1
+      elif kind == "skip_decide":
+        skipped_decide += 1
+      else:
+        findings.append(detail)
+
+  print("## Magpie 來源腐化與到期對帳")
+  print()
+  print("> 資料來源：`providers.json`＋獨立台帳 `magpie-sources-ledger.json`＋近 7 天 `usage.jsonl`／24 小時 `routing/`。")
+  print()
+  if not findings:
+    print("Magpie 來源腐化與到期對帳無異常")
+  else:
+    print(f"結論：⚠ {len(findings)} 項腐化或到期提醒")
+    print()
+    for item in findings:
+      print(f"- {item}")
+  print(
+    f"自檢：啟用 provider {len(enabled_pids)} 個（外掛 {len(active_plugin_ids)} 個）｜"
+    f"台帳已對齊 {tracked_count} 個｜7 天零流量未探來源 {len(zero_pids)} 個（主動探測通過 {probed_ok}、決策端點略過 {skipped_decide}）"
+  )
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

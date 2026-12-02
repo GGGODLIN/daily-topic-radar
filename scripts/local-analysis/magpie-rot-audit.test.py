@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Unit tests for magpie-rot-audit.py (known-good, known-bad, boundary, and fail-loud lifecycle)."""
+
+import gzip
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent / "magpie-rot-audit.py"
+
+
+class MockServer:
+  def __init__(self):
+    self.pricing_models = []
+    self.endpoint_models = {}
+    self.gateway_models = []
+    self.probe_mode = "ok"
+    self.probed_models = []
+
+    parent = self
+
+    class Handler(BaseHTTPRequestHandler):
+      def log_message(self, _fmt, *_args):
+        return
+
+      def _json(self, code, payload):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+      def do_GET(self):
+        if self.path == "/api/v1/models":
+          if parent.probe_mode == "pricing_500":
+            self._json(500, {"error": "upstream down"})
+          else:
+            self._json(200, {"data": parent.pricing_models})
+        elif self.path.startswith("/api/v1/models/") and self.path.endswith("/endpoints"):
+          mid = self.path[len("/api/v1/models/"):-len("/endpoints")]
+          if mid in parent.endpoint_models:
+            self._json(200, {"data": parent.endpoint_models[mid]})
+          else:
+            self._json(404, {"error": "not found"})
+        elif self.path in ("/v1/models", "/models"):
+          self._json(200, {"data": [{"id": m} for m in parent.gateway_models]})
+        else:
+          self._json(404, {})
+
+      def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        parent.probed_models.append(body.get("model"))
+        if parent.probe_mode == "ok":
+          self._json(200, {"choices": [{"message": {"content": "pong"}}], "usage": {"completion_tokens": 1}})
+        elif parent.probe_mode == "empty_200":
+          self._json(200, {"choices": [{"message": {"content": ""}}], "usage": {"completion_tokens": 0}})
+        else:
+          self._json(402, {"error": {"message": "Insufficient balance"}})
+
+    self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    self.port = self.httpd.server_address[1]
+    self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+    self.thread.start()
+
+  def close(self):
+    self.httpd.shutdown()
+    self.httpd.server_close()
+
+
+class MagpieRotAuditTest(unittest.TestCase):
+  def setUp(self):
+    self.srv = MockServer()
+    self.tmp = tempfile.TemporaryDirectory()
+    self.root = Path(self.tmp.name)
+    self.providers_file = self.root / "providers.json"
+    self.plugins_file = self.root / "plugins.json"
+    self.usage_file = self.root / "usage.jsonl"
+    self.routing_dir = self.root / "routing"
+    self.routing_dir.mkdir()
+    self.ledger_file = self.root / "ledger.json"
+
+  def tearDown(self):
+    self.srv.close()
+    self.tmp.cleanup()
+
+  def run_audit(self, date="2026-12-03", extra_env=None):
+    env = {
+      **os.environ,
+      "MAGPIE_ROT_PROVIDERS": str(self.providers_file),
+      "MAGPIE_ROT_PLUGINS": str(self.plugins_file),
+      "MAGPIE_ROT_USAGE": str(self.usage_file),
+      "MAGPIE_ROT_ROUTING_DIR": str(self.routing_dir),
+      "MAGPIE_ROT_LEDGER": str(self.ledger_file),
+      "MAGPIE_ROT_GATEWAY_URL": f"http://127.0.0.1:{self.srv.port}/v1",
+      "MAGPIE_ROT_KEY": "test-key",
+      "MAGPIE_ROT_DATE": date,
+    }
+    if extra_env:
+      env.update(extra_env)
+    return subprocess.run(
+      [sys.executable, str(SCRIPT), "--daily-report"],
+      env=env,
+      text=True,
+      capture_output=True,
+      check=False,
+    )
+
+  def write_clean_fixture(self):
+    self.srv.pricing_models = [
+      {"id": "acme/free-chat:free", "pricing": {"prompt": "0", "completion": "0"}},
+    ]
+    self.srv.endpoint_models = {
+      "acme/decider:free": {
+        "id": "acme/decider:free",
+        "endpoints": [{"pricing": {"prompt": "0", "completion": "0"}}],
+      }
+    }
+    self.srv.gateway_models = ["openrouter/acme/free-chat:free", "dormant/m1"]
+    self.providers_file.write_text(json.dumps({
+      "providers": [
+        {"id": "openrouter", "models": ["acme/free-chat:free", "acme/decider:free", "gone/old:free"], "delisted": ["gone/old:free"]},
+        {"id": "dormant", "models": ["m1"]},
+        {"id": "retired", "off": True, "models": ["m2"]},
+      ],
+      "groups": [
+        {"id": "g1", "members": ["openrouter/acme/free-chat:free:high", "retired/m2"]},
+      ],
+    }))
+    self.plugins_file.write_text(json.dumps({"plugins": [{"spec": "magpie-kiro", "off": False}]}))
+    self.ledger_file.write_text(json.dumps({
+      "sources": {
+        "openrouter": {
+          "billing_mode": "api_zero_price",
+          "expires_at": None,
+          "warn_days_before": 7,
+          "overage_behavior": "falls_back",
+          "pricing_api": f"http://127.0.0.1:{self.srv.port}/api/v1/models",
+        },
+        "dormant": {
+          "billing_mode": "free_isolated",
+          "expires_at": "2026-12-20",
+          "warn_days_before": 7,
+          "overage_behavior": "reject_402_or_429",
+        },
+        "kiro": {
+          "billing_mode": "promo_credit",
+          "expires_at": "2026-12-31",
+          "warn_days_before": 7,
+          "overage_behavior": "reject_402_or_429",
+        },
+      }
+    }))
+    self.usage_file.write_text(
+      json.dumps({"t": "2026-12-03T10:00:00+08:00", "provider": "openrouter", "status": 200}) + "\n"
+    )
+
+  def test_known_good_clean_and_zero_traffic_probe_passes(self):
+    self.write_clean_fixture()
+    res = self.run_audit()
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
+    self.assertEqual(self.srv.probed_models, ["dormant/m1"])
+    self.assertIn("主動探測通過 1", res.stdout)
+
+  def test_known_bad_catches_untracked_expiry_paid_flip_402_empty_group_and_fallback_masking(self):
+    self.write_clean_fixture()
+    # Flip free-chat:free to paid!
+    self.srv.pricing_models = [
+      {"id": "acme/free-chat:free", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+    ]
+    self.srv.probe_mode = "402"
+    self.providers_file.write_text(json.dumps({
+      "providers": [
+        {"id": "openrouter", "models": ["acme/free-chat:free"]},
+        {"id": "dormant", "models": ["m1"]},
+        {"id": "mystery-new", "models": ["x1"]},
+        {"id": "retired", "off": True, "models": ["m2"]},
+      ],
+      "groups": [
+        {"id": "dead-group", "members": ["retired/m2"]},
+      ],
+    }))
+    # Set dormant expired and kiro expiring within 7 days
+    self.ledger_file.write_text(json.dumps({
+      "sources": {
+        "openrouter": {
+          "billing_mode": "api_zero_price",
+          "expires_at": "2026-12-05",
+          "warn_days_before": 7,
+          "overage_behavior": "cutoff_timer_armed",
+          "pricing_api": f"http://127.0.0.1:{self.srv.port}/api/v1/models",
+        },
+        "dormant": {
+          "billing_mode": "promo_credit",
+          "expires_at": "2026-12-01",
+          "warn_days_before": 7,
+          "overage_behavior": "bills_payment_method",
+        },
+        "kiro": {
+          "billing_mode": "promo_credit",
+          "expires_at": "2026-12-31",
+          "warn_days_before": 7,
+          "overage_behavior": "reject_402_or_429",
+        },
+      }
+    }))
+    # 24h 402 on openrouter + mystery-new has traffic so only dormant is zero-traffic
+    self.usage_file.write_text("\n".join([
+      json.dumps({"t": "2026-12-03T12:00:00+08:00", "provider": "openrouter", "status": 402, "err": "Insufficient wallet balance"}),
+      json.dumps({"t": "2026-12-03T12:05:00+08:00", "provider": "mystery-new", "status": 200}),
+    ]) + "\n")
+    # 10 cross-provider fallbacks in gzipped routing file
+    with gzip.open(self.routing_dir / "2026-12-03.jsonl.gz", "wt", encoding="utf-8") as gz:
+      for _ in range(10):
+        gz.write(json.dumps({
+          "t": "2026-12-03T11:00:00+08:00",
+          "status": 200,
+          "tries": [
+            {"provider": "openrouter", "model": "acme/free-chat:free", "status": 429, "error": "rate limited"},
+            {"provider": "mystery-new", "model": "x1", "status": 200},
+          ],
+        }) + "\n")
+
+    res = self.run_audit()
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[台帳漏登] `mystery-new`", res.stdout)
+    self.assertIn("[即將到期] `openrouter` 將於 2026-12-05 到期", res.stdout)
+    self.assertIn("[促銷已過期] `dormant` 台帳到期日為 2026-12-01", res.stdout)
+    self.assertIn("[空群組風險] `group/dead-group`", res.stdout)
+    self.assertIn("[限免轉收費] `openrouter/acme/free-chat:free`", res.stdout)
+    self.assertIn("[餘額／下架拒絕] 啟用中的 `openrouter` 過去 24 小時出現 HTTP 402 ×1", res.stdout)
+    self.assertIn("[備援遮蔽／灰故障] 首腿 `openrouter/acme/free-chat:free` 過去 24 小時失敗並退至 `mystery-new` 接手 ×10", res.stdout)
+    self.assertIn("[零流量探測失敗] `dormant`", res.stdout)
+
+  def test_boundary_below_fallback_threshold_and_decide_provider_skip(self):
+    self.write_clean_fixture()
+    # Add a decide-only zero-traffic provider + 9 cross-provider fallbacks (< 10 threshold)
+    cfg = json.loads(self.providers_file.read_text())
+    cfg["providers"].append({"id": "decider-only", "decide": "https://example.invalid/v1", "models": ["d1"]})
+    self.providers_file.write_text(json.dumps(cfg))
+    led = json.loads(self.ledger_file.read_text())
+    led["sources"]["decider-only"] = {"billing_mode": "free_isolated", "expires_at": None}
+    self.ledger_file.write_text(json.dumps(led))
+    with (self.routing_dir / "2026-12-03.jsonl").open("w", encoding="utf-8") as fh:
+      for _ in range(9):
+        fh.write(json.dumps({
+          "t": "2026-12-03T11:00:00+08:00",
+          "status": 200,
+          "tries": [
+            {"provider": "openrouter", "model": "acme/free-chat:free", "status": 429, "error": "rate limited"},
+            {"provider": "dormant", "model": "m1", "status": 200},
+          ],
+        }) + "\n")
+    res = self.run_audit()
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
+    self.assertIn("決策端點略過 1", res.stdout)
+
+  def test_corrupt_ledger_or_providers_exits_nonzero_fail_loud(self):
+    self.write_clean_fixture()
+    self.ledger_file.write_text("{corrupt json")
+    res = self.run_audit()
+    self.assertNotEqual(res.returncode, 0)
+    self.assertIn("failed reading ledger", res.stderr)
+
+
+if __name__ == "__main__":
+  unittest.main()

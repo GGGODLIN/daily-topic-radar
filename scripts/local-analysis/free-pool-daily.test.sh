@@ -119,7 +119,7 @@ cat > "$TMP/providers.json" <<'JSON'
   ],
   "groups": [
     {"id": "free", "members": ["fake-leg/fake-model", "cline/cline-free/fake-plugin", "fake-off/off-model", "fake-legacy/legacy-model"]},
-    {"id": "free-smart", "members": ["fake-leg/fake-model", "cline/cline-free/fake-plugin"]},
+    {"id": "free-smart", "members": ["fake-leg/fake-model:high", "cline/cline-free/fake-plugin"]},
     {"id": "other", "members": ["fake-leg/not-in-free-groups"]}
   ]
 }
@@ -184,13 +184,37 @@ else:
     print("- ⚠ **groq-qwen-3.8-27b → vultr/qwen3.8-27b**：假 200 思考耗盡空正文 187/187（100.0%）")
 PY
 
+cat > "$TMP/rot_audit_stub.py" <<'PY'
+import os
+import sys
+
+assert sys.argv[1:] == ["--daily-report"], sys.argv
+mode = os.environ.get("ROT_STUB_MODE", "clean")
+if mode == "fail":
+    print("Traceback: rot audit crash", file=sys.stderr)
+    sys.exit(1)
+print("## Magpie 來源腐化與到期對帳")
+print()
+print("> 資料來源：`providers.json`＋獨立台帳 `magpie-sources-ledger.json`＋近 7 天 `usage.jsonl`／24 小時 `routing/`。")
+print()
+if mode == "clean":
+    print("Magpie 來源腐化與到期對帳無異常")
+    print("自檢：啟用 provider 2 個｜台帳已對齊 2 個｜7 天零流量未探來源 0 個")
+else:
+    print("結論：⚠ 1 項腐化或到期提醒")
+    print()
+    print("- ⚠ [即將到期] `vultr` 將於 2026-12-05 到期（剩 2 天，overage=cutoff_timer_armed）")
+    print("自檢：啟用 provider 2 個｜台帳已對齊 2 個｜7 天零流量未探來源 0 個")
+PY
+
 run_wrapper() {
-  local stub_mode="$1" hello_mode="$2" rw="${3:-$TMP/relay_watch_stub.py}" ta="${4:-$TMP/token_audit_stub.py}"
+  local stub_mode="$1" hello_mode="$2" rw="${3:-$TMP/relay_watch_stub.py}" ta="${4:-$TMP/token_audit_stub.py}" ra="${5:-$TMP/rot_audit_stub.py}"
   echo "$hello_mode" > "$TMP/mode"
   rm -rf "$TMP/out" "$TMP/logs"
   rm -f "$TMP/models" "$TMP/body"
   STUB_MODE="$stub_mode" \
   AUDIT_STUB_MODE="${T_AUDIT_MODE:-clean}" \
+  ROT_STUB_MODE="${T_ROT_MODE:-clean}" \
   LOCAL_ANALYSIS_DATE="$DATE" \
   FREE_POOL_OUT_DIR="$TMP/out" \
   FREE_POOL_LOG_DIR_PATH="$TMP/logs" \
@@ -200,6 +224,7 @@ run_wrapper() {
   FREE_POOL_AR_URL="http://127.0.0.1:$PORT" \
   FREE_POOL_RELAY_WATCH="$rw" \
   FREE_POOL_TOKEN_AUDIT="$ta" \
+  FREE_POOL_ROT_AUDIT="$ra" \
   bash "${RUN_WITH:-$WRAPPER}" ${RUN_ARGS:-} >/dev/null 2>&1
 }
 
@@ -293,6 +318,19 @@ assert_day_section_preserved "token audit anomaly keeps 24h section verbatim at 
 T_AUDIT_MODE="fail" run_wrapper clean ok; rc=$?
 [ "$rc" -ne 0 ] && pass "token audit crash fails the wrapper" || fail "token audit crash fails the wrapper — rc=$rc"
 assert_contains "token audit crash logged" "relay-status --daily-report 失敗" "$(cat "$log_file" 2>/dev/null)"
+
+# 6. magpie-rot-audit 有腐化或到期提醒時（即使其餘全綠）仍出報告並保留結尾 24h 段；崩潰時 fail-loud。
+T_ROT_MODE="anomaly" run_wrapper clean ok; rc=$?
+out="$(cat "$out_file" 2>/dev/null)"
+[ "$rc" -eq 0 ] && pass "rot audit anomaly exits 0" || fail "rot audit anomaly exits 0 — rc=$rc"
+assert_not_contains "rot audit anomaly is not silent" "__SILENT__" "$out"
+assert_contains "rot audit section included" "## Magpie 來源腐化與到期對帳" "$out"
+assert_contains "rot audit expiry surfaced" "[即將到期] \`vultr\`" "$out"
+assert_day_section_preserved "rot audit anomaly keeps 24h section verbatim at tail" "$out" clean
+
+T_ROT_MODE="fail" run_wrapper clean ok; rc=$?
+[ "$rc" -ne 0 ] && pass "rot audit crash fails the wrapper" || fail "rot audit crash fails the wrapper — rc=$rc"
+assert_contains "rot audit crash logged" "magpie-rot-audit --daily-report 失敗" "$(cat "$log_file" 2>/dev/null)"
 
 bash -n "$WRAPPER" && pass "wrapper syntax" || fail "wrapper syntax"
 
