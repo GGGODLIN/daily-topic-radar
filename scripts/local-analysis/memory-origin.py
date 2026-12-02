@@ -680,11 +680,13 @@ def _call_native_claude(model, prompt, timeout=180, total_budget=300):
     return '', None, None, 'native failed: ' + '; '.join(errors or ['no config dir'])
 
 
-def _call_relay(alias, prompt, key, timeout=600, max_tokens=16000):
+def _call_relay(alias, prompt, key, timeout=600, max_tokens=16000, reasoning_effort=None):
     import urllib.error
     import urllib.request
-    body = json.dumps({'model': alias, 'max_tokens': max_tokens,
-                       'messages': [{'role': 'user', 'content': prompt}]}).encode()
+    payload = {'model': alias, 'max_tokens': max_tokens, 'messages': [{'role': 'user', 'content': prompt}]}
+    if reasoning_effort:
+        payload['reasoning_effort'] = reasoning_effort
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(RELAY + '/chat/completions', data=body, headers={
         'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key,
         'User-Agent': 'memory-origin'})
@@ -700,7 +702,7 @@ def _call_relay(alias, prompt, key, timeout=600, max_tokens=16000):
     return content, data.get('usage'), data.get('model'), None
 
 
-def call_model(alias, prompt, key, timeout=600, max_tokens=16000, validator=None):
+def call_model(alias, prompt, key, timeout=600, max_tokens=16000, validator=None, reasoning_effort=None):
     """呼叫模型或逗號分隔的備援鏈（支援 native:<model> 走本機訂閱，失敗自動退下一棒）；回傳 (content, usage, model, error)。"""
     parts = [p.strip() for p in alias.split(',') if p.strip()]
     errors = []
@@ -708,7 +710,8 @@ def call_model(alias, prompt, key, timeout=600, max_tokens=16000, validator=None
         if part.startswith('native:'):
             content, usage, model, err = _call_native_claude(part.split(':', 1)[1], prompt, timeout=min(timeout, 180))
         else:
-            content, usage, model, err = _call_relay(part, prompt, key, timeout=timeout, max_tokens=max_tokens)
+            content, usage, model, err = _call_relay(part, prompt, key, timeout=timeout, max_tokens=max_tokens,
+                                                       reasoning_effort=reasoning_effort)
         if not err and content.strip():
             if validator is None or validator(content):
                 if errors:

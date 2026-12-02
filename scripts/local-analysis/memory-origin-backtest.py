@@ -203,7 +203,7 @@ def cmd_coverage(args):
         print(json.dumps(row))
 
 
-def run_one(alias, item, mode, cap, key, out_dir):
+def run_one(alias, item, mode, cap, key, out_dir, effort=None):
     out = out_dir / f"{item['id']}.json"
     if out.exists():
         return 'skip'
@@ -212,8 +212,8 @@ def run_one(alias, item, mode, cap, key, out_dir):
     record = None
     for attempt in range(3):
         t0 = time.time()
-        content, usage, model, error = mo.call_model(alias, prompt, key)
-        record = {'id': item['id'], 'alias': alias, 'mode': mode, 'attempt': attempt + 1,
+        content, usage, model, error = mo.call_model(alias, prompt, key, reasoning_effort=effort)
+        record = {'id': item['id'], 'alias': alias, 'effort': effort, 'mode': mode, 'attempt': attempt + 1,
                   'seconds': round(time.time() - t0, 1), 'model': model, 'usage': usage,
                   'error': error, 'content': content, 'verdict': mo.parse_verdict(content),
                   'prompt_chars': len(prompt), 'write_line': write_line}
@@ -228,15 +228,18 @@ def run_one(alias, item, mode, cap, key, out_dir):
 def cmd_run(args):
     key = mo.relay_key()
     items = exam_items()
+    if args.limit_ids:
+        wanted = set(args.limit_ids.split(','))
+        items = [item for item in items if item['id'] in wanted]
     out_dir = WORK / 'runs' / args.label
     out_dir.mkdir(parents=True, exist_ok=True)
     results = {}
     with cf.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_one, args.alias, item, args.mode, args.cap, key, out_dir) for item in items]
+        futures = [pool.submit(run_one, args.alias, item, args.mode, args.cap, key, out_dir, args.effort) for item in items]
         for fut in cf.as_completed(futures):
             status = fut.result()
             results[status] = results.get(status, 0) + 1
-    print(json.dumps({'label': args.label, 'alias': args.alias, **results}))
+    print(json.dumps({'label': args.label, 'alias': args.alias, **({'effort': args.effort} if args.effort else {}), **results}))
 
 
 def load_run(label):
@@ -396,6 +399,8 @@ def main(argv=None):
     p.add_argument('--mode', choices=MODES, default='all')
     p.add_argument('--cap', type=int, default=12000)
     p.add_argument('--workers', type=int, default=2)
+    p.add_argument('--effort', help='放進請求的 reasoning_effort；不給就不帶（沿用 alias 本身的設定）')
+    p.add_argument('--limit-ids', help='只跑這些題號（逗號分隔，前導試跑用）')
     p.set_defaults(func=cmd_run)
     p = sub.add_parser('score')
     p.add_argument('labels', nargs='+')
