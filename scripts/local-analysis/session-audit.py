@@ -143,11 +143,17 @@ TOKEN_RE = re.compile(
 # 前面接英數、`/`、`.`、`-` 的是分支名或路徑片段；後面接 `/` 的是目錄名，都不算。
 # 是不是金鑰由 _generic_sk_key 再看尾段有沒有亂碼狀的長段，一般連字詞（`super-resolution-v2026`）過不了。
 GENERIC_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9_./-])sk-[a-z][a-z0-9]{2,}-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_/-])")
-JSON_SECRET_RE = re.compile(
-  r"(?i)(([\"'])([A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|active[_-]?key|access[_.-]+key|management[_-]?key|token|secret"
+JSON_SECRET_NAME = (
+  r"[A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|active[_-]?key|access[_.-]+key|management[_-]?key|token|secret"
   r"|private[_-]?key|privatekey|vapid[_-]?private|cookie|authorization"
   r"|初始密碼|預設密碼|臨時密碼|登入密碼|密碼|口令|金鑰|密鑰|私鑰)[A-Za-z0-9_.-]*"
-  r"|[A-Za-z0-9_.-]*[A-Za-z0-9][_.-]+(?:pass|pwd))\2\s*:\s*)([\"'])([^\"']*)([\"'])"
+  r"|[A-Za-z0-9_.-]*[A-Za-z0-9][_.-]+(?:pass|pwd)"
+)
+JSON_SECRET_RE = re.compile(rf"(?i)(([\"'])({JSON_SECRET_NAME})\2\s*:\s*)([\"'])([^\"']*)([\"'])")
+# 2026-12-02 retro P2：`json.dumps(認證物件)[:600]` 截斷後整段解析失敗，父物件內序列化的 `\"refresh_token\": \"…` 是跳脫引號，
+# 截斷處又沒有收尾引號，上一條兩種都對不上。這條允許引號前任意個反斜線，值也可以停在行尾或全文結尾。
+LOOSE_JSON_SECRET_RE = re.compile(
+  rf"(?i)((\\*)([\"'])({JSON_SECRET_NAME})\2\3\s*:\s*\2\3)([^\"'\\\r\n]+)(?=\\*[\"']|[\r\n]|\Z)"
 )
 # Magpie providers.json 等設定把憑證欄位命名為裸 key；只遮無空白／冒號／斜線且英數混合的長值，保留一般識別字與 v2:... 快取鍵。
 BARE_KEY_SECRET_RE = re.compile(r"(?i)([\"']key[\"']\s*:\s*)([\"'])([^\"'\r\n]+)([\"'])")
@@ -1024,6 +1030,12 @@ def redact_text(value):
         lambda match: match.group(0)
         if is_exempt_sensitive_value(match.group(3), match.group(5), raw_text=False)
         else f"{match.group(1)}{match.group(4)}[REDACTED]{match.group(6)}",
+        text,
+      )
+      text = LOOSE_JSON_SECRET_RE.sub(
+        lambda match: match.group(0)
+        if match.group(5) == "[REDACTED]" or is_exempt_sensitive_value(match.group(4), match.group(5), raw_text=False)
+        else f"{match.group(1)}[REDACTED]",
         text,
       )
     if _BARE_KEY_HINT_RE.search(text):

@@ -3550,6 +3550,45 @@ class SessionAuditCliTest(unittest.TestCase):
     self.assertEqual(mod.redact_text("TOKEN=await fetchToken()"), "TOKEN=await fetchToken()")
     self.assertNotIn("MySecret99!", mod.redact_text("🔐 初始密碼：MySecret99!"))
 
+  def test_redaction_truncated_and_escaped_json_token_fields(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_truncated_json", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-12-02 retro P2：診斷印 `json.dumps(認證物件)[:600]`（192e79d4:114），父物件內序列化的 refresh token 因 JSON 被截斷解析失敗而原樣留下。
+    refresh = "rt_" + "Zq9" * 14
+    access = "at_" + "Xy7" * 10
+    inner = json.dumps({"access_token": access, "refresh_token": refresh, "expires_at": 1767225600})
+    parent = json.dumps(
+      {"type": "oauth", "label": "primary", "mode": "chat", "refresh": inner, "history": ["y" * 200, "z" * 200, "w" * 200]}
+    )
+    self.assertGreater(len(parent), 600)
+    self.assertLess(parent.index(refresh) + len(refresh), 600)
+    self.assertNotIn(refresh, mod.redact_text(parent), "complete parent object must stay masked")
+    cut_after_token = parent[:600]
+    cut_mid_token = parent[: parent.index(refresh) + 20]
+    for leak in (
+      cut_after_token,
+      cut_mid_token,
+      f"inference:invoke {cut_after_token}",
+      '{"refresh_token": "' + refresh,
+      "{'access_token': '" + access,
+      '\\"refresh_token\\": \\"' + refresh + '\\", \\"mode',
+    ):
+      out = mod.redact_text(leak)
+      self.assertNotIn(refresh[:20], out, f"truncated token leaked: {leak[-80:]!r}")
+      self.assertNotIn(access[:20], out, f"truncated token leaked: {leak[-80:]!r}")
+      self.assertEqual(mod.redact_text(out), out, "redaction must be idempotent")
+    for keep in (
+      '{\\"label\\": \\"primary\\", \\"mode\\": \\"chat\\", \\"priority\\": 1',
+      '"input_tokens": 1200, "mode": "chat',
+      '\\"model\\": \\"gpt-6.2-sol\\", \\"token_count\\": \\"1200\\"',
+    ):
+      self.assertEqual(mod.redact_text(keep), keep, f"non-secret over-redacted: {keep!r}")
+    started = time.monotonic()
+    mod.redact_text('\\"token\\": \\"' * 50000)
+    mod.redact_text('{"refresh_token": "' + "a" * 200000)
+    self.assertLess(time.monotonic() - started, 2.0, "truncated JSON scan must stay linear")
+
 
 def analysis_with_media(media):
   return openai(
