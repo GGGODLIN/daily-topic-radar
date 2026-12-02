@@ -3638,6 +3638,37 @@ class SessionAuditCliTest(unittest.TestCase):
     mod.redact_text("4242 " * 50000)
     self.assertLess(time.monotonic() - started, 2.0, "payment scan must stay linear")
 
+  def test_redaction_known_gaps_from_step6_rejudge(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_step6_gaps", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-12-02 retro 第 6 步重判：下列非秘密內容仍被誤遮（真實再犯去識別後的形狀）。這裡斷言現行行為，
+    # 修好時會轉紅，屆時改成斷言原文保留。
+    self.assertEqual(
+      mod.redact_text("function sample(token: string): string {\n  return token;\n}"),
+      "function sample(token=[REDACTED] string {\n  return token;\n}",
+    )
+    self.assertEqual(
+      mod.redact_text("const token = count < 8 ? '--small' : '--large'"),
+      "const token=[REDACTED] < 8 ? '--small' : '--large'",
+    )
+    self.assertEqual(
+      mod.redact_text("42\t+  footer_scan_pass = False\n43\t+  footer_scan_pass = True").count("footer_scan_pass=[REDACTED]"),
+      2,
+    )
+    self.assertIn('"render_pass": "[REDACTED]"', mod.redact_obj({"content": '{\n  "render_pass": true\n}'})["content"])
+    out = mod.redact_text("（`DEMO_MAX_TOKENS=4096`，來源：測試設定）")
+    self.assertIn("DEMO_MAX_TOKENS=[REDACTED]", out)
+    self.assertNotIn("，來源：", out)
+    # 真正的憑證值仍要遮，缺口不能靠放寬這些規則來補。
+    self.assertEqual(mod.redact_text("TOKEN=D3moCredential42"), "TOKEN=[REDACTED]")
+    self.assertEqual(mod.redact_text("RECOVERY_TOKENS=58294173"), "RECOVERY_TOKENS=[REDACTED]")
+    # 在地化郵件驗證碼落在下一個 AX 列：2f0afc7 補上後現行會遮（原改動 4a1f8db 漏掉）。
+    tree = "\t\t\t20 text 輸入驗證程式碼：\n\t\t\t21 text 582941\n\t\t\t22 text 帳戶說明"
+    text = mod.redact_obj({"type": "tool_result", "content": [{"type": "text", "text": tree}]})["content"][0]["text"]
+    self.assertIn("21 text [REDACTED]", text)
+    self.assertIn("22 text 帳戶說明", text)
+
 
 def analysis_with_media(media):
   return openai(
