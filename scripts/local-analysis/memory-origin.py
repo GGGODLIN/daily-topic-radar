@@ -1266,7 +1266,7 @@ def load_scan(run_dir):
     return labels, notes
 
 
-FIXERS = ('sol-high=group/legacy-codex-gpt-6-1-sol-high', 'swe2max=group/swe2max-pool', 'opus=native:claude-opus-5-5,group/claude-opus-5-5')
+FIXERS = ('sol-high=group/gpt-sol:high', 'swe2max=group/swe2max-pool', 'opus=native:claude-opus-5-5,group/claude-opus-5-5')
 
 
 def fix_steps(run_dir, date):

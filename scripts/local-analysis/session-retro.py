@@ -30,12 +30,12 @@ DESTINATIONS = ("kept", "merged", "reclassified", "rejected")
 # action 是犯錯（或照做）的那個動作，只有它產生事件；context 是佐證（停掉指令、縮小範圍重查、讀存檔），歸到某個事件底下。
 EVIDENCE_ROLES = ("action", "context")
 ACCOUNTING_ERROR_CAP = 25
-DEFAULT_MODEL = "gpt-6.1-sol[1m]"
+DEFAULT_MODEL = "group/gpt-sol[1m]"
 DEFAULT_GEMINI_PRO_MODEL = "group/gemini-pro:medium"
-DEFAULT_TERRA_MODEL = "gpt-6.1-terra"
-DEFAULT_SOL_MODEL = "gpt-6.1-sol"
+DEFAULT_TERRA_MODEL = "group/gpt-terra"
+DEFAULT_SOL_MODEL = "group/gpt-sol"
 DEFAULT_EFFORTS = {"read": "medium", "merge": "medium", "verify": "xhigh"}
-DEFAULT_REPAIR_MODEL = "codex/gpt-6.2-sol:high"
+DEFAULT_REPAIR_MODEL = "group/gpt-sol:high"
 WORKFLOW_TEMPLATE = Path.home() / ".claude/workflows/retro-workflow.js"
 REFERENCES = [str(Path.home() / ".claude/references/retro-workflow" / name)
               for name in ("matt-retro.md", "writing-for-agents.md")]
@@ -213,6 +213,10 @@ def read_model_table():
 
 def format_model(base, effort=None):
   base = re.sub(r"\[1m\]$", "", base)
+  if base.startswith("group/"):
+    if effort and not re.search(r"(?::[a-z]+|\([a-z]+\))$", base):
+      base = f"{base}:{effort}"
+    return base + "[1m]"
   bare = re.fullmatch(r"([^/()]+?)(?:\(([a-z]+)\))?", base)
   if bare:
     # The relay only resolves bare GPT names it keeps aliases for: on 2026-11-18 gpt-6.2-sol(xhigh)[1m]

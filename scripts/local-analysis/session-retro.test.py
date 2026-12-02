@@ -389,7 +389,7 @@ class RetroCLI(unittest.TestCase):
     self.assertEqual(plan["models"]["read"], result["models"]["read"])
     # Without --synthesis-model the cross-synthesis seat stays on the merge model.
     self.assertEqual(plan["models"], {"read": "group/gemini-pro:medium", "merge": "group/gemini-pro:medium", "verify": "codex/gpt-9.9-sol:xhigh[1m]",
-                                      "repair": "codex/gpt-6.2-sol:high", "synthesis": "group/gemini-pro:medium"})
+                                      "repair": "group/gpt-sol:high", "synthesis": "group/gemini-pro:medium"})
     self.assertEqual(plan["efforts"], {"read": "medium", "merge": "medium", "verify": "xhigh"})
     self.assertEqual(plan["concurrency"], 2)
     self.assertIn("[line=1 timestamp=2026-10-20T01:00:00Z window user]", document)
@@ -409,7 +409,7 @@ class RetroCLI(unittest.TestCase):
     plan = json.loads((out / "plan.json").read_text())
     self.assertNotEqual(plan["scope"], "all")
     self.assertEqual(plan["models"], {"read": "read-sol", "merge": "merge-sol", "verify": "verify-sol",
-                                      "repair": "codex/gpt-6.2-sol:high", "synthesis": "synth-astra"})
+                                      "repair": "group/gpt-sol:high", "synthesis": "synth-astra"})
     self.assertEqual(plan["concurrency"], 8)
     self.assertTrue(plan["limits"]["narrow_coverage"])
     self.cli("prepare", "--inventory", inventory, "--out", self.new("bad"), "--window", "day", "--concurrency", "17", code=2)
