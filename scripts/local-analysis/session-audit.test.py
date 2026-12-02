@@ -3589,6 +3589,55 @@ class SessionAuditCliTest(unittest.TestCase):
     mod.redact_text('{"refresh_token": "' + "a" * 200000)
     self.assertLess(time.monotonic() - started, 2.0, "truncated JSON scan must stay linear")
 
+  def test_redaction_payment_card_fields_and_grouped_card_numbers(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_payment_cards", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-12-02 retro P1：代填地址時讀完整付款頁 AX，已填的卡號、有效期、安全碼三欄原樣進分析副本（d565a679:445）。數字是公開測試卡號。
+    visa, mastercard, amex = "4242 4242 4242 4242", "5555 5555 5555 4444", "3782 822463 10005"
+    ax = (
+      f"\t\t\t12 text field (settable) Description: 卡號, Value: {visa}, ID: payment-numberInput\n"
+      "\t\t\t13 text field (settable) Description: 有效期 (月/年), Value: 12 / 29, ID: payment-expiryInput\n"
+      "\t\t\t14 text field (settable) Description: 安全碼, Value: 737, ID: payment-cvcInput\n"
+      "\t\t\t15 image 信用卡或簽帳卡 CVC/CVV\n"
+    )
+    out = mod.redact_text(ax)
+    for secret in (visa, "12 / 29", "737"):
+      self.assertNotIn(secret, out)
+    self.assertIn("ID: payment-numberInput", out)
+    self.assertIn("15 image 信用卡或簽帳卡 CVC/CVV", out)
+    self.assertEqual(mod.redact_text(out), out, "redaction must be idempotent")
+    # 同一段 AX 包在工具回件 JSON 字串裡（轉錄的實際形狀）。
+    wrapped = json.dumps({"type": "tool_result", "content": ax}, ensure_ascii=False)
+    out = mod.redact_text(wrapped)
+    for secret in (visa, "12 / 29", "737"):
+      self.assertNotIn(secret, out)
+    for leak, secret in (
+      (f"21 textbox Description: Card number, Value: {mastercard}", mastercard),
+      ("22 textbox Description: Expiration date, Value: 04 / 30, Placeholder: MM / YY", "04 / 30"),
+      ("23 textbox Description: Security code, Value: 9876", "9876"),
+      ("24 textbox Description: CVC, Value: 321, ID: cardCvc", "321"),
+      ("25 text field (settable) Value: 4000056655665556, ID: cardnumber", "4000056655665556"),
+      ("26 text field (settable) Value: 654, ID: payment-cvcInput", "654"),
+      (f"刷卡 {visa.replace(' ', '-')} 已授權", visa.replace(" ", "-")),
+      (f"Amex {amex} charged", amex),
+    ):
+      out = mod.redact_text(leak)
+      self.assertNotIn(secret, out, f"card data leaked: {leak!r}")
+      self.assertEqual(mod.redact_text(out), out, "redaction must be idempotent")
+    for keep in (
+      "order 4242 4242 4242 4241 shipped",
+      "Description: 地址, Value: 台北市信義路 5 段 7 號, ID: shipping-address",
+      "Description: Card number, ID: payment-numberInput",
+      "build 2026-1202-0930-1500 ok",
+    ):
+      self.assertNotIn("[CARD]", mod.redact_text(keep), f"non-card over-redacted: {keep!r}")
+      self.assertNotIn("[REDACTED]", mod.redact_text(keep), f"non-card over-redacted: {keep!r}")
+    started = time.monotonic()
+    mod.redact_text("Description: 卡號, Value: " + "4" * 200000)
+    mod.redact_text("4242 " * 50000)
+    self.assertLess(time.monotonic() - started, 2.0, "payment scan must stay linear")
+
 
 def analysis_with_media(media):
   return openai(

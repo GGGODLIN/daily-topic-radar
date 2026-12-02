@@ -298,6 +298,22 @@ AX_INLINE_NAMED_SECRET_RE = re.compile(
   r"^([+-]?[ \t]*\d+\s+text\s+field\s+([A-Za-z0-9_.-]+)\s*,\s*Value:\s*)([^,\r\n]+)((?:,\s*[^\r\n]*)?)$"
 )
 AX_KEY_BOUNDARY_RE = re.compile(r"^[+-]?[ \t]*\d+\s+text\s+Key\s*$")
+# 2026-12-02 retro P1：付款頁 AX 欄位寫成 `Description: 卡號, Value: …, ID: payment-numberInput`，欄名不是憑證名，三欄原樣留下。
+# 值停在逗號、換行或跳脫的 `\n`；欄名後可接說明（`有效期 (月/年)`）。
+PAYMENT_LABEL = (
+  r"(?:卡號|卡号|信用卡號碼?|卡片號碼|有效期限?|到期日|安全碼|安全码"
+  r"|card\s*(?:number|no\.?)|credit\s*card(?:\s*number)?|expir(?:y|ation)(?:\s*date)?|exp\.?\s*date|security\s*code"
+  r"|cvc2?|cvv2?|csc|MM\s*/\s*YY)"
+)
+AX_PAYMENT_LABEL_VALUE_RE = re.compile(
+  rf"(?i)(Description:[ \t]*{PAYMENT_LABEL}[^,\r\n\\]{{0,40}},[ \t]*Value:[ \t]*)([^,\r\n\\]+)"
+)
+AX_PAYMENT_ID_VALUE_RE = re.compile(
+  r"(?i)(Value:[ \t]*)([^,\r\n\\]+)"
+  r"(,[ \t]*ID:[ \t]*[\w-]*(?:number-?input|expiry-?input|cvc-?input|cc-?(?:number|exp|csc)|card-?(?:number|expiry|cvc))[\w-]*)"
+)
+# 分組卡號（4-4-4-4、Amex 4-6-5）且通過 Luhn 才算：不分組的長數字多半是時間戳或 ID，校驗碼擋掉九成巧合。
+GROUPED_CARD_RE = re.compile(r"(?<![\d-])(?:\d{4}([ -])\d{4}\1\d{4}\1\d{1,7}|\d{4}([ -])\d{6}\2\d{4,5})(?![\d-])")
 AX_VALUE_FIELD_RE = re.compile(r"^([+-]?[ \t]*\d+\s+text\b[^\r\n]*\bValue,\s*Value:\s*)([^\r\n]+)$")
 AX_SECRET_LABEL_LINE_RE = re.compile(
   r"(?i)^[+-]?[ \t]*\d+\s+(?:text|heading)\s+(?:(?:您的|你的|Your)\s*)?(?:(?:API\s+)?(?:Password|Passwd|Signature|Secret|Client\s+Secret|Access\s+Token|API\s+Key|API\s+Token|Private\s+Key)|(?:API\s*)?(?:金鑰|密鑰|私鑰|密碼|口令))(?:\s*,\s*Value:\s*\d+)?\s*$"
@@ -1082,6 +1098,7 @@ def redact_text(value):
   text = _redact_otp_labels(text, _OTP_OBJECT_CODES.get())
   text = _redact_browser_positional_secrets(text)
   text = redact_ax_tree_secrets(text)
+  text = _redact_payment_cards(text)
   text = _redact_show_once_rows(text)
   if any(p in text for p in _TOKEN_PREFIXES):
     text = TOKEN_RE.sub("[REDACTED]", text)
@@ -1118,6 +1135,29 @@ def _redact_show_once_rows(text):
       )
     out.append(raw_line)
   return "".join(out)
+
+
+def _luhn_valid(digits):
+  total = 0
+  for index, ch in enumerate(reversed(digits)):
+    n = int(ch)
+    if index % 2:
+      n = n * 2 - 9 if n > 4 else n * 2
+    total += n
+  return total % 10 == 0
+
+
+def _redact_payment_cards(text):
+  if "Value:" in text:
+    text = AX_PAYMENT_LABEL_VALUE_RE.sub(r"\1[REDACTED]", text)
+    text = AX_PAYMENT_ID_VALUE_RE.sub(r"\1[REDACTED]\3", text)
+
+  def _card(match):
+    digits = re.sub(r"\D", "", match.group(0))
+    # 發卡組織字首都落在 2–6；四組四位的程序 ID、序號碰巧過 Luhn 時多半不在這個範圍（2026-12-02 實測 `for p in` 迴圈誤中）。
+    return "[CARD]" if 13 <= len(digits) <= 19 and digits[0] in "23456" and _luhn_valid(digits) else match.group(0)
+
+  return GROUPED_CARD_RE.sub(_card, text)
 
 
 def redact_ax_tree_secrets(text):
