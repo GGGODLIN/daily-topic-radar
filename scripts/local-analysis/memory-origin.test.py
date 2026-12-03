@@ -119,7 +119,7 @@ class ChangedTargetsTest(unittest.TestCase):
         self.assertEqual(next_since, 1200)
 
     def test_already_scanned_without_post_since_writer_is_skipped(self):
-        runs = self.tmp / 'runs' / 'full' / 'swe2max'
+        runs = self.tmp / 'runs' / 'full' / 'sol-luna'
         runs.mkdir(parents=True)
         (runs / 'a.json').write_text('{"verdict":{"verdict":"ok"}}', encoding='utf-8')
         # editor timestamp is 2026-11-10T00:00:00Z (1794268800); set since after that so b.md has no post-since writer either
@@ -186,7 +186,7 @@ class ReportTest(unittest.TestCase):
         text = self._run({'a': {'verdict': 'ok', 'issues': []}, 'b': bad}, True)
         steps = text[text.index('## 怎麼修'):text.index('## 需要確認的筆記')]
         self.assertIn('--bucket any', steps)
-        for label in ('sol-high', 'swe2max', 'opus'):
+        for label in ('sol-high', 'sol-luna', 'opus'):
             self.assertIn(f'--model {label}=', steps)
         self.assertIn('--agree-with', steps)
         self.assertIn('--date d --dry-run', steps)

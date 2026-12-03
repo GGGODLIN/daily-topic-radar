@@ -15,7 +15,7 @@ spec.loader.exec_module(population)
 fixtures = population.fixtures
 
 LEGS = 'workbuddy-v41:7,grok-4.7:7'
-PRODUCTION_LEGS = 'swe2-high:5,mimo26-pool:5,grok-4.7:5'
+PRODUCTION_LEGS = 'sol-luna:5,mimo26-pool:5,grok-4.7:5'
 PRODUCTION_DIRECT = 'gemini-pro-low:2'
 
 
@@ -74,11 +74,11 @@ class DirectLegTests(population.PopulationTests):
     # 使用者 2026-10-16 把回填各線從 10 降到 5、2026-10-17 拿掉 Argon；run.sh 的 --max-sessions 2
     # 低於名額加總，所以不會有 free 補位、總併發就是 15。
     peak = self.peaks(PRODUCTION_LEGS, self.grok_usage(10), full=15, extra=['--max-sessions', '2'])
-    self.assertEqual(peak, {'swe2-high': 5, 'mimo26-pool': 5, 'grok-4.7': 5})
+    self.assertEqual(peak, {'sol-luna': 5, 'mimo26-pool': 5, 'grok-4.7': 5})
 
   def test_grok_over_its_line_leaves_its_slots_empty_instead_of_overloading_the_pools(self):
     peak = self.peaks(PRODUCTION_LEGS, self.grok_usage(90), full=10, extra=['--max-sessions', '2'])
-    self.assertEqual(peak, {'swe2-high': 5, 'mimo26-pool': 5}, 'Each leg keeps the 5 slots the user set even while Grok sits out')
+    self.assertEqual(peak, {'sol-luna': 5, 'mimo26-pool': 5}, 'Each leg keeps the 5 slots the user set even while Grok sits out')
 
   def test_production_incremental_runs_use_the_chain_alone(self):
     # 增量平常只走主線 gemini-pro-low；備用 audit-tail 也算指定名額，所以 --max-sessions 2 不會補出 free 鏈。

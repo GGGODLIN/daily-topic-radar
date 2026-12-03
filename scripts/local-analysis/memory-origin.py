@@ -1266,7 +1266,7 @@ def load_scan(run_dir):
     return labels, notes
 
 
-FIXERS = ('sol-high=group/gpt-sol:high', 'swe2max=group/swe2max-pool', 'opus=native:claude-opus-5-5,group/claude-opus-5-5')
+FIXERS = ('sol-high=group/gpt-sol:high', 'sol-luna=group/sol-luna-high', 'opus=native:claude-opus-5-5,group/claude-opus-5-5')
 
 
 def fix_steps(run_dir, date):
@@ -1280,10 +1280,10 @@ def fix_steps(run_dir, date):
     run_dir = Path(run_dir).resolve()
     fix_dir = STATE_DIR / 'fixes' / run_dir.name
     models = ' '.join(f'--model {spec}' for spec in FIXERS)
-    apply = (f'python3 -I {script} apply --fix-dir {fix_dir}/sol-high --agree-with {fix_dir}/swe2max '
+    apply = (f'python3 -I {script} apply --fix-dir {fix_dir}/sol-high --agree-with {fix_dir}/sol-luna '
              f'--agree-with {fix_dir}/opus --date {date}')
     return ['## 怎麼修', '',
-            '不要直接手改筆記：照下面三步，Sol high、SWE-2 Max、Opus 5.5 三個修正員都說要改的地方才改。',
+            '不要直接手改筆記：照下面三步，Sol high、Sol→Luna 池、Opus 5.5 三個修正員都說要改的地方才改。',
             '',
             f'1. 產生提案（只寫提案檔，不動筆記）：`python3 -I {script} fix --run-dir {run_dir} --out-dir {fix_dir} {models} --bucket any`',
             f'2. 預覽：`{apply} --dry-run`，逐處對照 `{fix_dir}/apply-preview.jsonl` 的改法與證據行；'

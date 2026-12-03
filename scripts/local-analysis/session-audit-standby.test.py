@@ -140,9 +140,9 @@ class StandbyTests(population.PopulationTests):
 
   def test_eco_lines_replace_their_quality_lines_only_in_eco_mode(self):
     audit = load_session_audit()
-    self.assertEqual(audit.legs_for_mode('swe2-high:5', 'swe2-high-eco:5', 'eco'), 'swe2-high-eco:5')
-    self.assertEqual(audit.legs_for_mode('swe2-high:5', 'swe2-high-eco:5', 'quality'), 'swe2-high:5')
-    self.assertEqual(audit.legs_for_mode('swe2-high:5', '', 'eco'), 'swe2-high:5', 'No eco line configured keeps the quality line')
+    self.assertEqual(audit.legs_for_mode('sol-luna:5', 'luna-eco:5', 'eco'), 'luna-eco:5')
+    self.assertEqual(audit.legs_for_mode('sol-luna:5', 'luna-eco:5', 'quality'), 'sol-luna:5')
+    self.assertEqual(audit.legs_for_mode('sol-luna:5', '', 'eco'), 'sol-luna:5', 'No eco line configured keeps the quality line')
 
   def test_backlog_switch_holds_between_the_lines_and_closes_below_the_off_line(self):
     _, url = self.provider()

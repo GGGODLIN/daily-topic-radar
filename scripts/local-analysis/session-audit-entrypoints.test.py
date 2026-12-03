@@ -96,7 +96,7 @@ bash "$1"
       '--standby-legs': 'audit-tail:10',
       '--shadow-legs': 'bg-audit-shadow:2',
       '--workdir-routes': '',
-      '--backfill-legs': 'swe2-high:5,mimo26-pool:5',
+      '--backfill-legs': 'sol-luna:5,mimo26-pool:5',
       '--max-sessions': '2',
     }
     for flag, value in expected.items():
