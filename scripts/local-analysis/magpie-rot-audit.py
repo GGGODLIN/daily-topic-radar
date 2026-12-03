@@ -218,48 +218,106 @@ def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: d
   return findings, flagged
 
 
-def pick_probe_model(prov: dict, listed_models: set[str]):
+def pick_probe_model(prov: dict, listed_models: set[str], ledger_meta: dict | None = None, unsafe_targets: set[str] | None = None):
   pid = prov["id"]
+  unsafe = unsafe_targets or set()
+  meta = ledger_meta or {}
+  require_free = meta.get("billing_mode") == "api_zero_price"
   delisted = set(prov.get("delisted") or []) if isinstance(prov.get("delisted"), list) else set()
+
+  def acceptable(full_id: str) -> bool:
+    if full_id in unsafe:
+      return False
+    if require_free and ":free" not in full_id:
+      return False
+    return True
+
+  explicit = meta.get("probe_model")
+  if isinstance(explicit, str) and explicit.strip():
+    raw_exp = explicit.strip()
+    full_exp = raw_exp if raw_exp.startswith(f"{pid}/") else f"{pid}/{raw_exp}"
+    if full_exp.removeprefix(f"{pid}/") not in delisted and acceptable(full_exp):
+      return full_exp
+
   models = prov.get("models")
   if isinstance(models, list):
     for m in models:
       mid = m.get("id") if isinstance(m, dict) else (m if isinstance(m, str) else None)
       if mid and mid not in delisted:
         full = mid if mid.startswith(f"{pid}/") else f"{pid}/{mid}"
-        return full
+        if acceptable(full):
+          return full
   elif isinstance(models, dict):
-    for mid, meta in models.items():
-      if mid in delisted or (isinstance(meta, dict) and meta.get("delisted")):
+    for mid, mobj in models.items():
+      if mid in delisted or (isinstance(mobj, dict) and mobj.get("delisted")):
         continue
       full = mid if mid.startswith(f"{pid}/") else f"{pid}/{mid}"
-      return full
+      if acceptable(full):
+        return full
   prefix = f"{pid}/"
-  candidates = sorted(m for m in listed_models if m.startswith(prefix) and m.removeprefix(prefix) not in delisted)
+  candidates = sorted(
+    m for m in listed_models
+    if m.startswith(prefix) and m.removeprefix(prefix) not in delisted and acceptable(m)
+  )
   return candidates[0] if candidates else None
 
 
-def probe_zero_traffic_provider(base_url: str, key: str, prov: dict, listed_models: set[str]):
+def probe_zero_traffic_provider(
+  base_url: str,
+  key: str,
+  prov: dict,
+  listed_models: set[str],
+  ledger_meta: dict | None = None,
+  unsafe_targets: set[str] | None = None,
+):
   pid = prov["id"]
-  if prov.get("decide"):
-    return "skip_decide", f"{pid}: Decision API provider，略過 chat/completions 探測"
-  target_model = pick_probe_model(prov, listed_models)
+  meta = ledger_meta or {}
+  target_model = pick_probe_model(prov, listed_models, meta, unsafe_targets)
   if not target_model:
-    return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量）找不到可探測模型 ID（設定與 `/v1/models` 皆無可用型號）"
-  body = json.dumps({
-    "model": target_model,
-    "messages": [{"role": "user", "content": "ping"}],
-    "max_tokens": 64,
-    "temperature": 0,
-    "metadata": {"budget_mode": "diagnostic"},
-  }).encode("utf-8")
+    return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量）找不到可探測模型 ID（設定、台帳與 `/v1/models` 皆無可用型號）"
+
+  probe_api = str(meta.get("probe_api") or "").strip().lower()
+  if probe_api == "systemone":
+    use_systemone = True
+  elif probe_api == "chat":
+    use_systemone = False
+  else:
+    lower_m = target_model.lower()
+    use_systemone = bool(prov.get("decide")) and (
+      not bool(prov.get("chat") or prov.get("url"))
+      or any(tok in lower_m for tok in ("decider", "/jev", "jev-", "/d3", "/clef"))
+    )
+
   headers = {"Content-Type": "application/json", "User-Agent": "magpie-rot-audit/1.0"}
   if key:
     headers["Authorization"] = f"Bearer {key}"
-  req = urllib.request.Request(f"{base_url.rstrip('/')}/chat/completions", data=body, method="POST", headers=headers)
+
+  if use_systemone:
+    body = json.dumps({
+      "model": target_model,
+      "state": {"ping": "1"},
+      "questions": {"ok": {"type": "noul", "instructions": "Is ping equal to 1?"}},
+    }).encode("utf-8")
+    endpoint = f"{base_url.rstrip('/')}/systemone"
+  else:
+    body = json.dumps({
+      "model": target_model,
+      "messages": [{"role": "user", "content": "ping"}],
+      "max_tokens": 64,
+      "temperature": 0,
+      "metadata": {"budget_mode": "diagnostic"},
+    }).encode("utf-8")
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+
+  req = urllib.request.Request(endpoint, data=body, method="POST", headers=headers)
   try:
     with urllib.request.urlopen(req, timeout=45) as r:
       data = json.loads(r.read().decode("utf-8", errors="replace"))
+      if use_systemone:
+        answers = (data.get("answers") if isinstance(data, dict) else None) or {}
+        if not isinstance(answers.get("ok"), dict):
+          return "fail", f"⚠ [零流量探測失敗] `{pid}`（7 天零流量，`{target_model}`）決策端點回 HTTP 200 但缺少 answers.ok"
+        return "ok", f"{pid} ({target_model}) systemone 200 OK"
       msg = ((data.get("choices") or [{}])[0].get("message")) or {}
       content = (msg.get("content") or "").strip()
       reasoning = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
@@ -534,7 +592,6 @@ def main(argv=None):
     if usage_ok else []
   )
   probed_ok = 0
-  skipped_decide = 0
   if do_probe_zero and usage_ok and zero_pids:
     listed_models = set()
     try:
@@ -547,11 +604,11 @@ def main(argv=None):
     except Exception:
       listed_models = set()
     for pid in zero_pids:
-      kind, detail = probe_zero_traffic_provider(gateway_url, key, providers[pid], listed_models)
+      kind, detail = probe_zero_traffic_provider(
+        gateway_url, key, providers[pid], listed_models, ledger_sources.get(pid), unsafe_targets
+      )
       if kind == "ok":
         probed_ok += 1
-      elif kind == "skip_decide":
-        skipped_decide += 1
       else:
         findings.append(detail)
 
@@ -568,7 +625,7 @@ def main(argv=None):
       print(f"- {item}")
   print(
     f"自檢：啟用 provider {len(enabled_pids)} 個（外掛 {len(active_plugin_ids)} 個）｜"
-    f"台帳已對齊 {tracked_count} 個｜7 天零流量未探來源 {len(zero_pids)} 個（主動探測通過 {probed_ok}、決策端點略過 {skipped_decide}）"
+    f"台帳已對齊 {tracked_count} 個｜7 天零流量未探來源 {len(zero_pids)} 個（主動探測通過 {probed_ok}）"
   )
   return 0
 

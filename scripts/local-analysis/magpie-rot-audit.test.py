@@ -22,6 +22,7 @@ class MockServer:
     self.gateway_models = []
     self.probe_mode = "ok"
     self.probed_models = []
+    self.probed_systemone = []
 
     parent = self
 
@@ -57,6 +58,15 @@ class MockServer:
       def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.path == "/v1/systemone":
+          parent.probed_systemone.append(body.get("model"))
+          if parent.probe_mode == "ok":
+            self._json(200, {"model": body.get("model"), "answers": {"ok": {"type": "noul", "p": 0.99}}, "usage": {"input_tokens": 8, "output_tokens": 0}})
+          elif parent.probe_mode == "empty_200":
+            self._json(200, {"model": body.get("model"), "answers": {}})
+          else:
+            self._json(402, {"error": {"message": "Insufficient balance"}})
+          return
         parent.probed_models.append(body.get("model"))
         if parent.probe_mode == "ok":
           self._json(200, {"choices": [{"message": {"content": "pong"}}], "usage": {"completion_tokens": 1}})
@@ -252,14 +262,21 @@ class MagpieRotAuditTest(unittest.TestCase):
     unsafe_lines = set(unsafe_out.read_text(encoding="utf-8").splitlines())
     self.assertTrue({"dormant", "mystery-new", "openrouter", "openrouter/acme/free-chat:free"}.issubset(unsafe_lines))
 
-  def test_boundary_below_fallback_threshold_and_decide_provider_skip(self):
+  def test_boundary_below_fallback_threshold_and_decide_and_ledger_probe_model(self):
     self.write_clean_fixture()
-    # Add a decide-only zero-traffic provider + 9 cross-provider fallbacks (< 10 threshold)
+    # Add a decide-only zero-traffic provider + a dynamic-model provider using ledger probe_model + 9 fallbacks (< 10)
     cfg = json.loads(self.providers_file.read_text())
     cfg["providers"].append({"id": "decider-only", "decide": "https://example.invalid/v1", "models": ["d1"]})
+    cfg["providers"].append({"id": "dynamic-gpu", "chat": "http://100.101.86.18:8319/v1"})
     self.providers_file.write_text(json.dumps(cfg))
     led = json.loads(self.ledger_file.read_text())
     led["sources"]["decider-only"] = {"billing_mode": "free_isolated", "expires_at": None}
+    led["sources"]["dynamic-gpu"] = {
+      "billing_mode": "subscription_or_shared",
+      "expires_at": None,
+      "probe_model": "dynamic-gpu/hosted-free",
+      "probe_api": "chat",
+    }
     self.ledger_file.write_text(json.dumps(led))
     with (self.routing_dir / "2026-12-03.jsonl").open("w", encoding="utf-8") as fh:
       for _ in range(9):
@@ -274,7 +291,9 @@ class MagpieRotAuditTest(unittest.TestCase):
     res = self.run_audit()
     self.assertEqual(res.returncode, 0, res.stderr)
     self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
-    self.assertIn("決策端點略過 1", res.stdout)
+    self.assertEqual(self.srv.probed_systemone, ["decider-only/d1"])
+    self.assertIn("dynamic-gpu/hosted-free", self.srv.probed_models)
+    self.assertIn("主動探測通過 3", res.stdout)
 
   def test_missing_usage_or_corrupt_routing_and_missing_pricing_keys_fail_loud(self):
     self.write_clean_fixture()
