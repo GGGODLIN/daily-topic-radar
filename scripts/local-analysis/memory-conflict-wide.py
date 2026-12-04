@@ -22,10 +22,11 @@ HERE = Path(__file__).resolve().parent
 MEMORY = Path.home() / '.claude' / 'memory'
 CLAUDE_REPO = Path.home() / '.claude'
 CHECK_WORKFLOW = Path.home() / '.claude' / 'workflows' / 'memory-conflict-check.js'
-SUBQ_URL = 'https://api.subq.ai/v1/chat/completions'
-SUBQ_MODEL = 'subq-savant-1.4'
-MAX_TOKENS = 200000
 RELAY = 'http://127.0.0.1:8317/v1'
+# 經 Magpie 送：用量與花費記進 Magpie 帳本和其他模型一起統計；SubQ 的 key 由 Magpie 的 subq provider 管。
+SUBQ_URL = RELAY + '/chat/completions'
+SUBQ_MODEL = 'subq/subq-savant-1.4'
+MAX_TOKENS = 200000
 KEYS_ENV = Path.home() / '.cli-proxy-api' / 'keys.env'
 # 每百萬 token 牌價：輸入、快取輸入、輸出。
 PRICE_IN, PRICE_CACHED, PRICE_OUT = 0.10, 0.01, 0.50
@@ -116,19 +117,13 @@ def call_cost(usage, fallback):
     return ((prompt - cached) * PRICE_IN + cached * PRICE_CACHED + out * PRICE_OUT) / 1e6
 
 
-def subq_key():
-    r = subprocess.run(['security', 'find-generic-password', '-s', 'subq-api', '-w'], capture_output=True, text=True)
-    if r.returncode != 0 or not r.stdout.strip():
-        raise SystemExit('Keychain item subq-api not found')
-    return r.stdout.strip()
-
-
 def ask_subq(prompt, key, effort, timeout=2400):
     """串流呼叫；推理期間串流不送資料，單次讀取逾時要放寬。上游約 30 分鐘會乾淨關閉串流且不給 finish_reason，要當失敗。"""
     body = {'model': SUBQ_MODEL, 'stream': True, 'max_tokens': MAX_TOKENS, 'reasoning_effort': effort,
             'messages': [{'role': 'user', 'content': prompt}]}
     req = urllib.request.Request(SUBQ_URL, data=json.dumps(body).encode(),
-                                 headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+                                 headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
+                                          'User-Agent': 'memory-conflict-wide'})
     t0 = time.time()
     content, usage, finish, err = [], None, None, None
     try:
@@ -234,7 +229,7 @@ def cmd_scan(a):
     focus = json.loads((run / 'focus.json').read_text())
     corpus = (run / 'corpus.txt').read_text(encoding='utf-8')
     prefix = build_prefix((run / 'rules.txt').read_text(encoding='utf-8'), corpus, corpus.count('===== FILE: '))
-    key = subq_key()
+    key = relay_key()
     # 實測約 3.1 bytes 一個 token；每次送出前預留冷讀輸入加輸出上限，快取失效或重試時才不會衝過預算。
     reserve = len(prefix.encode('utf-8')) / 3.0 * PRICE_IN / 1e6 + MAX_TOKENS * PRICE_OUT / 1e6
     spent = spent_so_far(run)
