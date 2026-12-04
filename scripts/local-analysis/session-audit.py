@@ -288,8 +288,9 @@ CJK_SECRET_PAREN_RE = re.compile(
   r"(\s*[（(]\s*)(?:`[^`\r\n）)]+`|\"[^\"\r\n）)]*\"|'[^'\r\n）)]*'|[A-Za-z0-9!@#$%^&*_+=.-]{6,})(\s*[）)])"
 )
 # 本機服務、webhook、Artifact 分享連結（?sk=）或 OAuth callback URL 常以查詢參數傳遞長隨機 token／授權碼；排除 Slack `<url|label>` 與 Markdown `)` 尾界以免連帶吃進右側 URL 的 `:/` 而漏遮。
+# 參數名只要含 token／key／secret 就算（駝峰 apiToken、refreshToken、client_secret）：固定名單曾讓管理入口連結的 ?apiToken= 真值整條進分析副本（2026-12-04 retro P2）；值形狀仍由 bare_key_secret 把關。
 URL_KEY_PARAM_RE = re.compile(
-  r"(?i)((?:[?&]|&amp;|%3[fF]|%26)(?:k|sk|key|api[_-]?key|token|access[_-]?token|auth|secret|sig|signature|pass|password|pwd|code|state)(?:=|%3[dD]))((?:(?!&amp;)[^&#%\s\"'<>`\\|)\]]|%(?!26|23)[0-9A-Fa-f]{2})+)"
+  r"(?i)((?:[?&]|&amp;|%3[fF]|%26)(?:k|sk|auth|sig|signature|pass|password|pwd|code|state|[A-Za-z0-9_-]*(?:token|key|secret)[A-Za-z0-9_-]*)(?:=|%3[dD]))((?:(?!&amp;)[^&#%\s\"'<>`\\|)\]]|%(?!26|23)[0-9A-Fa-f]{2})+)"
 )
 AX_READ_PREFIX_RE = re.compile(r"^([+-]?[ \t]*\d+(?:\t|→))(.*)$")
 JSON_STRING_LITERAL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')

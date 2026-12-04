@@ -3066,6 +3066,41 @@ class SessionAuditCliTest(unittest.TestCase):
     self.assertIn('"callerKeyName": "machine-cpa-key-2"', out)
     self.assertIn("URL_KEY_PARAM", mod.credential_names(f"https://claude.ai/artifact/demo?sk={slack_sk}"))
 
+  def test_redaction_masks_url_params_whose_names_contain_token_key_or_secret(self):
+    # 2026-12-04 retro P2：查 Team ID 時 LCU 附帶的無障礙樹把管理入口連結的 `?apiToken=` 真值帶進分析副本；
+    # 參數名單只認 token／access_token 等固定名，駝峰的 apiToken 整條漏遮。
+    spec = importlib.util.spec_from_file_location("session_audit_mod_url_param_names", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ax_token = "SynthAxPortal7Token4Value"
+    refresh = "Synth9RefreshTokenValue22"
+    client_secret = "Synth8ClientSecretValue33"
+    header_key = "Synth7HeaderApiKeyValue44"
+    ax_row = f"\t\t\t\t\t205 link Description: Configure, Value: adminportal42.example.sh/init?apiToken={ax_token}\n\t\t\t\t206 container"
+
+    for label, text in (
+      ("AX row with real newlines", ax_row),
+      ("AX row escaped inside a JSON string", ax_row.replace("\t", "\\t").replace("\n", "\\n")),
+    ):
+      out = mod.redact_text(text)
+      self.assertNotIn(ax_token, out, f"{label}: apiToken query value leaked")
+      self.assertIn("init?apiToken=[REDACTED]", out, label)
+      self.assertEqual(mod.redact_text(out), out, f"{label}: redact_text must remain idempotent")
+
+    others = mod.redact_text("\n".join([
+      f"https://auth.example.com/cb?state=ok&refreshToken={refresh}",
+      f"https://api.example.com/v1?client_secret={client_secret}&page=2",
+      f"https://api.example.com/v1?x-api-key={header_key}",
+    ]))
+    for secret in (refresh, client_secret, header_key):
+      self.assertNotIn(secret, others)
+    self.assertIn("&page=2", others)
+    self.assertIn("URL_KEY_PARAM", mod.credential_names(f"https://x.example.com/init?apiToken={ax_token}"))
+
+    kept = "https://example.com/search?keyword=hello&tokenCount=12&apiToken=short1"
+    self.assertEqual(mod.redact_text(kept), kept, "short or non-secret-shaped values stay readable")
+
   def test_redaction_keeps_non_literal_assignments_and_stays_on_one_line(self):
     spec = importlib.util.spec_from_file_location("session_audit_mod_assign_values", str(SCRIPT))
     mod = importlib.util.module_from_spec(spec)
