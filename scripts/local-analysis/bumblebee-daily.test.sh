@@ -70,3 +70,27 @@ BUMBLEBEE_REPO_DIR="$ROOT" BUMBLEBEE_GH_BIN="$ROOT/bin/gh" BUMBLEBEE_NO_NOTIFY=1
 [ ! -f "$ROOT/ALERT-bumblebee.md" ]
 [ "$(wc -l < "$ROOT/gh-mock-calls" | tr -d ' ')" = "3" ]
 echo "✅ clean complete scan removes stale ALERT-bumblebee.md"
+
+# Case 4: catalog tracks origin/main without pin notice when remote advances
+REMOTE="$ROOT/remote-catalog.git"
+git init -q --bare -b main "$REMOTE"
+WORK="$ROOT/remote-work"
+git clone -q "$REMOTE" "$WORK"
+git -C "$WORK" config user.email "test@example.com"
+git -C "$WORK" config user.name "Test"
+mkdir -p "$WORK/threat_intel"
+echo '{"entries":[{"id":"e1"}]}' > "$WORK/threat_intel/c.json"
+git -C "$WORK" add . && git -C "$WORK" commit -q -m "c1" && git -C "$WORK" push -q origin main
+rm -rf "$ROOT/vendor/bumblebee/catalog"
+git clone -q "$REMOTE" "$ROOT/vendor/bumblebee/catalog"
+echo '{"entries":[{"id":"e1"},{"id":"e2"}]}' > "$WORK/threat_intel/c.json"
+git -C "$WORK" add . && git -C "$WORK" commit -q -m "c2" && git -C "$WORK" push -q origin main
+EXPECTED_SHORT="$(git -C "$WORK" rev-parse --short HEAD)"
+
+BUMBLEBEE_REPO_DIR="$ROOT" BUMBLEBEE_GH_BIN="$ROOT/bin/gh" BUMBLEBEE_NO_NOTIFY=1 LOCAL_ANALYSIS_DATE="2026-12-04" bash "$SCRIPT" >/dev/null
+REPORT="$ROOT/reports/local-analysis/2026-12-04-bumblebee.md"
+command grep -qF "| Catalog HEAD | \`$EXPECTED_SHORT\` |" "$REPORT"
+command grep -qF "| Status | \`complete\` |" "$REPORT"
+! command grep -qF "Catalog pinned" "$REPORT"
+! command grep -qF "已凍結" "$REPORT"
+echo "✅ catalog tracks origin/main and omits pinned warning"
