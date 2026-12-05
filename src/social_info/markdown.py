@@ -33,6 +33,7 @@ PLATFORM_GROUP_ORDER = [
     ("rss_media", "English Tech Media"),
     ("v2ex", "V2EX (開發者社群)"),
     ("linuxdo", "LINUX DO"),
+    ("chinese_indie_dev", "華人獨立開發者項目 (1c7)"),
     ("zh_cn", "中文 / 中國"),
     ("wechat", "中文 / 微信公眾號"),
     ("zh_tw", "中文 / 台灣"),
@@ -47,6 +48,8 @@ def _group_key_for_source(source: str, source_handle: str, language: str) -> str
         return "v2ex"
     if source == "linuxdo":
         return "linuxdo"
+    if source == "chinese_indie_dev":
+        return "chinese_indie_dev"
     if source == "github_search":
         return "github_trending"
     if language.startswith("zh-TW"):

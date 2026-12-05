@@ -16,6 +16,7 @@ from social_info.config import Config, SourceConfig
 from social_info.db import Database
 from social_info.dedup import Deduper, compute_title_hash, item_identity
 from social_info.fetchers import (
+    chinese_indie_dev,
     clawhub,
     devpost,
     free_radar,
@@ -134,6 +135,7 @@ FETCHER_REGISTRY = {
     "skills_sh": skills_sh.fetch,
     "skillhub_cn": skillhub_cn.fetch,
     "clawhub": clawhub.fetch,
+    "chinese_indie_dev": chinese_indie_dev.fetch,
     "devpost": devpost.fetch,
     "twitter": twitter.fetch,
     "threads": threads.fetch,

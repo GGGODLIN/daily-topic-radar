@@ -32,6 +32,7 @@ _SOURCE_KIND = {
     "skills_sh": "skills_sh",
     "skillhub_cn": "skillhub_cn",
     "clawhub": "clawhub",
+    "chinese_indie_dev": "chinese_indie_dev",
     "devpost": "devpost",
     "product_hunt": "product_hunt",
     "linuxdo": "linuxdo",
@@ -132,6 +133,8 @@ def _handle_matches(
         return handle == str(source_cfg.params.get("node") or "hot").strip()
     if source_cfg.type == "linuxdo":
         return bool(handle)
+    if source_cfg.type == "chinese_indie_dev":
+        return handle == str(source_cfg.params.get("edition") or "main").strip().lower()
     if source_cfg.type == "devpost":
         if source_cfg.params.get("mode") == "mlh_prizes":
             return handle == "MLH"
