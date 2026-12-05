@@ -86,3 +86,9 @@ def test_reddit_and_twitter_hints_match_active_fetchers() -> None:
     assert out.count("ScrapeBadger") == 2
 
 
+def test_twitter_poteto_uses_twitter_hint() -> None:
+    out = render([_issue("twitter_poteto", "persistent_error")], NOW)
+    assert "twitter_poteto" in out
+    assert "ScrapeBadger" in out
+
+

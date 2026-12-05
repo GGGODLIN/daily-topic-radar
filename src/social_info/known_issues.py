@@ -41,6 +41,7 @@ ACTION_HINTS: dict[str, str] = {
     "twitter_radar": _TWITTER_HINT,
     "twitter_anthropic": _TWITTER_HINT,
     "twitter_matt": _TWITTER_HINT,
+    "twitter_poteto": _TWITTER_HINT,
 }
 
 DEFAULT_HINTS: dict[str, str] = {
