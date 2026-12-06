@@ -693,22 +693,22 @@ async def test_pipeline_keeps_items_when_the_page_cap_stops_the_window(
 
 
 @pytest.mark.asyncio
-async def test_403_falls_back_to_crawl4ai_and_sticks_to_fallback(monkeypatch, tmp_path):
+async def test_403_falls_back_to_firecrawl_and_sticks_to_fallback(monkeypatch, tmp_path):
     body_dir, log = _prepare(monkeypatch, tmp_path, status="403", enable_fallback=True)
     _put(body_dir, 0, "<html>Just a moment...</html>")
     page0 = _feed(_batch(100, datetime(2026, 10, 11, 10, 10, 0)))
     page1 = _feed([_entry(9001, datetime(2026, 10, 9, 1, 0, 0), title="Old topic")])
     seen_urls: list[str] = []
 
-    def _fake_crawl4ai(url: str):
+    def _fake_firecrawl(url: str):
         seen_urls.append(url)
         return (page0 if "page=0" in url else page1), "ok"
 
-    def _forbid_firecrawl(url: str):
-        raise AssertionError("firecrawl should not be called when crawl4ai succeeds")
+    def _forbid_crawl4ai(url: str):
+        raise AssertionError("crawl4ai should not be called when firecrawl succeeds")
 
-    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_crawl4ai", _fake_crawl4ai)
-    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_firecrawl", _forbid_firecrawl)
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_firecrawl", _fake_firecrawl)
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_crawl4ai", _forbid_crawl4ai)
 
     items = await fetch(_cfg())
 
@@ -718,18 +718,18 @@ async def test_403_falls_back_to_crawl4ai_and_sticks_to_fallback(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_403_crawl4ai_failure_falls_back_to_firecrawl_raw_html(monkeypatch, tmp_path):
+async def test_403_firecrawl_failure_falls_back_to_crawl4ai(monkeypatch, tmp_path):
     body_dir, log = _prepare(monkeypatch, tmp_path, status="403", enable_fallback=True)
     _put(body_dir, 0, "<html>Just a moment...</html>")
     page0 = _feed(_batch(100, datetime(2026, 10, 11, 10, 10, 0)))
     page1 = _feed([_entry(9001, datetime(2026, 10, 9, 1, 0, 0), title="Old topic")])
 
     monkeypatch.setattr(
-        "social_info.fetchers.linuxdo._fetch_via_crawl4ai",
-        lambda _url: (None, "crawl4ai:all_providers_failed"),
+        "social_info.fetchers.linuxdo._fetch_via_firecrawl",
+        lambda _url: (None, "firecrawl:HTTP-500"),
     )
     monkeypatch.setattr(
-        "social_info.fetchers.linuxdo._fetch_via_firecrawl",
+        "social_info.fetchers.linuxdo._fetch_via_crawl4ai",
         lambda url: ((page0 if "page=0" in url else page1), "ok"),
     )
 

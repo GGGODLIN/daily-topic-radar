@@ -1,9 +1,10 @@
 """LINUX DO latest topics via the public Discourse RSS feed.
 
 Tries the system curl binary first (free, fastest). When Cloudflare serves an
-HTTP 403 challenge to curl, falls back per-page to Magpie crawl4ai (free) and
-then Firecrawl v2 rawHtml so the daily pipeline keeps full RSS XML without
-retrying 429 rate limits. /latest.rss already spans public categories.
+HTTP 403 challenge to curl, falls back per-page to Firecrawl v2 rawHtml
+(1 credit/page, fresh maxAge=0) and then Magpie crawl4ai (2.5 credits/page)
+so the daily pipeline keeps full RSS XML without retrying 429 rate limits.
+/latest.rss already spans public categories.
 """
 import asyncio
 import json
@@ -320,7 +321,7 @@ def _fetch_page_via_fallback(page: int) -> str:
         raise LinuxDoFetchError(f"linux.do HTTP 403 on page {page}")
     url = _page_url(page)
     reasons: list[str] = []
-    for fetcher in (_fetch_via_crawl4ai, _fetch_via_firecrawl):
+    for fetcher in (_fetch_via_firecrawl, _fetch_via_crawl4ai):
         body, reason = fetcher(url)
         if body is not None:
             return body
