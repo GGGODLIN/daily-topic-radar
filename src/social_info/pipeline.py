@@ -188,8 +188,8 @@ async def _run_one_fetcher(source: SourceConfig, http: httpx.AsyncClient) -> Fet
                 continue
             break
 
-    # LinuxDO is the only fetcher that can name items already validated before
-    # the window stopped. Other failures still arrive with nothing to keep.
+    # LinuxDO and Twitter fetchers can attach already-validated items on partial
+    # failure (`exc.kept`). Other failures arrive with nothing to keep.
     kept = getattr(last_exc, "kept", None)
     return FetchResult(
         source_id=source.id,
@@ -257,12 +257,13 @@ async def run_pipeline(
             if pool is not None and not dry_run:
                 pool.record_result(source, result)
 
-    partial_capable_ids = {s.id for s in enabled if s.type == "linuxdo"}
+    partial_capable_ids = {s.id for s in enabled if s.type in {"linuxdo", "twitter"}}
     all_items: list[Item] = []
     for r in results:
-        # A failed source is normally dropped whole. LinuxDO's incomplete window
-        # is the exception: its result carries only pages already validated, and
-        # ok stays false so the report still says the day is not complete.
+        # A failed source is normally dropped whole. LinuxDO (incomplete window)
+        # and Twitter (partial handle failure) carry already-validated items so
+        # one bad page/handle does not discard paid/collected items, while ok
+        # stays false so failures and KNOWN_ISSUES still surface the gap.
         if not r.ok and not (r.source_id in partial_capable_ids and r.items):
             continue
         items = r.items[:limit_per_source] if limit_per_source else r.items

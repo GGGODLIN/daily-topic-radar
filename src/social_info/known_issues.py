@@ -25,8 +25,9 @@ _REDDIT_HINT = (
 _TWITTER_HINT = (
     "X 失敗看 error 文字分辨：(1)「0 usable tweets」= ScrapeBadger 有回列，但沒有可解析推文"
     "（mock_tweet，或缺少 id / username / text）。不是 Kaito 為湊最低收費塞的假資料，"
-    "fetcher 也不會改打第二種 query。(2) HTTP 錯誤 / ReadError / timeout = 該請求失敗，"
-    "source 內不會自動重打。每個 handle 各一發，已經打出去的不退費，不要盲目重跑整包。"
+    "fetcher 也不會改打第二種 query。(2) 單一 handle 逾時或 HTTP 失敗會保留其餘已抓完推文"
+    "並中止整包重試；401/402/403 會立即停止剩餘 handle（常見為 Apify 併發或額度限制）。"
+    "每個 handle 各一發，已經打出去的不退費，不要盲目重跑整包。"
 )
 
 ACTION_HINTS: dict[str, str] = {

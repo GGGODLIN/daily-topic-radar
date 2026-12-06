@@ -1,14 +1,18 @@
 """X / Twitter fetcher via Apify ScrapeBadger.
 
 每個 handle 各打一發：這個 actor 只有一條 query，把多個 handle OR 在一起時，
-吵的帳號會吃掉其他帳號的 max_results。source 之間本來就並行，這裡不再加佇列。
+吵的帳號會吃掉其他帳號的 max_results。所有 twitter source 共用全域併發上限，
+避免多個 source 同毫秒啟動打爆 Apify concurrent-runs 上限（HTTP 402）。
 
-不打第二種 shape，HTTP 失敗也不重送。maxTotalChargeUsd 是 Apify run 的
-query 參數，不是 actor input；它只限制這次 run 的 actor 計費，
-不保證平台額外費也被這個數字封頂。
+不打第二種 shape，單一 handle 失敗也不重送；多 handle 裡單一 handle 逾時或
+5xx 會保留其他已抓完的推文並以 TwitterFetchError 回報，避免 pipeline 整包
+重跑重複計費。maxTotalChargeUsd 是 Apify run 的 query 參數，不是 actor input；
+它只限制這次 run 的 actor 計費，不保證平台額外費也被這個數字封頂。
 """
+import asyncio
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -24,6 +28,37 @@ API_URL = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
 # 現行最大 per_handle_limit 50 * $0.00015 = $0.0075，cap 留一點餘裕。
 # 這個數字不是平台附加費的上限。
 _MAX_TOTAL_CHARGE_USD = 0.01
+
+# 避免 6 個 twitter_* source 同毫秒並發打爆 Apify concurrent-runs 上限（402）。
+MAX_CONCURRENT_REQUESTS = 2
+_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_STOP_STATUS_CODES = frozenset({401, 402, 403})
+
+
+class TwitterFetchError(RuntimeError):
+    """Raised when one or more handles fail; carries items already fetched."""
+
+    def __init__(self, message: str, *, kept: list[Item] | None = None) -> None:
+        super().__init__(message)
+        self.kept = list(kept or [])
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+        _SEMAPHORES[loop] = sem
+    return sem
+
+
+def _format_handle_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    detail = str(exc).strip()
+    if detail:
+        return f"{type(exc).__name__}: {detail[:120]}"
+    return type(exc).__name__
 
 
 def _format_window(window_hours: int) -> tuple[str, str]:
@@ -125,7 +160,8 @@ def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
 async def _post(
     http: httpx.AsyncClient, url: str, params: dict | None, payload: dict
 ) -> list:
-    resp = await http.post(url, params=params, json=payload, timeout=180.0)
+    async with _get_semaphore():
+        resp = await http.post(url, params=params, json=payload, timeout=180.0)
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):
@@ -151,10 +187,24 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     invalid_rows = 0
     mock_rows = 0
     saw_rows = False
+    failed_handles: list[str] = []
+    stopped_status: int | None = None
 
     for handle in handles:
         payload = _handle_payload(handle, per_handle_limit, since, until)
-        data = await _post(http, url, query, payload)
+        try:
+            data = await _post(http, url, query, payload)
+        except httpx.HTTPStatusError as exc:
+            failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
+            if exc.response.status_code in _STOP_STATUS_CODES:
+                if not items and len(handles) == 1:
+                    raise
+                stopped_status = exc.response.status_code
+                break
+            continue
+        except (httpx.HTTPError, ValueError) as exc:
+            failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
+            continue
         if not data:
             continue
         saw_rows = True
@@ -168,6 +218,14 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
                 continue
             seen.add(key)
             items.append(item)
+
+    if failed_handles:
+        suffix = f" (stopped on HTTP {stopped_status})" if stopped_status else ""
+        raise TwitterFetchError(
+            f"{len(failed_handles)}/{len(handles)} handles failed{suffix}: "
+            f"{', '.join(failed_handles)}",
+            kept=items,
+        )
 
     if items:
         return items
