@@ -1,13 +1,19 @@
 """LINUX DO latest topics via the public Discourse RSS feed.
 
-httpx is rejected by the site's edge challenge while the system curl binary is
-served the feed. curl is the transport only; a challenge or a 429 stops the
-source and is not retried. /latest.rss already spans public categories.
+Tries the system curl binary first (free, fastest). When Cloudflare serves an
+HTTP 403 challenge to curl, falls back per-page to Magpie crawl4ai (free) and
+then Firecrawl v2 rawHtml so the daily pipeline keeps full RSS XML without
+retrying 429 rate limits. /latest.rss already spans public categories.
 """
 import asyncio
+import json
+import os
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlencode
 
 import feedparser
@@ -26,6 +32,10 @@ DEFAULT_WINDOW_HOURS = 24
 DEFAULT_MAX_PAGES = 50
 REQUEST_GAP_SECONDS = 60.0
 REQUEST_TIMEOUT_SECONDS = 25
+FALLBACK_TIMEOUT_SECONDS = 45
+DEFAULT_MAGPIE_URL = "http://127.0.0.1:18417/mcp/magpie/tools"
+DEFAULT_FIRECRAWL_URL = "https://api.firecrawl.dev/v2/scrape"
+DEFAULT_FIRECRAWL_KEY_FILE = "~/.config/firecrawl/api-key"
 # With a 60s gap, the 3000s budget can stop collection before the 50-page
 # cap. Keep the runner's 3300s hard limit; retain validated partial items
 # and report an incomplete window instead of extending the run.
@@ -45,6 +55,10 @@ class LinuxDoFetchError(RuntimeError):
         # Only pages already checked for order, uniqueness, and dates. A page
         # that itself failed stays out, so its items cannot leak in here.
         self.kept = list(kept or [])
+
+
+class _LinuxDoEdgeChallengeError(LinuxDoFetchError):
+    """Internal signal that direct curl hit an HTTP 403 edge challenge."""
 
 
 def _is_post_count(node) -> bool:
@@ -157,9 +171,13 @@ def _decode_output(raw: bytes | str | None) -> str:
     return raw
 
 
+def _page_url(page: int) -> str:
+    return f"{FEED_URL}?{urlencode({'page': page, 'per_page': PAGE_SIZE})}"
+
+
 def _fetch_page_text(page: int) -> str:
     """Sync curl. Kept off the event loop via asyncio.to_thread."""
-    url = f"{FEED_URL}?{urlencode({'page': page, 'per_page': PAGE_SIZE})}"
+    url = _page_url(page)
     try:
         result = subprocess.run(
             [
@@ -197,9 +215,118 @@ def _fetch_page_text(page: int) -> str:
         status = 0
     if status == 429:
         raise LinuxDoFetchError(f"linux.do rate limited (429) on page {page}; stopped")
+    if status == 403:
+        raise _LinuxDoEdgeChallengeError(f"linux.do HTTP 403 on page {page}")
     if status != 200:
         raise LinuxDoFetchError(f"linux.do HTTP {status} on page {page}")
     return body
+
+
+def _is_rss_xml(text: str) -> bool:
+    return "<rss" in text and "<channel" in text
+
+
+def _fetch_via_crawl4ai(url: str) -> tuple[str | None, str]:
+    magpie_url = (os.environ.get("LINUXDO_MAGPIE_URL") or DEFAULT_MAGPIE_URL).strip()
+    if not magpie_url:
+        return None, "crawl4ai:disabled"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "magpie-web-scrape_scrape",
+            "arguments": {
+                "url": url,
+                "fresh": True,
+                "provider_order": ["crawl4ai"],
+                "timeout_ms": 35000,
+            },
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        magpie_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=FALLBACK_TIMEOUT_SECONDS) as resp:
+            envelope = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return None, f"crawl4ai:{type(exc).__name__}"
+    content = (envelope.get("result") or {}).get("content") or []
+    if not content or not isinstance(content[0], dict):
+        return None, "crawl4ai:empty-envelope"
+    try:
+        parsed = json.loads(content[0].get("text") or "{}")
+    except json.JSONDecodeError:
+        return None, "crawl4ai:bad-json"
+    body = parsed.get("markdown") or ""
+    if parsed.get("ok") is True and isinstance(body, str) and _is_rss_xml(body):
+        return body, "ok"
+    reason = str(parsed.get("error") or "non-rss")[:80]
+    return None, f"crawl4ai:{reason}"
+
+
+def _read_firecrawl_key() -> str:
+    env_key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    key_file = os.path.expanduser(
+        os.environ.get("FIRECRAWL_KEY_FILE") or DEFAULT_FIRECRAWL_KEY_FILE
+    )
+    path = Path(key_file)
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _fetch_via_firecrawl(url: str) -> tuple[str | None, str]:
+    api_key = _read_firecrawl_key()
+    if not api_key:
+        return None, "firecrawl:no-key"
+    endpoint = (os.environ.get("FIRECRAWL_SCRAPE_URL") or DEFAULT_FIRECRAWL_URL).strip()
+    payload = json.dumps({
+        "url": url,
+        "formats": ["rawHtml"],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=FALLBACK_TIMEOUT_SECONDS) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        return None, f"firecrawl:HTTP-{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return None, f"firecrawl:{type(exc).__name__}"
+    raw = (parsed.get("data") or {}).get("rawHtml") or ""
+    if parsed.get("success") is True and isinstance(raw, str) and _is_rss_xml(raw):
+        return raw, "ok"
+    return None, "firecrawl:non-rss"
+
+
+def _fetch_page_via_fallback(page: int) -> str:
+    if os.environ.get("LINUXDO_DISABLE_FALLBACK", "").strip() == "1":
+        raise LinuxDoFetchError(f"linux.do HTTP 403 on page {page}")
+    url = _page_url(page)
+    reasons: list[str] = []
+    for fetcher in (_fetch_via_crawl4ai, _fetch_via_firecrawl):
+        body, reason = fetcher(url)
+        if body is not None:
+            return body
+        reasons.append(reason)
+    raise LinuxDoFetchError(
+        f"linux.do HTTP 403 on page {page} (fallback failed: {', '.join(reasons)})"
+    )
 
 
 def _entry_posted_at(entry, page: int, index: int) -> datetime:
@@ -271,6 +398,7 @@ async def fetch(source: SourceConfig, http=None) -> list[Item]:
     collected: list[Item] = []
     seen_urls: set[str] = set()
     previous_oldest: datetime | None = None
+    use_fallback = False
     for page in range(max_pages):
         # Gap and the request timeout both count. A check only before the
         # gap lets the last page run past the budget by a full timeout.
@@ -284,7 +412,14 @@ async def fetch(source: SourceConfig, http=None) -> list[Item]:
         if page:
             await asyncio.sleep(REQUEST_GAP_SECONDS)
         try:
-            body = await asyncio.to_thread(_fetch_page_text, page)
+            if use_fallback:
+                body = await asyncio.to_thread(_fetch_page_via_fallback, page)
+            else:
+                try:
+                    body = await asyncio.to_thread(_fetch_page_text, page)
+                except _LinuxDoEdgeChallengeError:
+                    body = await asyncio.to_thread(_fetch_page_via_fallback, page)
+                    use_fallback = True
             page_items, raw_count = _parse_page(body, source, now, page)
         except LinuxDoFetchError as exc:
             raise LinuxDoFetchError(str(exc), kept=collected) from exc

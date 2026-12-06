@@ -102,9 +102,13 @@ def _install_curl(tmp_path, monkeypatch, *, status="200", mode="ok", sleep_s="8"
     return body_dir, log
 
 
-def _prepare(monkeypatch, tmp_path, **curl):
+def _prepare(monkeypatch, tmp_path, *, enable_fallback=False, **curl):
     monkeypatch.setattr("social_info.fetchers.linuxdo.utcnow", _clock())
     monkeypatch.setattr("social_info.fetchers.linuxdo.asyncio.sleep", _no_sleep)
+    if enable_fallback:
+        monkeypatch.delenv("LINUXDO_DISABLE_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("LINUXDO_DISABLE_FALLBACK", "1")
     return _install_curl(tmp_path, monkeypatch, **curl)
 
 
@@ -686,6 +690,90 @@ async def test_pipeline_keeps_items_when_the_page_cap_stops_the_window(
     assert _calls(log) == ["0"]
     stored = db.conn.execute("SELECT COUNT(*) AS n FROM items").fetchone()["n"]
     assert stored == 100
+
+
+@pytest.mark.asyncio
+async def test_403_falls_back_to_crawl4ai_and_sticks_to_fallback(monkeypatch, tmp_path):
+    body_dir, log = _prepare(monkeypatch, tmp_path, status="403", enable_fallback=True)
+    _put(body_dir, 0, "<html>Just a moment...</html>")
+    page0 = _feed(_batch(100, datetime(2026, 10, 11, 10, 10, 0)))
+    page1 = _feed([_entry(9001, datetime(2026, 10, 9, 1, 0, 0), title="Old topic")])
+    seen_urls: list[str] = []
+
+    def _fake_crawl4ai(url: str):
+        seen_urls.append(url)
+        return (page0 if "page=0" in url else page1), "ok"
+
+    def _forbid_firecrawl(url: str):
+        raise AssertionError("firecrawl should not be called when crawl4ai succeeds")
+
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_crawl4ai", _fake_crawl4ai)
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_firecrawl", _forbid_firecrawl)
+
+    items = await fetch(_cfg())
+
+    assert len(items) == 100
+    assert _calls(log) == ["0"]  # page 1 skipped curl after page 0 switched to fallback
+    assert len(seen_urls) == 2
+
+
+@pytest.mark.asyncio
+async def test_403_crawl4ai_failure_falls_back_to_firecrawl_raw_html(monkeypatch, tmp_path):
+    body_dir, log = _prepare(monkeypatch, tmp_path, status="403", enable_fallback=True)
+    _put(body_dir, 0, "<html>Just a moment...</html>")
+    page0 = _feed(_batch(100, datetime(2026, 10, 11, 10, 10, 0)))
+    page1 = _feed([_entry(9001, datetime(2026, 10, 9, 1, 0, 0), title="Old topic")])
+
+    monkeypatch.setattr(
+        "social_info.fetchers.linuxdo._fetch_via_crawl4ai",
+        lambda _url: (None, "crawl4ai:all_providers_failed"),
+    )
+    monkeypatch.setattr(
+        "social_info.fetchers.linuxdo._fetch_via_firecrawl",
+        lambda url: ((page0 if "page=0" in url else page1), "ok"),
+    )
+
+    items = await fetch(_cfg())
+
+    assert len(items) == 100
+    assert _calls(log) == ["0"]
+
+
+@pytest.mark.asyncio
+async def test_403_all_fallbacks_failed_preserves_kept_items(monkeypatch, tmp_path):
+    body_dir, _log = _prepare(monkeypatch, tmp_path, status="403", enable_fallback=True)
+    _put(body_dir, 0, "<html>Just a moment...</html>")
+    page0 = _feed(_batch(100, datetime(2026, 10, 11, 10, 10, 0)))
+
+    monkeypatch.setattr(
+        "social_info.fetchers.linuxdo._fetch_via_crawl4ai",
+        lambda url: (page0, "ok") if "page=0" in url else (None, "crawl4ai:http_502"),
+    )
+    monkeypatch.setattr(
+        "social_info.fetchers.linuxdo._fetch_via_firecrawl",
+        lambda _url: (None, "firecrawl:HTTP-500"),
+    )
+
+    with pytest.raises(LinuxDoFetchError, match=r"HTTP 403 on page 1.*fallback failed") as exc:
+        await fetch(_cfg())
+    assert len(exc.value.kept) == 100
+
+
+@pytest.mark.asyncio
+async def test_429_does_not_trigger_fallback(monkeypatch, tmp_path):
+    body_dir, log = _prepare(monkeypatch, tmp_path, status="429", enable_fallback=True)
+    _put(body_dir, 0, "<html>rate limited</html>")
+
+    def _forbid(_url: str):
+        raise AssertionError("fallback must not run on HTTP 429")
+
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_crawl4ai", _forbid)
+    monkeypatch.setattr("social_info.fetchers.linuxdo._fetch_via_firecrawl", _forbid)
+
+    with pytest.raises(LinuxDoFetchError, match="429"):
+        await fetch(_cfg())
+    assert _calls(log) == ["0"]
+
 
 
 @pytest.mark.asyncio
