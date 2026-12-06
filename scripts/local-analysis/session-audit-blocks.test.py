@@ -135,6 +135,37 @@ class BlockTests(population.PopulationTests):
     rows = [row for row in self.status(url)['sources'] if row['name'] == original.name]
     self.assertEqual([row['status'] for row in rows], ['complete', 'complete'])
 
+  def test_stale_doc_blocks_past_rendered_length_restart_generation_cleanly(self):
+    # build_document 改版縮短渲染後 doc_bytes 時，sources.doc_offset 仍為 0 使前綴檢查通過；
+    # 若直接重用超出新 doc_bytes 的舊 doc_blocks，fragment_window 會拋 IndexError。
+    path = self.big()
+    broken = {'on': True}
+    log, reply = self.recorder(fail=lambda markers: broken['on'] and 45 in markers)
+    _, url = self.provider(reply)
+    self.assertEqual(self.cli(['run', *self.flags(url, extra=BLOCK)], timeout=60).returncode, 0)
+    db_path = self.state / 'state.sqlite'
+    import sqlite3
+    with sqlite3.connect(db_path) as con:
+      row = con.execute('SELECT inode, generation FROM sources').fetchone()
+      self.assertIsNotNone(row)
+      inode, old_gen = row
+      # 模擬舊分塊的 block_end / cursor 超出現行 doc_bytes 長度
+      con.execute(
+        'UPDATE doc_blocks SET block_start = block_start + 5000000, block_end = block_end + 5000000, cursor = cursor + 5000000 WHERE inode = ? AND generation = ?',
+        (inode, old_gen),
+      )
+      con.commit()
+    broken['on'] = False
+    log['requests'].clear()
+    done = self.cli(['run', *self.flags(url, extra=BLOCK)], timeout=60)
+    self.assertEqual(done.returncode, 0, done.stderr)
+    self.assertNotIn('IndexError', done.stderr)
+    self.assertEqual(self.source_named(self.status(url), 'giant.jsonl')['status'], 'complete')
+    with sqlite3.connect(db_path) as con:
+      new_gen = con.execute('SELECT generation FROM sources WHERE inode = ?', (inode,)).fetchone()[0]
+    self.assertGreater(new_gen, old_gen)
+    self.assertEqual(sorted(set(self.sent_lines(log))), list(range(LINES)))
+
 
 if __name__ == '__main__':
   suite = unittest.TestSuite(BlockTests(name) for name in BlockTests.__dict__ if name.startswith('test_'))

@@ -3224,8 +3224,15 @@ def prepare_source(connection, row, raw, rules_repo):
   analyzed_offset = row["doc_offset"] or 0
   # hash 時代的列只有大小沒有尾段：信它一次，這輪 mark 會補上尾段，之後照常比對。
   legacy = analyzed_size is not None and row["file_tail"] is None
+  # build_document 改版可能縮短渲染後 doc_bytes，而分塊完成前 sources.doc_offset 維持 start(0) 使前綴比對仍過；
+  # 若舊分塊任一邊界超出當前 doc_bytes，須換新世代重切，避免 fragment_window 越界。
+  blocks_intact = not connection.execute(
+    "SELECT 1 FROM doc_blocks WHERE inode = ? AND generation = ? AND (block_end > ? OR cursor > ? OR block_start > ?)",
+    (row["inode"], generation, len(doc_bytes), len(doc_bytes), len(doc_bytes)),
+  ).fetchone()
   prefix_intact = (
     analyzed_size is not None
+    and blocks_intact
     and len(raw) >= analyzed_size
     and analyzed_offset <= len(doc_bytes)
     and (
@@ -3238,7 +3245,7 @@ def prepare_source(connection, row, raw, rules_repo):
   )
   if prefix_intact:
     start = analyzed_offset
-  elif analyzed_size is not None:
+  elif analyzed_size is not None or not blocks_intact:
     generation += 1
     connection.execute(
       "UPDATE sources SET generation = ?, doc_offset = 0, continuity = '' WHERE inode = ?",
