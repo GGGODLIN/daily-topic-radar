@@ -2392,9 +2392,9 @@ def fragment_window(doc_bytes, cursor, limit):
   while cursor < end < len(doc_bytes) and doc_bytes[end] & 0xC0 == 0x80:
     end -= 1
   if end == cursor:
-    # 預算若裝不下一個字，仍須送出一個完整字元才能推進游標。
+    # 預算若裝不下一個字，或 limit 剛好落在多位元組字元中間，仍須送出完整字元才能推進游標。
     end = stop
-    while end < limit and doc_bytes[end] & 0xC0 == 0x80:
+    while end < len(doc_bytes) and doc_bytes[end] & 0xC0 == 0x80:
       end += 1
   if stop < limit:
     newline = doc_bytes.rfind(b"\n", cursor, end)
@@ -3224,12 +3224,22 @@ def prepare_source(connection, row, raw, rules_repo):
   analyzed_offset = row["doc_offset"] or 0
   # hash 時代的列只有大小沒有尾段：信它一次，這輪 mark 會補上尾段，之後照常比對。
   legacy = analyzed_size is not None and row["file_tail"] is None
-  # build_document 改版可能縮短渲染後 doc_bytes，而分塊完成前 sources.doc_offset 維持 start(0) 使前綴比對仍過；
-  # 若舊分塊任一邊界超出當前 doc_bytes，須換新世代重切，避免 fragment_window 越界。
-  blocks_intact = not connection.execute(
-    "SELECT 1 FROM doc_blocks WHERE inode = ? AND generation = ? AND (block_end > ? OR cursor > ? OR block_start > ?)",
-    (row["inode"], generation, len(doc_bytes), len(doc_bytes), len(doc_bytes)),
-  ).fetchone()
+  # build_document 改版可能縮短或偏移渲染後 doc_bytes，而分塊完成前 sources.doc_offset 維持 start(0) 使前綴比對仍過；
+  # 若舊分塊任一邊界超出當前 doc_bytes 或不再對齊記錄邊界（例如切進多位元組字元中間），須換新世代重切。
+  existing_blocks = connection.execute(
+    "SELECT block_start, block_end, cursor FROM doc_blocks WHERE inode = ? AND generation = ?",
+    (row["inode"], generation),
+  ).fetchall()
+  if existing_blocks:
+    valid_boundaries = {part["doc_start"] for part in parts} | {len(doc_bytes)}
+    blocks_intact = all(
+      0 <= b["block_start"] <= b["cursor"] <= b["block_end"] <= len(doc_bytes)
+      and b["block_start"] in valid_boundaries
+      and b["block_end"] in valid_boundaries
+      for b in existing_blocks
+    )
+  else:
+    blocks_intact = True
   prefix_intact = (
     analyzed_size is not None
     and blocks_intact

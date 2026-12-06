@@ -166,6 +166,51 @@ class BlockTests(population.PopulationTests):
     self.assertGreater(new_gen, old_gen)
     self.assertEqual(sorted(set(self.sent_lines(log))), list(range(LINES)))
 
+  def test_misaligned_doc_block_ending_mid_utf8_char_restarts_generation_and_fragment_window_completes_char(self):
+    # 舊分塊 block_end 即使 <= len(doc_bytes)，若因渲染偏移落進中文多位元組字元中間，
+    # prepare_source 須換新世代重切；且 fragment_window 在 cursor == limit - 1（切在首 byte）時也不得截斷 UTF-8。
+    sample = '中文測試'.encode('utf-8')
+    sa_spec = importlib.util.spec_from_file_location('sa_under_test', Path(__file__).with_name('session-audit.py'))
+    sa_mod = importlib.util.module_from_spec(sa_spec)
+    sa_spec.loader.exec_module(sa_mod)
+    cur, win = sa_mod.fragment_window(sample, 0, 1)
+    self.assertEqual(cur, 0)
+    self.assertEqual(win.decode('utf-8'), '中')
+
+    path = self.projects / 'work' / 'giant_cjk.jsonl'
+    filler = '中' * 700
+    text = ''.join(fixtures.user_line(f'BLOCKLINE_{index:03} {filler}', session_id=path.stem) for index in range(LINES))
+    fixtures.write_jsonl(path, text)
+    broken = {'on': True}
+    log, reply = self.recorder(fail=lambda markers: broken['on'] and 45 in markers)
+    _, url = self.provider(reply)
+    self.assertEqual(self.cli(['run', *self.flags(url, extra=BLOCK)], timeout=60).returncode, 0)
+    db_path = self.state / 'state.sqlite'
+    import sqlite3
+    with sqlite3.connect(db_path) as con:
+      row = con.execute('SELECT inode, generation FROM sources').fetchone()
+      inode, old_gen = row
+      # 把最後一塊的 block_end 往前偏移 2 bytes（落進某個 3-byte 中文字元內）且 cursor 設在 block_end - 1
+      blk = con.execute(
+        'SELECT block_start, block_end FROM doc_blocks WHERE inode = ? AND generation = ? ORDER BY block_start DESC LIMIT 1',
+        (inode, old_gen),
+      ).fetchone()
+      bad_end = blk[1] - 2
+      con.execute(
+        'UPDATE doc_blocks SET block_end = ?, cursor = ? WHERE inode = ? AND generation = ? AND block_start = ?',
+        (bad_end, bad_end - 1, inode, old_gen, blk[0]),
+      )
+      con.commit()
+    broken['on'] = False
+    log['requests'].clear()
+    done = self.cli(['run', *self.flags(url, extra=BLOCK)], timeout=60)
+    self.assertEqual(done.returncode, 0, done.stderr)
+    self.assertNotIn('UnicodeDecodeError', done.stderr)
+    self.assertEqual(self.source_named(self.status(url), 'giant_cjk.jsonl')['status'], 'complete')
+    with sqlite3.connect(db_path) as con:
+      new_gen = con.execute('SELECT generation FROM sources WHERE inode = ?', (inode,)).fetchone()[0]
+    self.assertGreater(new_gen, old_gen)
+
 
 if __name__ == '__main__':
   suite = unittest.TestSuite(BlockTests(name) for name in BlockTests.__dict__ if name.startswith('test_'))
