@@ -775,6 +775,39 @@ async def test_429_does_not_trigger_fallback(monkeypatch, tmp_path):
     assert _calls(log) == ["0"]
 
 
+def test_firecrawl_fallback_sends_max_age_zero(monkeypatch):
+    import json
+    from social_info.fetchers import linuxdo as linuxdo_mod
+
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
+    captured = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "success": True,
+                "data": {"rawHtml": "<rss><channel></channel></rss>"},
+            }).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    monkeypatch.setattr("social_info.fetchers.linuxdo.urllib.request.urlopen", _fake_urlopen)
+    body, reason = linuxdo_mod._fetch_via_firecrawl("https://linux.do/latest.rss?page=0&per_page=100")
+    assert reason == "ok"
+    assert "<rss" in body
+    assert captured["body"]["formats"] == ["rawHtml"]
+    assert captured["body"]["maxAge"] == 0
+
+
+
 
 @pytest.mark.asyncio
 async def test_pipeline_keeps_items_when_the_budget_stops_the_window(

@@ -292,6 +292,7 @@ def _fetch_via_firecrawl(url: str) -> tuple[str | None, str]:
     payload = json.dumps({
         "url": url,
         "formats": ["rawHtml"],
+        "maxAge": 0,
     }).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
