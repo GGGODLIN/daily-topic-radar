@@ -6,12 +6,16 @@ Threat model（對齊 gate-authoring）：
 - 只讀與診斷探測：不自動停用 provider、不刪路由、不改台帳；處置一律交人類拍板。
 - Fail-loud：台帳或 providers.json 缺檔／損壞時以非零退出；公開查價或零流量探測失敗一律列 ⚠，不靜默當成綠燈。
 - 明文不保證：公開 JSON 零價僅涵蓋文字輸入／輸出單價（不含 web_search 等附加費）；未提供公開價格 API 的預付／訂閱池靠台帳到期日與錯誤碼對帳，不保證即時讀到第三方後台餘額。
+- 免費點數被扣（事後偵測）：台帳 `billing_mode` 不是 `promo_credit`／`subscription_or_shared` 的來源，登記上不該花點數；
+  比對 Magpie 額度歷史，有單位、有上限的點數窗比 24 小時前（或之前最後一筆紀錄）少就報。明文不保證：只在扣了之後才知道；
+  重置當下扣掉的點會被重置蓋掉；token 估算窗與只有百分比的速率窗不看；`magpie quota` 讀不到的供應商不在範圍內。
 """
 
 import datetime
 import gzip
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -20,6 +24,8 @@ from pathlib import Path
 
 TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
 FALLBACK_MASK_THRESHOLD = 10
+# 台帳登記本來就會花點數的計費模式；其餘來源（零價、隔離免費、未知）點數一變少就是異常。
+CREDIT_SPENDING_MODES = ("promo_credit", "subscription_or_shared")
 
 
 def parse_iso_ts(raw):
@@ -218,6 +224,72 @@ def check_public_pricing(pid: str, url: str, free_models: list[str], ref_date: d
   return findings, flagged
 
 
+def load_magpie_quota(file_env: str, cli_args: list[str], timeout: int):
+  path = (os.environ.get(file_env) or "").strip()
+  if path:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+  cmd = os.environ.get("MAGPIE_ROT_MAGPIE_CMD") or str(Path.home() / ".magpie-machine/bin/magpie-run")
+  res = subprocess.run([cmd, *cli_args], capture_output=True, text=True, timeout=timeout, check=False)
+  if res.returncode != 0:
+    raise RuntimeError(f"exit {res.returncode}")
+  return json.loads(res.stdout)
+
+
+def check_credit_drain(quota_now, quota_hist, watched_pids: set[str], end_dt: datetime.datetime):
+  """Return ({pid: [(user, window, points, since)]}, watched account count).
+
+  since 是比對起點：24 小時前（含）最後一筆紀錄；中間沒人讀額度時它會更早，扣點可能發生在這段期間任何時候。
+  """
+  limits = {}
+  for entry in quota_now if isinstance(quota_now, list) else []:
+    if not isinstance(entry, dict) or entry.get("provider") not in watched_pids:
+      continue
+    user = str(entry.get("user") or "").lower()
+    for w in entry.get("windows") or []:
+      if not isinstance(w, dict):
+        continue
+      limit = w.get("limit")
+      if w.get("unit") and isinstance(limit, (int, float)) and limit > 0:
+        limits[(entry["provider"], user, w.get("name"))] = float(limit)
+
+  cutoff = end_dt - datetime.timedelta(hours=24)
+  per_account = {}
+  for acct in quota_hist if isinstance(quota_hist, list) else []:
+    if not isinstance(acct, dict):
+      continue
+    pid = acct.get("provider")
+    user = str(acct.get("user") or "").lower()
+    for line in acct.get("lines") or []:
+      key = (pid, user, line.get("name") if isinstance(line, dict) else None)
+      if key not in limits:
+        continue
+      pts = []
+      for p in line.get("points") or []:
+        at = parse_iso_ts(p.get("at")) if isinstance(p, dict) else None
+        left = p.get("left") if isinstance(p, dict) else None
+        if at is not None and isinstance(left, (int, float)) and at <= end_dt:
+          pts.append((at, float(left)))
+      pts.sort()
+      # Magpie 只留同值連續段的頭尾點，所以 cutoff 前最後一點就是當時的餘額。
+      start = 0
+      for i, (at, _) in enumerate(pts):
+        if at <= cutoff:
+          start = i
+      # 只加總下降；回升是週期重置或補點，不抵銷已扣的。
+      drop_pct = sum(max(0.0, pts[i - 1][1] - pts[i][1]) for i in range(start + 1, len(pts)))
+      if drop_pct > 1e-6:
+        amount = drop_pct * limits[key] / 100
+        # 同一帳號的「點數／加購點數／總點數」互相包含，取最大的一個窗，避免重複計算。
+        prev = per_account.get((pid, user))
+        if prev is None or amount > prev[1]:
+          per_account[(pid, user)] = (line.get("name"), amount, pts[start][0])
+
+  drained = defaultdict(list)
+  for (pid, user), (window, amount, since) in per_account.items():
+    drained[pid].append((user, window, amount, since))
+  return drained, len({(pid, user) for pid, user, _ in limits})
+
+
 def pick_probe_model(prov: dict, listed_models: set[str], ledger_meta: dict | None = None, unsafe_targets: set[str] | None = None):
   pid = prov["id"]
   unsafe = unsafe_targets or set()
@@ -355,6 +427,7 @@ def main(argv=None):
   }
   do_probe_zero = (os.environ.get("MAGPIE_ROT_PROBE_ZERO_TRAFFIC") or "1").strip() not in ("0", "false", "off")
   do_pricing_api = (os.environ.get("MAGPIE_ROT_CHECK_PRICING_API") or "1").strip() not in ("0", "false", "off")
+  do_credit_watch = (os.environ.get("MAGPIE_ROT_CHECK_QUOTA") or "1").strip() not in ("0", "false", "off")
 
   key = (os.environ.get("MAGPIE_ROT_KEY") or os.environ.get("FREE_POOL_MAGPIE_KEY") or "").strip()
   key_file = home / ".magpie-machine/probe-key.private"
@@ -514,6 +587,39 @@ def main(argv=None):
         findings.extend(p_findings)
         unsafe_targets.update(p_flagged)
 
+  # 3b. 免費點數被扣（限免結束或模型轉收費的事後訊號；沒有公開價格的來源只能靠這個）
+  credit_selfcheck = "點數監看未執行"
+  if do_credit_watch:
+    watched = {
+      pid for pid in set(enabled_pids) | active_plugin_ids
+      if isinstance(ledger_sources.get(pid), dict)
+      and ledger_sources[pid].get("billing_mode") not in CREDIT_SPENDING_MODES
+    }
+    try:
+      # 先讀一次即時額度，Magpie 才會在歷史裡記下現在這一點。
+      quota_now = load_magpie_quota("MAGPIE_ROT_QUOTA_JSON", ["quota", "--json"], 120)
+      quota_hist = load_magpie_quota("MAGPIE_ROT_QUOTA_HISTORY_JSON", ["quota", "history", "--days", "8", "--json"], 60)
+    except Exception as exc:
+      findings.append(f"⚠ [點數監看失敗] 無法讀取 `magpie quota`（{type(exc).__name__}: {str(exc)[:80]}）——免費點數有沒有被扣未驗證")
+    else:
+      # 讀完才取時間，剛觸發的那筆紀錄才不會被當成未來排除；帶日期重播時 now_dt 是當天 23:59:59。
+      read_dt = datetime.datetime.now(TAIPEI)
+      end_dt = min(now_dt, read_dt) if date_str else read_dt
+      drained, watched_accounts = check_credit_drain(quota_now, quota_hist, watched, end_dt)
+      credit_selfcheck = f"點數監看 {watched_accounts} 個帳號"
+      for pid in sorted(drained):
+        rows = sorted(drained[pid], key=lambda r: -r[2])
+        total = sum(r[2] for r in rows)
+        sample = "、".join(
+          f"{u.split(' (', 1)[0][:24]} `{w}` {a:.2f} 點，自 {since.astimezone(TAIPEI):%m-%d %H:%M} 起" for u, w, a, since in rows[:3]
+        )
+        mode = ledger_sources[pid].get("billing_mode")
+        findings.append(
+          f"⚠ [免費點數被扣] `{pid}`（台帳 billing_mode={mode}，不該扣點）{len(rows)} 個帳號共被扣約 {total:.2f} 點"
+          f"（{sample}）——可能是限免結束或模型轉收費"
+        )
+        unsafe_targets.add(pid)
+
   unsafe_out = (os.environ.get("MAGPIE_ROT_UNSAFE_OUT") or "").strip()
   if unsafe_out:
     try:
@@ -625,7 +731,7 @@ def main(argv=None):
       print(f"- {item}")
   print(
     f"自檢：啟用 provider {len(enabled_pids)} 個（外掛 {len(active_plugin_ids)} 個）｜"
-    f"台帳已對齊 {tracked_count} 個｜7 天零流量未探來源 {len(zero_pids)} 個（主動探測通過 {probed_ok}）"
+    f"台帳已對齊 {tracked_count} 個｜7 天零流量未探來源 {len(zero_pids)} 個（主動探測通過 {probed_ok}）｜{credit_selfcheck}"
   )
   return 0
 

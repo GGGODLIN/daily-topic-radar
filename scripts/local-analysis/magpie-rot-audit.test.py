@@ -96,6 +96,11 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.routing_dir = self.root / "routing"
     self.routing_dir.mkdir()
     self.ledger_file = self.root / "ledger.json"
+    # 預設餵空的額度資料，舊測試不會去叫真的 magpie CLI。
+    self.quota_file = self.root / "quota.json"
+    self.quota_hist_file = self.root / "quota-history.json"
+    self.quota_file.write_text("[]")
+    self.quota_hist_file.write_text("[]")
 
   def tearDown(self):
     self.srv.close()
@@ -112,9 +117,13 @@ class MagpieRotAuditTest(unittest.TestCase):
       "MAGPIE_ROT_GATEWAY_URL": f"http://127.0.0.1:{self.srv.port}/v1",
       "MAGPIE_ROT_KEY": "test-key",
       "MAGPIE_ROT_DATE": date,
+      "MAGPIE_ROT_QUOTA_JSON": str(self.quota_file),
+      "MAGPIE_ROT_QUOTA_HISTORY_JSON": str(self.quota_hist_file),
     }
     if extra_env:
       env.update(extra_env)
+    for k in [k for k, v in env.items() if v is None]:
+      del env[k]
     return subprocess.run(
       [sys.executable, str(SCRIPT), "--daily-report"],
       env=env,
@@ -316,6 +325,136 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.assertIn("[路由紀錄讀取異常] `2026-12-03.jsonl.gz:", res.stdout)
     # Missing usage.jsonl must block zero-traffic active probing so we never blindly ping all providers
     self.assertEqual(self.srv.probed_models, [])
+
+  def write_credit_fixture(self, wb_credits_points, wb_total_points, wb_b_points=None):
+    """WorkBuddy (ledger unknown → watched) + Kiro (promo_credit → not watched); date 2026-12-03 ends 15:59:59Z."""
+    self.write_clean_fixture()
+    cfg = json.loads(self.providers_file.read_text())
+    cfg["providers"].append({"id": "workbuddy-ai", "models": ["hy4flash-free"]})
+    self.providers_file.write_text(json.dumps(cfg))
+    led = json.loads(self.ledger_file.read_text())
+    led["sources"]["workbuddy-ai"] = {"billing_mode": "unknown", "expires_at": None}
+    self.ledger_file.write_text(json.dumps(led))
+    with self.usage_file.open("a", encoding="utf-8") as fh:
+      fh.write(json.dumps({"t": "2026-12-03T10:00:00+08:00", "provider": "workbuddy-ai", "status": 200}) + "\n")
+
+    def credits(name, limit):
+      return {"name": name, "used": 0, "remaining": 100, "limit": limit, "unit": "credits"}
+
+    self.quota_file.write_text(json.dumps([
+      {"provider": "workbuddy-ai", "user": "WorkBuddy-A", "windows": [
+        credits("Credits", 100), credits("Total credits", 190),
+        {"name": "deepseek-v4.1-flash tokens (est.)", "used": 50, "limit": 100000000},
+      ]},
+      {"provider": "workbuddy-ai", "user": "workbuddy-b", "windows": [credits("Credits", 100)]},
+      {"provider": "kiro", "user": "kiro-a", "windows": [credits("kiroween-2026", 4000)]},
+      {"provider": "grok", "user": "g", "windows": [{"name": "7 days", "used": 100, "remaining": 0}]},
+    ]))
+
+    def line(name, pts):
+      return {"name": name, "points": [{"at": at, "left": left} for at, left in pts]}
+
+    hist = [
+      {"provider": "workbuddy-ai", "user": "workbuddy-a", "lines": [
+        line("Credits", wb_credits_points),
+        line("Total credits", wb_total_points),
+        line("deepseek-v4.1-flash tokens (est.)", [("2026-12-02T20:00:00Z", 100), ("2026-12-03T10:00:00Z", 50)]),
+      ]},
+      {"provider": "kiro", "user": "kiro-a", "lines": [
+        line("kiroween-2026", [("2026-12-02T20:00:00Z", 80), ("2026-12-03T10:00:00Z", 70)]),
+      ]},
+    ]
+    if wb_b_points is not None:
+      hist.append({"provider": "workbuddy-ai", "user": "workbuddy-b", "lines": [line("Credits", wb_b_points)]})
+    self.quota_hist_file.write_text(json.dumps(hist))
+
+  def test_credit_watch_known_good_and_boundaries_stay_quiet(self):
+    # Drop before the 24h cutoff, refill (rise), token-estimate window, promo_credit Kiro burn, and a point after end_dt are all ignored.
+    self.write_credit_fixture(
+      wb_credits_points=[("2026-12-01T00:00:00Z", 100), ("2026-12-02T10:00:00Z", 98), ("2026-12-03T10:00:00Z", 98), ("2026-12-04T00:00:00Z", 10)],
+      wb_total_points=[("2026-12-02T12:00:00Z", 40), ("2026-12-03T01:00:00Z", 100)],
+    )
+    res = self.run_audit()
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
+    self.assertNotIn("免費點數被扣", res.stdout)
+    self.assertIn("點數監看 2 個帳號", res.stdout)
+
+  def test_credit_watch_known_bad_flags_drain_without_double_counting(self):
+    unsafe_out = self.root / "unsafe.txt"
+    self.write_credit_fixture(
+      # Credits 100 → 98.9 inside the window = 1.1 pts; Total credits (1.0 pts) overlaps it and must not be added (3.10 if it were).
+      wb_credits_points=[("2026-12-02T10:00:00Z", 100), ("2026-12-03T05:00:00Z", 99.5), ("2026-12-03T10:00:00Z", 98.9)],
+      wb_total_points=[("2026-12-02T10:00:00Z", 100), ("2026-12-03T10:00:00Z", 100 - 100 / 190)],
+      # No point before the cutoff: the first in-window point is the baseline.
+      wb_b_points=[("2026-12-03T02:00:00Z", 100), ("2026-12-03T09:00:00Z", 99)],
+    )
+    res = self.run_audit(extra_env={"MAGPIE_ROT_UNSAFE_OUT": str(unsafe_out)})
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[免費點數被扣] `workbuddy-ai`（台帳 billing_mode=unknown，不該扣點）2 個帳號共被扣約 2.10 點", res.stdout)
+    self.assertIn("workbuddy-a `Credits` 1.10 點，自 12-02 18:00 起", res.stdout)
+    self.assertIn("workbuddy-b `Credits` 1.00 點，自 12-03 10:00 起", res.stdout)
+    self.assertNotIn("`kiro`（台帳", res.stdout)
+    self.assertIn("workbuddy-ai", set(unsafe_out.read_text(encoding="utf-8").splitlines()))
+
+  def test_credit_watch_cli_path_fail_loud_and_off_switch(self):
+    self.write_credit_fixture(
+      wb_credits_points=[("2026-12-02T10:00:00Z", 100), ("2026-12-03T10:00:00Z", 97)],
+      wb_total_points=[],
+    )
+    stub = self.root / "magpie-stub.sh"
+    stub.write_text(
+      "#!/bin/sh\n"
+      f"if [ \"$2\" = history ]; then cat '{self.quota_hist_file}'; else echo 'plugin: log line' >&2; cat '{self.quota_file}'; fi\n"
+    )
+    stub.chmod(0o755)
+    no_fixture = {"MAGPIE_ROT_QUOTA_JSON": None, "MAGPIE_ROT_QUOTA_HISTORY_JSON": None}
+
+    res = self.run_audit(extra_env={**no_fixture, "MAGPIE_ROT_MAGPIE_CMD": str(stub)})
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[免費點數被扣] `workbuddy-ai`", res.stdout)
+
+    failing = self.root / "magpie-fail.sh"
+    failing.write_text("#!/bin/sh\nexit 3\n")
+    failing.chmod(0o755)
+    res = self.run_audit(extra_env={**no_fixture, "MAGPIE_ROT_MAGPIE_CMD": str(failing)})
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[點數監看失敗] 無法讀取 `magpie quota`（RuntimeError: exit 3）", res.stdout)
+    self.assertIn("點數監看未執行", res.stdout)
+
+    self.quota_file.write_text("{corrupt")
+    res = self.run_audit()
+    self.assertIn("[點數監看失敗]", res.stdout)
+    self.assertIn("自檢：", res.stdout)
+
+    res = self.run_audit(extra_env={**no_fixture, "MAGPIE_ROT_CHECK_QUOTA": "0", "MAGPIE_ROT_MAGPIE_CMD": str(self.root / "missing")})
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertNotIn("點數監看失敗", res.stdout)
+    self.assertIn("點數監看未執行", res.stdout)
+
+  def test_credit_watch_live_run_counts_point_written_by_its_own_read(self):
+    # Regression (2026-12-07 real Kiro replay): the audit's own `quota --json` read writes the newest history point;
+    # taking "now" before that read dropped the point and hid a real 0.8-credit drain.
+    self.write_credit_fixture(wb_credits_points=[], wb_total_points=[])
+    stub = self.root / "magpie-live.sh"
+    stub.write_text(
+      "#!/bin/sh\n"
+      "if [ \"$2\" = history ]; then cat '" + str(self.quota_hist_file) + "'; exit 0; fi\n"
+      "sleep 1\n"
+      "now=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n"
+      "old=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc)-d.timedelta(days=2)).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))')\n"
+      "printf '[{\"provider\":\"workbuddy-ai\",\"user\":\"workbuddy-a\",\"lines\":[{\"name\":\"Credits\",\"points\":"
+      "[{\"at\":\"%s\",\"left\":100},{\"at\":\"%s\",\"left\":99}]}]}]' \"$old\" \"$now\" > '" + str(self.quota_hist_file) + "'\n"
+      "cat '" + str(self.quota_file) + "'\n"
+    )
+    stub.chmod(0o755)
+    res = self.run_audit(extra_env={
+      "MAGPIE_ROT_DATE": None, "LOCAL_ANALYSIS_DATE": None,
+      "MAGPIE_ROT_QUOTA_JSON": None, "MAGPIE_ROT_QUOTA_HISTORY_JSON": None,
+      "MAGPIE_ROT_MAGPIE_CMD": str(stub), "MAGPIE_ROT_PROBE_ZERO_TRAFFIC": "0",
+    })
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[免費點數被扣] `workbuddy-ai`（台帳 billing_mode=unknown，不該扣點）1 個帳號共被扣約 1.00 點", res.stdout)
 
   def test_corrupt_ledger_or_providers_exits_nonzero_fail_loud(self):
     self.write_clean_fixture()
