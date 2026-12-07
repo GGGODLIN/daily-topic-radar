@@ -406,3 +406,141 @@ async def test_fetch_twitter_relay_mode_omits_token(httpx_mock, monkeypatch):
     assert len(items) == 1
     assert items[0].source == "x"
     assert items[0].engagement["likes"] == 734
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_scrapebadger_empty_sentinel_returns_empty(httpx_mock, monkeypatch):
+    """ScrapeBadger 查無推文會回 status=empty/reason=no_results，應視為合法空集不報錯；未知非空列仍應報錯。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        json=[{
+            "status": "empty",
+            "reason": "no_results",
+            "mode": "Advanced Search",
+            "query": "from:mattpocockuk since:2026-12-05_00:00:00_UTC until:2026-12-07_00:00:00_UTC",
+        }],
+    )
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(["mattpocockuk"], per_handle_limit=50), client)
+    assert items == []
+
+    # 正向對照：不是 no_results sentinel 的無效列仍必須觸發 0 usable tweets 警報
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        json=[{"status": "error", "reason": "unexpected_schema"}],
+    )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(RuntimeError, match="0 usable tweets"):
+            await fetch(_cfg(["mattpocockuk"], per_handle_limit=50), client)
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_400_surfaces_apify_error_detail(httpx_mock, monkeypatch):
+    """HTTP 400 的 Apify JSON error.type 與 error.message 應保留在錯誤訊息內以便診斷。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        status_code=400,
+        json={
+            "error": {
+                "type": "actor-run-failed",
+                "message": "The Actor run has failed (Rate limited. Retry after 73s)",
+            }
+        },
+    )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(
+            TwitterFetchError,
+            match=r"@poteto \(HTTP 400: actor-run-failed: The Actor run has failed",
+        ):
+            await fetch(_cfg(["poteto"]), client)
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_consecutive_400_trips_circuit_breaker(httpx_mock, monkeypatch):
+    """連續 3 發 HTTP 400 觸發熔斷，剩餘 handle 不再送出請求。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        status_code=400,
+        json={"error": {"type": "actor-run-failed", "message": "Rate limited"}},
+        is_reusable=True,
+    )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(TwitterFetchError, match=r"HTTP 400 circuit breaker") as exc:
+            await fetch(_cfg(["h1", "h2", "h3", "h4", "h5"]), client)
+    assert len(httpx_mock.get_requests()) == 3
+    assert exc.value.kept == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_circuit_breaker_stops_sibling_sources_on_same_loop(monkeypatch):
+    """同一個 event loop 內多支 twitter source 並行時，連續 400 熔斷應阻止後續 source 繼續轟炸。"""
+    import asyncio
+    from social_info.fetchers import twitter as twitter_mod
+
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    calls = 0
+
+    class _Fake400Resp:
+        status_code = 400
+
+        def json(self):
+            return {"error": {"type": "actor-run-failed", "message": "Rate limited"}}
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", "https://api.apify.com/v2/acts/test")
+            raise httpx.HTTPStatusError("400 Bad Request", request=req, response=self)
+
+    class _FakeClient:
+        async def post(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.01)
+            return _Fake400Resp()
+
+    client = _FakeClient()
+    sources = [
+        SourceConfig(
+            id=f"twitter_s{i}",
+            type="twitter",
+            enabled=True,
+            tier=1,
+            params={"handles": [f"h{i}_{j}" for j in range(5)]},
+        )
+        for i in range(4)
+    ]
+    results = await asyncio.gather(
+        *(twitter_mod.fetch(s, client) for s in sources),
+        return_exceptions=True,
+    )
+    assert all(isinstance(r, TwitterFetchError) for r in results)
+    assert any("HTTP 400 circuit breaker" in str(r) for r in results)
+    # 20 handles total; with threshold=3 and concurrency=2, at most 3 + 1 in-flight calls may fire.
+    assert calls <= 4
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_success_resets_consecutive_400_counter(httpx_mock, monkeypatch):
+    """中間穿插一次成功應歸零連續 400 計數，不誤觸熔斷且保留已抓推文。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    fixture = json.loads(FIXTURE.read_text())
+    for status, body in [
+        (400, {"error": {"type": "actor-run-failed", "message": "transient 1"}}),
+        (400, {"error": {"type": "actor-run-failed", "message": "transient 2"}}),
+        (200, fixture),
+        (400, {"error": {"type": "actor-run-failed", "message": "transient 3"}}),
+        (400, {"error": {"type": "actor-run-failed", "message": "transient 4"}}),
+    ]:
+        httpx_mock.add_response(
+            url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+            status_code=status,
+            json=body,
+        )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(TwitterFetchError, match=r"4/5 handles failed") as exc:
+            await fetch(_cfg(["h1", "h2", "h3", "h4", "h5"]), client)
+    assert len(httpx_mock.get_requests()) == 5
+    assert "circuit breaker" not in str(exc.value)
+    assert len(exc.value.kept) == 1

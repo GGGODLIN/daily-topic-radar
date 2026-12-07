@@ -31,8 +31,32 @@ _MAX_TOTAL_CHARGE_USD = 0.01
 
 # 避免 6 個 twitter_* source 同毫秒並發打爆 Apify concurrent-runs 上限（402）。
 MAX_CONCURRENT_REQUESTS = 2
+CONSECUTIVE_400_TRIP_THRESHOLD = 3
 _SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 _STOP_STATUS_CODES = frozenset({401, 402, 403})
+
+
+class _CircuitBreakerOpen(RuntimeError):
+    """Internal signal that consecutive HTTP 400s tripped the per-loop breaker."""
+
+
+class _CircuitBreaker:
+    def __init__(self, threshold: int = CONSECUTIVE_400_TRIP_THRESHOLD) -> None:
+        self.threshold = threshold
+        self.consecutive_400 = 0
+        self.tripped = False
+
+    def record_success(self) -> None:
+        self.consecutive_400 = 0
+
+    def record_http_400(self) -> bool:
+        self.consecutive_400 += 1
+        if self.consecutive_400 >= self.threshold:
+            self.tripped = True
+        return self.tripped
+
+
+_BREAKERS: WeakKeyDictionary[asyncio.AbstractEventLoop, _CircuitBreaker] = WeakKeyDictionary()
 
 
 class TwitterFetchError(RuntimeError):
@@ -52,13 +76,53 @@ def _get_semaphore() -> asyncio.Semaphore:
     return sem
 
 
+def _get_breaker() -> _CircuitBreaker:
+    loop = asyncio.get_running_loop()
+    breaker = _BREAKERS.get(loop)
+    if breaker is None:
+        breaker = _CircuitBreaker()
+        _BREAKERS[loop] = breaker
+    return breaker
+
+
+def _extract_apify_error_detail(resp: httpx.Response) -> str:
+    try:
+        body = resp.json()
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    err = body.get("error")
+    if not isinstance(err, dict):
+        return ""
+    err_type = str(err.get("type") or "").strip()
+    err_msg = str(err.get("message") or "").strip()
+    parts = [part for part in (err_type, err_msg) if part]
+    if not parts:
+        return ""
+    joined = " ".join(": ".join(parts).split())
+    return joined[:120]
+
+
 def _format_handle_error(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
+        detail = _extract_apify_error_detail(exc.response)
+        if detail:
+            return f"HTTP {exc.response.status_code}: {detail}"
         return f"HTTP {exc.response.status_code}"
     detail = str(exc).strip()
     if detail:
         return f"{type(exc).__name__}: {detail[:120]}"
     return type(exc).__name__
+
+
+def _is_empty_result_row(tw: object) -> bool:
+    """ScrapeBadger 查無推文時回傳單筆 status=empty/reason=no_results，屬合法空集而非 schema 錯誤。"""
+    return (
+        isinstance(tw, dict)
+        and tw.get("status") == "empty"
+        and tw.get("reason") == "no_results"
+    )
 
 
 def _format_window(window_hours: int) -> tuple[str, str]:
@@ -160,7 +224,10 @@ def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
 async def _post(
     http: httpx.AsyncClient, url: str, params: dict | None, payload: dict
 ) -> list:
+    breaker = _get_breaker()
     async with _get_semaphore():
+        if breaker.tripped:
+            raise _CircuitBreakerOpen("HTTP 400 circuit breaker")
         resp = await http.post(url, params=params, json=payload, timeout=180.0)
     resp.raise_for_status()
     rows = resp.json()
@@ -181,6 +248,7 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
 
     since, until = _format_window(window_hours)
     now = utcnow()
+    breaker = _get_breaker()
 
     items: list[Item] = []
     seen: set[str] = set()
@@ -188,29 +256,40 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     mock_rows = 0
     saw_rows = False
     failed_handles: list[str] = []
-    stopped_status: int | None = None
+    stopped_reason: str | None = None
 
     for handle in handles:
+        if breaker.tripped:
+            stopped_reason = "HTTP 400 circuit breaker"
+            break
         payload = _handle_payload(handle, per_handle_limit, since, until)
         try:
             data = await _post(http, url, query, payload)
+        except _CircuitBreakerOpen:
+            stopped_reason = "HTTP 400 circuit breaker"
+            break
         except httpx.HTTPStatusError as exc:
             failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
             if exc.response.status_code in _STOP_STATUS_CODES:
                 if not items and len(handles) == 1:
                     raise
-                stopped_status = exc.response.status_code
+                stopped_reason = f"HTTP {exc.response.status_code}"
+                break
+            if exc.response.status_code == 400 and breaker.record_http_400():
+                stopped_reason = "HTTP 400 circuit breaker"
                 break
             continue
         except (httpx.HTTPError, ValueError) as exc:
             failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
             continue
-        if not data:
+        breaker.record_success()
+        non_empty_rows = [row for row in data if not _is_empty_result_row(row)]
+        if not non_empty_rows:
             continue
         saw_rows = True
-        mock_rows += _count_mocks(data)
-        batch = _to_items(data, source, now)
-        invalid_rows += len(data) - len(batch)
+        mock_rows += _count_mocks(non_empty_rows)
+        batch = _to_items(non_empty_rows, source, now)
+        invalid_rows += len(non_empty_rows) - len(batch)
         for item in batch:
             # 只避免同一個 source 輸出兩筆相同 URL。前一發已經計費，這裡退不了。
             key = item.canonical_url or item.url
@@ -219,11 +298,11 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
             seen.add(key)
             items.append(item)
 
-    if failed_handles:
-        suffix = f" (stopped on HTTP {stopped_status})" if stopped_status else ""
+    if failed_handles or stopped_reason:
+        suffix = f" (stopped on {stopped_reason})" if stopped_reason else ""
+        detail = f": {', '.join(failed_handles)}" if failed_handles else ""
         raise TwitterFetchError(
-            f"{len(failed_handles)}/{len(handles)} handles failed{suffix}: "
-            f"{', '.join(failed_handles)}",
+            f"{len(failed_handles)}/{len(handles)} handles failed{suffix}{detail}",
             kept=items,
         )
 
