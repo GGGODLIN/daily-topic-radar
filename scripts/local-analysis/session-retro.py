@@ -1501,6 +1501,11 @@ def run_issue_index(run, name="issue-index.jsonl"):
   return [path.resolve()] if path.is_file() else []
 
 
+def merged_from_rows(sources):
+  # Readers sometimes leave issue_id null beside a filled copy of the same event; plain sorted() raised TypeError on None vs str.
+  return [{"unit": unit, "issue_id": issue} for unit, issue in sorted(sources, key=lambda pair: (pair[0], pair[1] is not None, pair[1] or ""))]
+
+
 def composition_batch_report(artifact, source_reports, run, plan, canonical, cache, label):
   input_packets = [composition_path(run, path, label + " input packet") for path in artifact.get("input_packets", [])]
   source_reports = [Path(path).resolve() for path in source_reports]
@@ -1541,7 +1546,7 @@ def composition_batch_report(artifact, source_reports, run, plan, canonical, cac
     row = {"observation_key": key, "disposition": "kept"}
     if len(entry["sources"]) > 1:
       row.update({"disposition": "merged", "merged_into": key,
-                  "merged_from": [{"unit": unit, "issue_id": issue} for unit, issue in sorted(entry["sources"])]})
+                  "merged_from": merged_from_rows(entry["sources"])})
     destinations.append(row)
   combined["tracking_dispositions"] = destinations
   combined["status"] = "complete"
@@ -1705,7 +1710,7 @@ def composition_manifest_chain(manifest_path):
     row = {"observation_key": key, "disposition": "kept"}
     if len(entry["sources"]) > 1:
       row.update({"disposition": "merged", "merged_into": key,
-                  "merged_from": [{"unit": unit, "issue_id": issue} for unit, issue in sorted(entry["sources"])]})
+                  "merged_from": merged_from_rows(entry["sources"])})
     expected_destinations.append(row)
   require(transfer == {"tracking_observations": expected_tracking, "tracking_dispositions": expected_destinations},
           "tracking transfer differs from source evidence")

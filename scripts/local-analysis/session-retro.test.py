@@ -3056,6 +3056,15 @@ class EventEvidenceCLI(unittest.TestCase):
     self.assertEqual(len(retro.shard_page_chunks(two_pages + exact_tail)), 2)
     self.assertEqual(len(retro.shard_page_chunks(two_pages + short_tail)), 1)
 
+  def test_merged_from_rows_accepts_null_issue_beside_filled_issue(self):
+    # 2026-12-08 run: a reader left issue_id null and the merge kept it beside the filled copy; composition crashed sorting None vs str.
+    retro = self.load_retro_module()
+    sources = {("s49-session", "imported:P4"), ("s49-session", None), ("s12-session", "imported:P1")}
+    rows = retro.merged_from_rows(sources)
+    self.assertEqual(rows, [{"unit": "s12-session", "issue_id": "imported:P1"},
+                            {"unit": "s49-session", "issue_id": None},
+                            {"unit": "s49-session", "issue_id": "imported:P4"}])
+
   def test_anti_swallow_shadowing_mixed_harmless_laundering_and_tracking_merged_from(self):
     retro = self.load_retro_module()
     sources = {
