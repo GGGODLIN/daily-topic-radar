@@ -1813,6 +1813,49 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     res = self.validate(path, "reading", [folder])
     self.assertTrue(res["pass"])
 
+  def background_receipt(self, item, report, sent, output=None, status="completed"):
+    folder = self.new("background")
+    (folder / "requests").mkdir(parents=True)
+    (folder / "responses").mkdir()
+    unit = item["unit"]
+    text = "rules\n" + "\n".join(f"===== FILE {p} =====\n{Path(p).read_text()}\n===== END FILE =====" for p in sent)
+    request = folder / "requests" / f"{unit}.json"
+    dump(request, {"model": "gpt-6.2-sol", "background": True,
+                   "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}]})
+    reply = json.dumps(report if output is None else output, ensure_ascii=False)
+    response = folder / "responses" / f"{unit}.json"
+    dump(response, {"id": "resp_1", "status": status, "usage": {
+      "input_tokens": 100, "output_tokens": 7, "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 10}},
+      "output": [{"type": "message", "content": [{"type": "output_text", "text": "```json\n" + reply + "\n```"}]}]})
+    report_text = json.dumps(report, ensure_ascii=False, indent=1)
+    Path(item["report_path"]).parent.mkdir(parents=True, exist_ok=True)
+    Path(item["report_path"]).write_text(report_text, encoding="utf-8")
+    packet = json.loads(Path(item["packet_path"]).read_text())
+    files = [page["path"] for page in packet["pages"]] + packet["request_index_pages"]
+    dump(folder / f"bg-receipt-{unit}.json", {
+      "kind": "openai-background-reading", "unit": unit, "session": item["session"], "response_id": "resp_1",
+      "request_path": str(request), "response_path": str(response), "report_path": item["report_path"],
+      "report_text": report_text, "inlined_files": files})
+    return folder
+
+  def test_reading_validate_accepts_background_receipt_only_for_sent_files_and_model_output(self):
+    path, _ = self.prepare([user(), assistant("a" * 30000)])
+    item = self.stage(path, "reading")["items"][0]
+    packet = json.loads(Path(item["packet_path"]).read_text())
+    files = [page["path"] for page in packet["pages"]] + packet["request_index_pages"]
+    report = self.report(item)
+    # A file listed in the receipt but missing from the request body was never seen by the model.
+    self.validate(path, "reading", [self.background_receipt(item, report, files[1:])], code=2)
+    # A report that is not what the model returned is main's writing, not the reader's.
+    self.validate(path, "reading", [self.background_receipt(item, report, files, output={**report, "status": "partial"})], code=2)
+    self.validate(path, "reading", [self.background_receipt(item, report, files, status="incomplete")], code=2)
+    good = self.background_receipt(item, report, files)
+    self.assertTrue(self.validate(path, "reading", [good])["pass"])
+    validation = json.loads((path.parent / "validation-reading.json").read_text())
+    self.assertEqual(validation["units"][0]["agent"], str(good / f"bg-receipt-{item['unit']}.json"))
+    usage = self.cli("usage", "--transcript-dir", good)
+    self.assertEqual(usage["totals"], {"input": 50, "output": 7, "cache_read": 40, "cache_creation": 10})
+
 
 def inst(text, timestamp, path="/fixture/RULES.md"):
   return {"type": "attachment", "timestamp": timestamp, "attachment": {

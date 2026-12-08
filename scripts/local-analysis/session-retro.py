@@ -1137,12 +1137,87 @@ def result_text(value):
   return ""
 
 
+BACKGROUND_RECEIPT = "openai-background-reading"
+
+
+def sent_text(body):
+  value = body.get("input") if isinstance(body, dict) else None
+  if isinstance(value, str):
+    return value
+  parts = []
+  for message in value if isinstance(value, list) else []:
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+      parts.append(content)
+    for block in content if isinstance(content, list) else []:
+      if isinstance(block, dict) and isinstance(block.get("text"), str):
+        parts.append(block["text"])
+  return "\n".join(parts)
+
+
+def model_output_text(response):
+  return "".join(block.get("text", "") for item in response.get("output") or [] if isinstance(item, dict) and item.get("type") == "message"
+                 for block in item.get("content") or [] if isinstance(block, dict) and block.get("type") == "output_text")
+
+
+def model_json(text):
+  body = text.strip()
+  fenced = re.fullmatch(r"```(?:json)?\s*\n(.*)\n```", body, re.S)
+  if fenced:
+    body = fenced.group(1).strip()
+  try:
+    return json.loads(body)
+  except ValueError:
+    start, end = body.find("{"), body.rfind("}")
+    require(start >= 0 and end > start, "model output has no JSON object")
+    return json.loads(body[start:end + 1])
+
+
+def background_agent(path):
+  # A single-shot background request has no tool transcript: the request body it sent stands in for Reads
+  # and the model's own reply for the Write, so only files the model was given count as read.
+  receipt = load(path)
+  if not isinstance(receipt, dict) or receipt.get("kind") != BACKGROUND_RECEIPT:
+    return None
+  operations = []
+  messages = {}
+  try:
+    response = load(receipt["response_path"])
+    sent = sent_text(load(receipt["request_path"]))
+    rid = receipt["response_id"]
+    if response.get("id") != rid or response.get("status") != "completed":
+      raise ValueError("background response not completed")
+    for index, value in enumerate(receipt.get("inlined_files") or []):
+      file = Path(value).resolve()
+      content = file.read_text(encoding="utf-8")
+      if content in sent:
+        operations.append({"name": "Read", "input": {"file_path": str(file)}, "tool_id": f"{rid}:read:{index}",
+                           "text": "\n".join(f"{n}\t{line}" for n, line in enumerate(content.split("\n"), 1))})
+    if model_json(model_output_text(response)) == json.loads(receipt["report_text"]):
+      operations.append({"name": "Write", "input": {"file_path": receipt["report_path"], "content": receipt["report_text"]},
+                         "text": "", "tool_id": f"{rid}:write"})
+    usage = response.get("usage") or {}
+    details = usage.get("input_tokens_details") or {}
+    cached, written = details.get("cached_tokens", 0), details.get("cache_write_tokens", 0)
+    messages[rid] = {"input_tokens": usage.get("input_tokens", 0) - cached - written, "output_tokens": usage.get("output_tokens", 0),
+                     "cache_read_input_tokens": cached, "cache_creation_input_tokens": written}
+  except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    operations = []
+  return {"path": str(path.resolve()), "operations": operations, "messages": messages, "tool_ids": {op["tool_id"] for op in operations}}
+
+
 def transcript_agents(directories):
   agents = []
   seen = set()
   for directory in directories:
     root = Path(directory).resolve()
     require(root.is_dir(), "transcript directory missing")
+    for path in sorted(root.rglob("bg-receipt-*.json")):
+      if path.resolve() not in seen:
+        seen.add(path.resolve())
+        agent = background_agent(path)
+        if agent:
+          agents.append(agent)
     for path in sorted(root.rglob("agent-*.jsonl")):
       if path.resolve() in seen:
         continue
