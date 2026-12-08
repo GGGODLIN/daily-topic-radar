@@ -318,7 +318,7 @@ AX_PAYMENT_ID_VALUE_RE = re.compile(
 GROUPED_CARD_RE = re.compile(r"(?<![\d-])(?:\d{4}([ -])\d{4}\1\d{4}\1\d{1,7}|\d{4}([ -])\d{6}\2\d{4,5})(?![\d-])")
 AX_VALUE_FIELD_RE = re.compile(r"^([+-]?[ \t]*\d+\s+text\b[^\r\n]*\bValue,\s*Value:\s*)([^\r\n]+)$")
 AX_SECRET_LABEL_LINE_RE = re.compile(
-  r"(?i)^[+-]?[ \t]*\d+\s+(?:text|heading)\s+(?:(?:您的|你的|Your)\s*)?(?:(?:API\s+)?(?:Password|Passwd|Signature|Secret|Client\s+Secret|Access\s+Token|API\s+Key|API\s+Token|Private\s+Key)|(?:API\s*)?(?:金鑰|密鑰|私鑰|密碼|口令))(?:\s*,\s*Value:\s*\d+)?\s*$"
+  r"(?i)^[+-]?[ \t]*\d+\s+(?:text|heading)\s+(?:(?:您的|你的|Your)\s*)?(?:(?:API\s+)?(?:Password|Passwd|Signature|Secret|(?:Client|App|Application|Webhook|Signing|Verification|Encrypt(?:ion)?)\s+Secret|Access\s+Token|API\s+Key|API\s+Token|Private\s+Key)|(?:API\s*)?(?:金鑰|密鑰|私鑰|密碼|口令))(?:\s*,\s*Value:\s*\d+)?\s*$"
 )
 # 「只顯示一次」標題獨佔一列、金鑰放後幾列（2026-11-28 Inferway「PLAINTEXT KEY (SHOWN ONCE)」）；要同時有金鑰名詞，免得活動提示開窗。
 AX_SHOW_ONCE_LABEL_LINE_RE = re.compile(
@@ -331,6 +331,10 @@ AX_SHOW_ONCE_LABEL_LINE_RE = re.compile(
 AX_SHOW_ONCE_VALUE_RE = re.compile(
   r"^([+-]?[ \t]*\d+\s+text\s+(?:field\b[^\r\n]*?\bValue:\s*)?)([A-Za-z0-9+/][A-Za-z0-9_.\-+/=]{19,})\s*$"
 )
+# AX 差異回件只列變動節點（`~` 開頭），按「顯示」後的金鑰值單獨出現、標籤留在前一次回件（2026-12-08 retro P2：Lark App Secret）；
+# 只在差異回件裡遮長度與字元組成像憑證的變動值，短字、句子與時間戳不動。
+AX_DIFF_HEADER_RE = re.compile(r"diff from the previous accessibility tree", re.I)
+AX_DIFF_CHANGED_VALUE_RE = re.compile(r"^(~[ \t]*\d+\s+text\s+)([A-Za-z0-9+/][A-Za-z0-9_.\-+/=]{19,})\s*$")
 AX_TEXT_TOKEN_LINE_RE = re.compile(r"^([+-]?[ \t]*\d+\s+text\s+)([A-Za-z0-9!@#$%^&*_+/=.-]{8,})\s*$")
 # Discord Webhook 把憑證放在路徑末段（/api/webhooks/<id>/<token>），非查詢參數。
 DISCORD_WEBHOOK_URL_RE = re.compile(
@@ -1170,9 +1174,15 @@ def redact_ax_tree_secrets(text):
   pending_field_window = 0
   pending_token_window = 0
   pending_show_once_window = 0
+  is_diff = bool(AX_DIFF_HEADER_RE.search(text))
   for index, raw_line in enumerate(lines):
     prefix_match = AX_READ_PREFIX_RE.match(raw_line)
     read_prefix, line = (prefix_match.group(1), prefix_match.group(2)) if prefix_match else ("", raw_line)
+    if is_diff:
+      diff_match = AX_DIFF_CHANGED_VALUE_RE.match(line)
+      if diff_match and bare_key_secret(diff_match.group(2)):
+        lines[index] = f"{read_prefix}{diff_match.group(1)}[REDACTED]"
+        continue
     if pending_show_once_window > 0:
       once_match = AX_SHOW_ONCE_VALUE_RE.match(line)
       once_value = once_match.group(2) if once_match else ""

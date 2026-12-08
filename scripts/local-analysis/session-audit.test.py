@@ -3459,6 +3459,27 @@ class SessionAuditCliTest(unittest.TestCase):
     kept = mod.redact_obj({"access": "read-write", "refresh": "daily", "permissions": {"access": "public"}})
     self.assertEqual(kept, {"access": "read-write", "refresh": "daily", "permissions": {"access": "public"}})
 
+  def test_redaction_ax_app_secret_and_diff_row(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_ax_app_secret", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-12-08 retro P2：Lark 後台的「App Secret」標籤沒被認出；按「顯示」後只回 AX 差異，值在 `~` 變動列、標籤在前一次回件。
+    secret = "Q7w9E2r4T6y8U0i1O3p5A7s9D1f3G5h7"
+    labeled = f"\t\t41 text App Secret\n\t\t\t42 image\n\t\t43 container\n\t\t\t44 text {secret}\n\t\t\t45 image"
+    header = ("The following is a diff from the previous accessibility tree with ~ and + representing "
+              "changed and added elements, respectively.\nRemoved element IDs: 46\n")
+    diff = header + f"~\t\t\t\t44 text {secret}\n+\t\t\t\t50 text Copied"
+    for leak in (labeled, diff):
+      out = mod.redact_text(leak)
+      self.assertNotIn(secret, out, f"AX secret leaked: {leak!r}")
+      self.assertEqual(mod.redact_text(out), out, "redaction must be idempotent")
+    self.assertIn("50 text Copied", mod.redact_text(diff))
+    # 一般變動列（短字、時間、含空白的句子）與沒有標籤的一般 AX 列不能被誤遮。
+    keep_diff = header + "~\t\t12 text Saved changes\n~\t\t13 text 2026-12-08T10:00:00Z\n~\t\t14 text release-notes-v2"
+    self.assertEqual(mod.redact_text(keep_diff), keep_diff)
+    plain = f"\t\t43 text Request ID\n\t\t44 text build-{secret[:8]}"
+    self.assertEqual(mod.redact_text(plain), plain)
+
   def test_redaction_generic_vendor_sk_key(self):
     spec = importlib.util.spec_from_file_location("session_audit_mod_vendor_sk", str(SCRIPT))
     mod = importlib.util.module_from_spec(spec)
