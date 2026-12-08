@@ -3435,6 +3435,30 @@ class SessionAuditCliTest(unittest.TestCase):
       self.assertNotIn(code, out, f"meeting passcode leaked: {leak!r}")
       self.assertIn("812 3456 7890", out, "meeting ID must stay readable")
 
+  def test_redaction_oauth_bare_access_refresh(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_oauth_bare", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 2026-12-08 retro P1：Cline 設定診斷印出 OAuth 物件，欄名是裸 access／refresh（不是 refresh_token），值原樣進分析副本。
+    access = "eyJhbGciOiJIUzI1NiJ9.AbCd1234efGH5678ijKL"
+    refresh = "rt_9f8E7d6C5b4A3z2Y1x0WvUt"
+    leak = '{"type":"oauth","access":"%s","refresh":"%s","expires":1765190400}' % (access, refresh)
+    out = mod.redact_text(leak)
+    for secret in (access, refresh):
+      self.assertNotIn(secret, out, f"bare OAuth value leaked in text: {out!r}")
+    self.assertIn("1765190400", out, "non-secret expiry must stay readable")
+    self.assertEqual(mod.redact_text(out), out, "redaction must be idempotent")
+    obj = mod.redact_obj({"cline": {"access": access, "refresh": refresh, "expires": 1765190400}})
+    self.assertNotIn(access, json.dumps(obj))
+    self.assertNotIn(refresh, json.dumps(obj))
+    self.assertEqual(obj["cline"]["expires"], 1765190400)
+    # 一般叫 access／refresh 的設定欄位沒有亂碼狀長值，不能被誤遮。
+    for keep in ('{"access":"read-write"}', '"access": "public"', '{"refresh":"every 30 minutes"}',
+                 '{"access":"2026-12-08T10:00:00Z"}', '{"refresh":"daily"}'):
+      self.assertEqual(mod.redact_text(keep), keep, f"ordinary access/refresh field over-redacted: {keep}")
+    kept = mod.redact_obj({"access": "read-write", "refresh": "daily", "permissions": {"access": "public"}})
+    self.assertEqual(kept, {"access": "read-write", "refresh": "daily", "permissions": {"access": "public"}})
+
   def test_redaction_generic_vendor_sk_key(self):
     spec = importlib.util.spec_from_file_location("session_audit_mod_vendor_sk", str(SCRIPT))
     mod = importlib.util.module_from_spec(spec)

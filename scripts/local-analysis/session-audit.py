@@ -156,7 +156,8 @@ LOOSE_JSON_SECRET_RE = re.compile(
   rf"(?i)((\\*)([\"'])({JSON_SECRET_NAME})\2\3\s*:\s*\2\3)([^\"'\\\r\n]+)(?=\\*[\"']|[\r\n]|\Z)"
 )
 # Magpie providers.json 等設定把憑證欄位命名為裸 key；只遮無空白／冒號／斜線且英數混合的長值，保留一般識別字與 v2:... 快取鍵。
-BARE_KEY_SECRET_RE = re.compile(r"(?i)([\"']key[\"']\s*:\s*)([\"'])([^\"'\r\n]+)([\"'])")
+# 裸 access／refresh 是 OAuth 物件的常見欄名（2026-12-08 retro P1：Cline 診斷原樣印出）；與裸 key 同樣只遮亂碼狀長值，一般設定值不動。
+BARE_KEY_SECRET_RE = re.compile(r"(?i)([\"'](?:key|access|refresh)[\"']\s*:\s*)([\"'])([^\"'\r\n]+)([\"'])")
 # 散文裡的 `KEY:<uuid>`／`api key <uuid>` 沒有引號欄位語境，上面兩條看不到（2026-11-24 retro P3：舊 Exa 金鑰留在副本）。
 # 只認標籤緊鄰的 UUID：`key id <uuid>` 是識別碼，session UUID 是 retro 跨輪對帳鍵，誤遮會斷掉事件比對。
 PROSE_KEY_UUID_RE = re.compile(
@@ -371,7 +372,8 @@ SENSITIVE_BARE_KEYS = frozenset(SENSITIVE_SUFFIXES) - {"PASS", "PWD"}
 SENSITIVE_KEY_ENDINGS = tuple(f"_{suffix}" for suffix in SENSITIVE_SUFFIXES) + ("_TOKENS",)
 # 前置篩選一律用 re.I 正則直接掃原字串，不建整份文件小寫複本（免多佔一份全文記憶體並對齊 regex Unicode 大小寫語意）。
 _JSON_SECRET_HINT_RE = re.compile(rf"pass|pwd|key|token|secret|private|cookie|authorization|{CJK_SECRET_NAMES}", re.I)
-_BARE_KEY_HINT_RE = re.compile(r"[\"']key", re.I)
+BARE_SECRET_KEY_NAMES = frozenset({"key", "access", "refresh"})
+_BARE_KEY_HINT_RE = re.compile(r"[\"'](?:key|access|refresh)", re.I)
 _AUTHORIZATION_HINT_RE = re.compile(r"authorization", re.I)
 _COOKIE_HINT_RE = re.compile(r"cookie", re.I)
 _BEARER_HINT_RE = re.compile(r"bearer", re.I)
@@ -1257,7 +1259,7 @@ def _redact_leaf_or_key(value, key_name):
       return True, "[PHONE]"
     if (
       (sensitive_key(key_name) and not is_exempt_sensitive_value(key_name, value, raw_text=False))
-      or (key_name.strip().lower() == "key" and bare_key_secret(value))
+      or (key_name.strip().lower() in BARE_SECRET_KEY_NAMES and bare_key_secret(value))
     ):
       return True, "[REDACTED]"
   if isinstance(value, (dict, list)):
