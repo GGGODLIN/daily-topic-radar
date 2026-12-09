@@ -1898,10 +1898,8 @@ def composition_output(chain):
       base["matched_issue_id"] = next(iter(carried[target]))
     matched_id = base.get("matched_issue_id")
     matched = issues.get(matched_id) if isinstance(matched_id, str) else None
-    # 已拍板的舊題也保留 ID，讓新事件掛回原題；是否升主項依決策狀態的門檻（promotion_basis）。
-    basis = promotion_basis(matched)
-    reaches_threshold = (target.startswith("P") or target.startswith("L")
-                         or (basis is not None and len(set(sessions) | basis[0]) >= basis[1]))
+    # 已拍板的舊題也保留 ID，讓新事件掛回原題；是否升主項依決策狀態的門檻（surfaces）。
+    reaches_threshold = target.startswith("P") or target.startswith("L") or surfaces(matched, set(sessions))
     all_harmless = bool(source) and all(record.get("outcome_fact") == "harmless" for record in source)
     has_valid_defer = (
       target.startswith("L")
@@ -2281,6 +2279,21 @@ def promotion_basis(issue):
   return None
 
 
+UNDECIDED_CURRENT_SESSIONS = 2
+
+
+def surfaces(issue, sessions):
+  """Whether this round's sessions raise a root cause (matched issue or new) to primary."""
+  basis = promotion_basis(issue)
+  if basis is None:
+    return False
+  # Undecided issues past 4 sessions were re-raised by one new session every round, since the stop point only asks
+  # five; 2026-12-09 had 23 such one-session primaries out of 82. User chose "本輪至少 2 場" the same day.
+  if issue is not None and not issue.get("decision") and len(sessions) < UNDECIDED_CURRENT_SESSIONS:
+    return False
+  return len(sessions | basis[0]) >= basis[1]
+
+
 def _historical_issue_states(item):
   inputs = item.get("input_reports") or []
   if not inputs:
@@ -2319,8 +2332,7 @@ def _check_low_harm_deferred_entry(entry, by_id, refs_key):
 
 def _must_surface(entry, sessions, issue_states):
   matched_id = entry.get("matched_issue_id")
-  basis = promotion_basis(issue_states.get(matched_id) if isinstance(matched_id, str) else None)
-  return basis is not None and len(sessions | basis[0]) >= basis[1]
+  return surfaces(issue_states.get(matched_id) if isinstance(matched_id, str) else None, sessions)
 
 
 def check_cross_low_harm_triage(report, by_id, refs_key, item):

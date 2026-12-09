@@ -2318,6 +2318,22 @@ class EventEvidenceCLI(unittest.TestCase):
     # 2026-12-09 run: 648 pending candidates did not fit the old fixed 6×70 seats.
     self.assertEqual(len(retro.decision_seat_units(648)), 10)
 
+  def test_undecided_old_issue_surfaces_only_with_two_sessions_this_round(self):
+    fixture = RetroCLI()
+    fixture.setUp()
+    self.addCleanup(fixture.tmp.cleanup)
+    retro = fixture.retro()
+    undecided = {"decision": None, "source_sessions": ["h1", "h2", "h3", "h4", "h5"]}
+    # 2026-12-09: 23 of 82 primaries were undecided issues seen once this round, re-raised by history alone.
+    self.assertFalse(retro.surfaces(undecided, {"s1"}))
+    self.assertTrue(retro.surfaces(undecided, {"s1", "s2"}))
+    self.assertFalse(retro.surfaces({"decision": None, "source_sessions": ["h1"]}, {"s1", "s2"}))
+    self.assertFalse(retro.surfaces(None, {"s1", "s2", "s3"}))
+    self.assertTrue(retro.surfaces(None, {"s1", "s2", "s3", "s4"}))
+    held = {"decision": "hold", "sessions_since_decision": ["n1"]}
+    self.assertTrue(retro.surfaces(held, {"s1"}))
+    self.assertFalse(retro.surfaces({"decision": "approve", "source_sessions": ["h1"] * 9}, {"s1", "s2", "s3", "s4"}))
+
   def test_synthesis_packet_may_drop_only_the_rebuilt_fields(self):
     fixture = RetroCLI()
     fixture.setUp()
@@ -2841,7 +2857,8 @@ class EventEvidenceCLI(unittest.TestCase):
 
     cases = [
       # (說明, 本輪成員數, 舊題, 應擋下)
-      ("undecided issue only in the full index reaches 4", 1, old("u", None, ["h1", "h2", "h3"]), True),
+      ("undecided issue only in the full index reaches 4 with 2 sessions this round", 2, old("u", None, ["h1", "h2", "h3"]), True),
+      ("undecided issue seen once this round stays secondary despite history", 1, old("u", None, ["h1", "h2", "h3"]), False),
       ("undecided issue under 4 stays secondary", 1, old("u", None, ["h1", "h2"]), False),
       ("held issue with 2 sessions since the hold", 1, old("u", "hold", ["h1", "h2", "h3"], ["h3"]), True),
       ("held issue with 1 session since the hold", 1, old("u", "hold", ["h1", "h2", "h3"]), False),
