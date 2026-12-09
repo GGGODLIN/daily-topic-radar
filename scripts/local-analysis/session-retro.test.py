@@ -2318,6 +2318,31 @@ class EventEvidenceCLI(unittest.TestCase):
     # 2026-12-09 run: 648 pending candidates did not fit the old fixed 6×70 seats.
     self.assertEqual(len(retro.decision_seat_units(648)), 10)
 
+  def test_synthesis_packet_may_drop_only_the_rebuilt_fields(self):
+    fixture = RetroCLI()
+    fixture.setUp()
+    self.addCleanup(fixture.tmp.cleanup)
+    retro = fixture.retro()
+    expected = [{"unit": "cross-b01", "limitations": [], "dispositions": [{"id": "s01-u01-F1", "verdict": "kept"}],
+                 "patterns": [{"id": "cross-b01-P1", "observation": "o", "source_finding_ids": ["s01-u01-F1"],
+                               "evidence": [{"session": "s", "source_line": 1, "quote": "q"}], "counterevidence": "c",
+                               "environment_change_candidate": "e（未拍板）", "current_check_paths": ["/x"]}]}]
+    slim = copy.deepcopy(expected)
+    for key in ("evidence", "counterevidence", "environment_change_candidate", "current_check_paths"):
+      slim[0]["patterns"][0].pop(key)
+    self.assertTrue(retro.synthesis_packet_matches(expected, expected))
+    self.assertTrue(retro.synthesis_packet_matches(slim, expected))
+    self.assertEqual(retro.synthesis_batches(expected), slim)
+    altered = copy.deepcopy(slim)
+    altered[0]["patterns"][0]["observation"] = "rewritten"
+    self.assertFalse(retro.synthesis_packet_matches(altered, expected))
+    dropped = copy.deepcopy(slim)
+    dropped[0]["dispositions"] = []
+    self.assertFalse(retro.synthesis_packet_matches(dropped, expected))
+    partial = copy.deepcopy(expected)
+    partial[0]["patterns"][0].pop("evidence")
+    self.assertFalse(retro.synthesis_packet_matches(partial, expected))
+
   def test_composition_rejects_decision_seats_beyond_the_pending_count(self):
     fixture = RetroCLI()
     fixture.setUp()

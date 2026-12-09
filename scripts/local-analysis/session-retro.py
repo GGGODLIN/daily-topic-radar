@@ -1634,6 +1634,21 @@ def composition_batch_report(artifact, source_reports, run, plan, canonical, cac
           "writer": result, "source_reports": source_reports}
 
 
+SYNTHESIS_DROPPED_FIELDS = ("evidence", "counterevidence", "environment_change_candidate", "current_check_paths")
+
+
+def synthesis_batches(batches):
+  # The synthesis seat only groups and promotes; composition rebuilds evidence and counterevidence from the source
+  # reports. Carrying them doubled the 2026-12-09 packet to 1.3 MB and the seat ran out of context twice.
+  return [{**batch, "patterns": [{key: value for key, value in pattern.items() if key not in SYNTHESIS_DROPPED_FIELDS}
+                                 for pattern in batch["patterns"]]} for batch in batches]
+
+
+def synthesis_packet_matches(batches, expected):
+  """Earlier runs carry the full batch outputs; later runs the slim form. Nothing else may differ."""
+  return batches == expected or batches == synthesis_batches(expected)
+
+
 DECISION_SEAT_CANDIDATES = 70
 DECISION_MIN_SEATS = 6
 
@@ -1708,7 +1723,7 @@ def composition_manifest_chain(manifest_path):
                              "patterns": normalized.get("patterns", []) + normalized.get("secondary_patterns", []) + normalized.get("low_harm_deferred", []),
                              "dispositions": normalized["dispositions"],
                              "limitations": batch["base"].get("limitations", [])})
-  require(synthesis.get("batches") == expected_batches, "synthesis packet differs from report-writer outputs")
+  require(synthesis_packet_matches(synthesis.get("batches"), expected_batches), "synthesis packet differs from report-writer outputs")
   old_result = composition_writer(manifest["final_artifact"], run, cache, "final artifact", expected_session="cross-session")
   composition_require_reads([old_result["writer_agent"]], [synthesis_path, tracking_context_path] + run_issue_index(run, "issue-index-synthesis.jsonl"), "final artifact")
   partial = old_result["report"]
