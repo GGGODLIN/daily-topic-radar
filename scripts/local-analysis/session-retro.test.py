@@ -2164,6 +2164,19 @@ class EventEvidenceCLI(unittest.TestCase):
       self.assertNotIn("None", error)
     self.assertEqual(self.judge(path, self.change("hook", change_id="chg-ok"), line=2)["observation_key"], "toolu_A|chg-ok")
 
+  def test_raw_session_rows_parses_a_file_once_until_it_changes(self):
+    spec = importlib.util.spec_from_file_location("session_retro_cache", SCRIPT)
+    retro = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(retro)
+    path = self.session("sess-cache", [user(timestamp=AFTER)])
+    first = retro.raw_session_rows(path)
+    # Validate asks for the same session once per event; re-reading it each time cost 224 of 267 s on a 251-unit run.
+    self.assertIs(retro.raw_session_rows(path), first)
+    self.session("sess-cache", [user(timestamp=AFTER), call("toolu_A", LATER)])
+    second = retro.raw_session_rows(path)
+    self.assertEqual(len(second), 2)
+    self.assertEqual(len(first), 1)
+
   def test_malformed_change_is_a_usage_error(self):
     path = self.session("bad-change", [user(timestamp=AFTER)])
     for change, line, word in (({"id": "c", "kind": "mystery", "effective_time": EFFECTIVE}, 1, "kind"),

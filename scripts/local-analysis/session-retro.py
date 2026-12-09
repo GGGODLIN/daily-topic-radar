@@ -4,6 +4,7 @@
 import argparse
 import ast
 import copy
+import functools
 import importlib.util
 import json
 import math
@@ -2876,7 +2877,14 @@ def parse_change(change):
 
 
 def raw_session_rows(path):
-  """Raw line numbers, the same ones prepare writes as source_line."""
+  """Raw line numbers, the same ones prepare writes as source_line. Callers only read the rows."""
+  # Validate asks once per event, and re-parsing whole sessions took 224 of 267 s on a 251-unit run.
+  stat = Path(path).stat()
+  return _parsed_session_rows(str(Path(path).resolve()), stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=8)
+def _parsed_session_rows(path, mtime_ns, size):
   rows = []
   for number, raw in enumerate(Path(path).read_bytes().split(b"\n"), 1):
     if not raw.strip():
