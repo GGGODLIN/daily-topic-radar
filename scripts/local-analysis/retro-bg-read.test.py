@@ -43,6 +43,20 @@ class BackgroundReading(unittest.TestCase):
       self.assertTrue(body["background"])
       self.assertNotIn("background_options", bg.request_body("shared", "prompt", files, "high", "soonest"))
 
+  def test_repair_request_sends_the_failed_report_errors_and_every_page(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      page = Path(tmp) / "p01.txt"
+      page.write_text("[line=1 timestamp=t window user]\nhello\n\nEND_PAGE", encoding="utf-8")
+      report = Path(tmp) / "s01-u01.json"
+      report.write_text('{"unit": "s01-u01", "findings": []}', encoding="utf-8")
+      prompt = bg.repair_prompt("seat prompt", ["quote is not a contiguous source block match (source_line=1)"])
+      body = bg.request_body("shared", prompt, [str(page), str(report)], "high", "soonest")
+      sent = retro.sent_text(body)
+      self.assertIn(report.read_text(encoding="utf-8"), sent)
+      self.assertIn(page.read_text(encoding="utf-8"), sent)
+      self.assertIn("source_line=1", sent)
+      self.assertLess(sent.index("seat prompt"), sent.index("source_line=1"))
+
   def test_model_reply_with_fence_or_prose_parses_to_the_same_report(self):
     report = {"session": "s", "unit": "s01-u01", "findings": []}
     text = json.dumps(report, ensure_ascii=False)

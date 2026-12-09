@@ -35,6 +35,13 @@ OVERRIDE = """【單次送出模式：以下覆蓋上方的操作步驟】
 context_document（時窗前的舊段落）這次沒有附上。若時窗內事件要靠更早脈絡才判得了，就照規則保留缺口並寫進 limitations，不要猜。
 read_pages 列本單位全部 page id（FILE 區塊已附全文）；unread_pages 填空陣列。
 最後只輸出一個完整、合法的報告 JSON 物件：不要 Markdown 圍欄，前後不要有任何其他文字。"""
+REPAIR = """【補跑模式】本單位已有報告但沒通過機械驗收，現有報告附在下方 FILE 區塊（report_path）。驗收錯誤逐條如下：
+{errors}
+照上方規則只修正這些錯誤指出的缺口，已通過的內容原樣保留；引文改回原文中連續、逐字的短句並對上正確的 [line=N]。輸出修正後的完整報告 JSON，不是差異或 Edit 指令。"""
+
+
+def repair_prompt(prompt, errors):
+  return prompt + "\n\n" + REPAIR.format(errors="\n".join(f"- {error}" for error in errors))
 
 
 def retro_module():
@@ -160,12 +167,16 @@ def main():
   ap.add_argument("--count-only", action="store_true", help="build requests and count input tokens; submit nothing")
   ap.add_argument("--allow-long-context", action="store_true", help="submit units above 272K input tokens anyway")
   ap.add_argument("--no-warm-first", action="store_true", help="submit everything at once instead of waiting for one to start")
+  ap.add_argument("--repair", action="store_true",
+                  help="resend units that failed validation with their report and errors; pass this round's receipts dir to validate after the earlier ones")
   a = ap.parse_args()
 
   retro = retro_module()
   plan_path = Path(a.plan).resolve()
   plan, run = retro.plan_context(plan_path)
-  out = Path(a.out).resolve() if a.out else run / "bg-reading"
+  # A repair round needs its own state, or the first round's "completed" marks would skip every failed unit.
+  default_out = run / ("bg-reading-repair-" + time.strftime("%Y%m%d%H%M") if a.repair else "bg-reading")
+  out = Path(a.out).resolve() if a.out else default_out
   for sub in ("requests", "responses"):
     (out / sub).mkdir(parents=True, exist_ok=True)
   args = json.loads(subprocess.run([sys.executable, "-I", str(HERE / "session-retro.py"), "stage-args", "--plan", str(plan_path),
@@ -174,6 +185,11 @@ def main():
                                       capture_output=True, text=True, check=True).stdout)
   wanted = set(a.units.split(",")) if a.units else None
   items = [item for item in args["items"] if wanted is None or item["unit"] in wanted]
+  errors = {failure["unit"]: failure.get("errors") or [] for failure in args.get("failures", [])}
+  if a.repair:
+    items = [item for item in items if errors.get(item["unit"])]
+    if not items:
+      sys.exit("no failed units to repair; run validate for the reading stage first")
   effort = plan["efforts"]["read"]
   shared, shared_files = shared_material(plan, run)
   key = api_key()
@@ -188,7 +204,11 @@ def main():
     if state.get(unit, {}).get("status") == "completed":
       continue
     files, coverage = unit_files(item)
-    body = request_body(shared, prompts[unit], files, effort, a.window)
+    prompt = prompts[unit]
+    if a.repair:
+      prompt = repair_prompt(prompt, errors[unit])
+      files = files + [item["report_path"]]
+    body = request_body(shared, prompt, files, effort, a.window)
     if isinstance(counts.get(unit), int):
       bodies[unit] = (body, shared_files + files)
       continue
