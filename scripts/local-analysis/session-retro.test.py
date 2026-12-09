@@ -2293,6 +2293,31 @@ class EventEvidenceCLI(unittest.TestCase):
       retro.composition_manifest_chain(manifest)
     self.assertIn("cross-decide-04 input differs", str(error.exception))
 
+  def test_composition_decision_seats_grow_with_pending_candidates(self):
+    fixture = RetroCLI()
+    fixture.setUp()
+    self.addCleanup(fixture.tmp.cleanup)
+    retro = fixture.retro()
+    six = [f"cross-decide-{i:02d}" for i in range(1, 7)]
+    self.assertEqual(retro.decision_seat_units(0), six)
+    self.assertEqual(retro.decision_seat_units(420), six)
+    self.assertEqual(retro.decision_seat_units(421), six + ["cross-decide-07"])
+    # 2026-12-09 run: 648 pending candidates did not fit the old fixed 6×70 seats.
+    self.assertEqual(len(retro.decision_seat_units(648)), 10)
+
+  def test_composition_rejects_decision_seats_beyond_the_pending_count(self):
+    fixture = RetroCLI()
+    fixture.setUp()
+    self.addCleanup(fixture.tmp.cleanup)
+    retro, run, manifest, _plan = fixture.composition_fixture()
+    data = json.loads(manifest.read_text())
+    extra = dict(data["semantic_artifacts"]["decision_artifacts"][-1], unit="cross-decide-07")
+    data["semantic_artifacts"]["decision_artifacts"].append(extra)
+    dump(manifest, data)
+    with self.assertRaises(retro.Invalid) as error:
+      retro.composition_manifest_chain(manifest)
+    self.assertIn("cross-decide-01..cross-decide-06", str(error.exception))
+
   def test_composition_verify_requires_two_critic_seats_and_uses_composed_cross(self):
     fixture = RetroCLI()
     fixture.setUp()

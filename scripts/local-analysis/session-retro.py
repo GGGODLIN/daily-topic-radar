@@ -1633,6 +1633,17 @@ def composition_batch_report(artifact, source_reports, run, plan, canonical, cac
           "writer": result, "source_reports": source_reports}
 
 
+DECISION_SEAT_CANDIDATES = 70
+DECISION_MIN_SEATS = 6
+
+
+def decision_seat_units(pending_count):
+  # Six seats stay the floor so earlier manifests still validate; a fixed six silently dropped every
+  # candidate past 420 (2026-12-09 run had 648 pending after Sol whole-unit reading doubled the findings).
+  seats = max(DECISION_MIN_SEATS, -(-pending_count // DECISION_SEAT_CANDIDATES))
+  return [f"cross-decide-{index:02d}" for index in range(1, seats + 1)]
+
+
 def composition_manifest_chain(manifest_path):
   manifest, run, plan, manifest_path = composition_context(manifest_path)
   prior_validation(plan, run, "reading")
@@ -1722,14 +1733,15 @@ def composition_manifest_chain(manifest_path):
                         "all_source_ids": [entry.get("id") for entry in packet_dispositions]}
   require(remaining == expected_remaining, "remaining candidate packet does not match the source chain")
   decision_artifacts = semantic.get("decision_artifacts")
-  require(isinstance(decision_artifacts, list) and [x.get("unit") for x in decision_artifacts] == [f"cross-decide-{i:02d}" for i in range(1, 7)],
-          "decision artifacts must contain cross-decide-01..06")
+  expected_units = decision_seat_units(len(pending))
+  require(isinstance(decision_artifacts, list) and [x.get("unit") for x in decision_artifacts] == expected_units,
+          f"decision artifacts must contain {expected_units[0]}..{expected_units[-1]} for {len(pending)} pending candidates")
   decisions = []
   for index, artifact in enumerate(decision_artifacts):
     input_path = composition_path(run, artifact.get("input_path"), artifact["unit"] + " input")
     decision_input = load(input_path)
-    start = index * 70
-    stop = min(len(pending), start + 70)
+    start = index * DECISION_SEAT_CANDIDATES
+    stop = min(len(pending), start + DECISION_SEAT_CANDIDATES)
     expected_input = {"unit": artifact["unit"], "existing_patterns": partial.get("patterns", []),
                       "existing_secondary_patterns": partial.get("secondary_patterns", []),
                       "candidates": pending[start:stop]}
