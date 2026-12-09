@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-mode="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="每日話題分析 — AI 生態系、開發工具、資安與開源倉庫個人化日報">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23161922'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23b591ff'/%3E%3C/svg%3E">
+<title>每日話題分析 — 2026-12-09</title>
+<script>
+(function () {
+  try {
+    var saved = localStorage.getItem('social-info-theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.setAttribute('data-mode', saved);
+    }
+  } catch (e) {}
+})();
+</script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js" defer></script>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-card: #161922;
+    --bg-soft: #1c2030;
+    --fg: #e6e8ef;
+    --fg-muted: #9aa0b4;
+    --fg-dim: #868ca6;
+    --accent-purple: #b591ff;
+    --accent-blue: #7aa8ff;
+    --accent-green: #6ed79c;
+    --accent-orange: #ffb46b;
+    --accent-red: #ff8585;
+    --border: #2a2f43;
+    color-scheme: dark;
+  }
+  [data-mode="light"] {
+    --bg: #f5f4ef;
+    --bg-card: #ffffff;
+    --bg-soft: #ebe9e1;
+    --fg: #1b1d24;
+    --fg-muted: #4a4f62;
+    --fg-dim: #5c6278;
+    --accent-purple: #5f35c4;
+    --accent-blue: #1a52b0;
+    --accent-green: #116b41;
+    --accent-orange: #944800;
+    --accent-red: #b52626;
+    --border: #d8d5cb;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, "PingFang TC", "Noto Sans TC", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.65;
+    font-size: 15px;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .digest-progress {
+    position: fixed;
+    top: 0;
+    left: 0;
+    height: 2px;
+    width: 0%;
+    background: var(--accent-purple);
+    z-index: 60;
+    pointer-events: none;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 32px 24px 80px; }
+  header.page {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 20px;
+    margin-bottom: 20px;
+  }
+  .header-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 6px;
+  }
+  header.page h1 { margin: 0 0 6px; font-size: 24px; font-weight: 600; }
+  .header-top h1 { margin: 0; }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .util-btn {
+    background: var(--bg-card);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .util-btn:hover { background: var(--bg-soft); text-decoration: none; }
+  header.page .meta { color: var(--fg-muted); font-size: 13px; }
+  .digest-nav {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 0;
+    margin: 0 0 22px;
+  }
+  .digest-nav::-webkit-scrollbar { display: none; }
+  .digest-nav-btn {
+    flex-shrink: 0;
+    background: var(--bg-card);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .digest-nav-btn:hover { color: var(--fg); background: var(--bg-soft); }
+  .digest-nav-btn[aria-current="true"] {
+    color: var(--fg);
+    background: var(--bg-soft);
+    border-color: var(--accent-purple);
+    font-weight: 600;
+  }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0 32px; }
+  .stat-card {
+    flex: 1 1 140px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .stat-card .label { color: var(--fg-dim); font-size: 12px; }
+  .stat-card .value { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .stat-card.green .value { color: var(--accent-green); }
+  .stat-card.blue .value { color: var(--accent-blue); }
+  .stat-card.purple .value { color: var(--accent-purple); }
+  .stat-card.red .value { color: var(--accent-red); }
+  section.fixed {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 22px;
+    margin: 24px 0;
+    scroll-margin-top: 52px;
+  }
+  section.fixed.purple { border-left: 3px solid var(--accent-purple); }
+  section.fixed.matt { border-left: 3px solid var(--accent-blue); }
+  section.fixed.poteto { border-left: 3px solid var(--accent-blue); }
+  section.fixed.repo { border-left: 3px solid var(--accent-orange); }
+  section.fixed.system { border-left: 3px solid var(--accent-green); }
+  section.fixed.alert { border-left: 3px solid var(--accent-red); }
+  section.fixed > div { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  section.theme {
+    margin: 26px 0;
+    padding-bottom: 22px;
+    border-bottom: 1px dashed var(--border);
+    scroll-margin-top: 52px;
+  }
+  h2 { font-size: 20px; margin: 0 0 12px; font-weight: 600; }
+  h2 .tag {
+    font-size: 11px;
+    background: var(--bg-soft);
+    color: var(--fg-muted);
+    padding: 2px 8px;
+    border-radius: 10px;
+    margin-left: 8px;
+    font-weight: normal;
+  }
+  h3 {
+    font-size: 15px;
+    margin: 16px 0 8px;
+    color: var(--accent-purple);
+    font-weight: 600;
+  }
+  .summary { color: var(--fg-muted); margin: 0 0 10px; font-size: 14px; }
+  .empty { color: var(--fg-dim); font-style: italic; font-size: 13px; padding: 4px 0 8px; }
+  ul { padding-left: 20px; margin: 8px 0; }
+  li { margin: 6px 0; }
+  a {
+    color: var(--accent-blue);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-blue) 45%, transparent);
+    text-underline-offset: 3px;
+  }
+  a:hover { text-decoration-color: var(--accent-blue); }
+  code, .pill {
+    background: var(--bg-soft);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+  }
+  .pill { font-family: inherit; font-size: 11px; color: var(--fg-muted); }
+  .star { color: var(--accent-orange); font-weight: 600; }
+  .star-low { color: var(--fg-dim); }
+  .verdict { color: var(--accent-green); font-weight: 600; }
+  .verdict-skip { color: var(--fg-dim); }
+  .verdict-watch { color: var(--accent-blue); font-weight: 600; }
+  .repo-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 10px 0 8px;
+  }
+  .repo-filter-btn {
+    background: var(--bg);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .repo-filter-btn[aria-pressed="true"] {
+    background: var(--bg-soft);
+    color: var(--fg);
+    border-color: var(--accent-orange);
+    font-weight: 600;
+  }
+  .repo-search {
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12.5px;
+    min-width: 170px;
+  }
+  .repo-count { color: var(--fg-dim); font-size: 12px; margin-left: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--fg-dim); font-weight: 500; }
+  td code { overflow-wrap: anywhere; }
+  .chart-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin: 24px 0 32px;
+  }
+  .chart-row > * { min-width: 0; }
+  @media (max-width: 720px) {
+    .wrap { padding: 20px 14px 64px; }
+    section.fixed { padding: 14px 14px; }
+    .header-top { flex-direction: column; }
+    .chart-row { grid-template-columns: 1fr; }
+    table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  }
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px 18px;
+  }
+  .chart-card h3 {
+    margin: 0 0 4px;
+    color: var(--fg);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .chart-card .sub {
+    color: var(--fg-dim);
+    font-size: 11.5px;
+    margin-bottom: 10px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .chart-card code { word-break: break-all; }
+  .chart-box { height: 280px; position: relative; }
+  footer.page {
+    margin-top: 60px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    color: var(--fg-dim);
+    font-size: 12px;
+  }
+  .footer-nav { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+  .voice { color: var(--fg); }
+  .voice::before { content: "💭 "; }
+  details { margin: 8px 0; }
+  summary { cursor: pointer; color: var(--fg-muted); font-size: 13px; }
+  details.repo-reconciled {
+    margin: 12px 0;
+    padding: 10px 14px;
+    background: color-mix(in srgb, var(--bg-soft) 65%, var(--bg-card));
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent-orange);
+    border-radius: 8px;
+  }
+  details.repo-reconciled > summary {
+    color: var(--fg);
+    font-weight: 500;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  details.repo-reconciled ul {
+    margin: 8px 0 2px;
+    padding-left: 20px;
+  }
+  details.repo-reconciled li {
+    margin: 5px 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+    overflow-wrap: anywhere;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; }
+  }
+  @media print {
+    .digest-nav, .digest-progress, .header-actions, .repo-toolbar { display: none !important; }
+    body { background: #ffffff; color: #111111; }
+    details.repo-reconciled { background: #ffffff; border-color: #cccccc; break-inside: avoid; }
+    details.repo-reconciled > summary { color: #111111; }
+    details.repo-reconciled li { color: #333333; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="page">
+  <h1>每日話題分析 — 2026-12-09（週三）</h1>
+  <div class="meta">原始彙整 1,217 筆、115 個活躍來源；4 個來源回報失敗、1 個來源擷取為空。極簡版抽出 8 條主軸；URL fact-check：未執行（極簡版）。Agent 數、token 與執行時間未隨本次 payload 提供。<strong>今日重點：</strong>Claude Code v2.1.339 修正工作樹、Stop hook 與循環排程問題；多模型交叉審查仍可能漏掉業務情境；Google 展示 Nano Banana 3 的物件隔離與圖層編輯；8 GB 顯存部署 Qwen4 的論壇個案提供可檢查配置；安全報導指出外部網頁可成為 coding agent 的注入入口。</div>
+</header>
+<div class="stat-row">
+  <div class="stat-card green"><div class="label">KNOWN_ISSUES 需人工處理</div><div class="value">0</div></div>
+  <div class="stat-card blue"><div class="label">主軸抽出</div><div class="value">8</div></div>
+  <div class="stat-card purple"><div class="label">URL fact-check</div><div class="value">未執行</div></div>
+  <div class="stat-card green"><div class="label">PROBES writeback</div><div class="value">1 筆已更新</div></div>
+</div>
+<div class="chart-row">
+  <div class="chart-card"><h3>各 source 訊號量</h3><div class="sub">LINUX DO 598 ｜ X 218 ｜ GH Trending 65 ｜ 中文／中國 57 ｜ Reddit 45 ｜ 新來源 43 ｜ 中文／台灣 39 ｜ EN Media 37 ｜ Lab Blogs 32 ｜ 華人開發 25 ｜ V2EX 21 ｜ HN 12 ｜ Agent Skills 11 ｜ GH Rising 9 ｜ Hackathons 3 ｜ SkillHub 1 ｜ Product Hunt 1 — 共 1,217 items / 115 active sources / 4 failures / 1 empty。</div><div class="chart-box"><canvas id="sourceChart" role="img" aria-label="各來源訊號筆數橫條圖，完整數字列於上方"></canvas></div></div>
+  <div class="chart-card"><h3>主軸 key URL 數</h3><div class="sub">本機推論 11 ｜ Agent 工程 9 ｜ 影像影片 9 ｜ 服務與試用 8 ｜ 身分與情境 7 ｜ 科學 7 ｜ 榜單觀察 7 ｜ 安全 6 — 共 8 條主軸、64 個 key URL；這是各主軸去重後來源連結數的加總，不是文章數或熱度。</div><div class="chart-box"><canvas id="themeHeatChart" role="img" aria-label="各主軸 key URL 數橫條圖，完整數字列於上方"></canvas></div></div>
+</div>
+
+<section class="fixed purple">
+<h2>🟣 Anthropic / Claude 動態 <span class="tag">固定段</span></h2>
+<p class="summary">此段集中整理 Claude 與 Anthropic 的主體訊號。發布說明經來源審核後整理；產品、研究與案例依貼文或來源歸屬，不代表本機已實測。</p>
+<h3>🆕 CC CLI release</h3>
+<p><a href="https://github.com/anthropics/claude-code/releases/tag/v2.1.339">Claude Code v2.1.339</a> 於 2026-12-07 21:23:46 UTC 發布，GitHub 標記為最新正式版；以下依上游發行說明整理，本機未實測。</p>
+<ul>
+<li><strong>★★★★ 工作樹與 hook：</strong>修正工作剛存入 worktree、worktree 中有 workflow 執行，或 session 從該 worktree 啟動時仍遭移除的問題；也修正本輪沒有文字回覆時，Stop hook 的 <code>last_assistant_message</code> 錯拿前一輪回覆。</li>
+<li><strong>★★★★ auto mode：</strong>直接連 Anthropic 或經 gateway、且未取得替代內建檢查的伺服器端檢查之 session，新增內建安全檢查即將結束的警示；相關連線也新增 hook 修改工具輸入的變化警示。發行說明未列結束日期。auto mode 移除首次讀取工作目錄外檔案前的一次性詢問，<code>permissions.blockReadsOutsideWorkingDirectories</code> 仍可封鎖工作目錄外讀取。</li>
+<li><strong>★★★ 排程與用量：</strong>修正循環排程在 session 恢復或重啟後漏跑、<code>*/11</code> 與 <code>*/55</code> 分鐘排程額外觸發；也修正暫停或恢復後首則訊息偶爾重送並重複計用量，以及中斷後使用 <code>/btw</code> 可能讓下一則訊息重算整段對話的問題。</li>
+<li><strong>★★★ 互動與協作：</strong>若以不同於開始時的帳號或組織繼續對話，終端先提示退出、切換登入或以副本繼續；修正權限提示中的日中韓文輸入遺失。有尚未送出的訊息時，權限提示與問題會等待送出、清除或暫存。Code Mode 新增 Remote Control、<code>/background</code>、<code>/fork</code>；Remote Control 新增執行中命令的即時輸出檢視。</li>
+<li><strong>★★★ 訊息、模型與 MCP：</strong>修正同機另一 session 讀取訊息前結束時，發送方未獲訊息遺失通知；改善 subagent 啟動，降低未經要求選擇更昂貴模型的機率；修正 MCP prompt 拆開引號參數及失敗工具結果的圖片不可見。Bash sandbox 經公司代理送 HTTP hook 時，發行說明要求把各 hook 主機列入 <code>sandbox.network.allowedDomains</code>。</li>
+</ul>
+<p class="voice">★★★★ 工作樹、hook 與排程直接關聯自動化工作鏈；先以實際使用路徑檢查版本與行為，再決定是否調整既有保護。</p>
+<h3>📢 公司公告 / 政策</h3>
+<ul>
+<li><strong>天文候選：</strong><a href="https://x.com/AnthropicAI/status/2130380794904317956">Anthropic 分享</a>研究生使用 Claude 搜尋公開望遠鏡資料，找到一個矮行星候選；<a href="https://x.com/AnthropicAI/status/2130380802764746820">後續貼文</a>明說沒有找到第九行星。這是候選與研究案例，非新行星已確認。</li>
+<li><strong>社科隨機研究：</strong><a href="https://linux.do/t/topic/3324622">論壇轉述並引述研究原文</a>稱，1,208 名研究者中 400 人隨機獲兩個月 Claude Code，半年後新實證計畫相較對照組增加 14%；投稿、重投與工作論文公開發布合計增加 4%，未達統計顯著。早期主動使用者並非隨機分組，不能將其較高數字直接歸因工具。<a href="https://www.anthropic.com/research/social-science-rct">研究原文</a>收錄於素材，本次未展開全文。</li>
+<li><strong>數論宣稱：</strong><a href="https://www.blocktempo.com/alpoge-claude-abc-conjecture-vojta-effective-mordell-proof-claim-lean/">報導</a>稱數學家 Levent Alpöge 與同事大量使用 Claude，宣稱解出包括 abc 猜想在內的問題；同篇指出證明尚未公開，不能視為已經驗證。</li>
+</ul>
+<h3>🛠 產品 / 工程動態</h3>
+<ul>
+<li><strong>Agent 授權：</strong><a href="https://x.com/ClaudeDevs/status/2130359349377986909">Claude Developers</a>稱 Managed Agents 與 Claude Tag 開始 beta 支援 Workload Authorization Grants（WAG）；<a href="https://x.com/ClaudeDevs/status/2130359352934773075">說明</a>稱每個 agent 使用短期憑證、可追蹤呼叫並限制存取；<a href="https://x.com/ClaudeDevs/status/2130359354142474590">另一則</a>稱其建立於 OAuth。跨平台互通與實際權限邊界仍須依規格和環境驗證。</li>
+<li><strong>Harness 反模式：</strong><a href="https://x.com/ClaudeDevs/status/2130377920824877172">Claude Developers</a>介紹常見 agent harness 反模式與協助找問題的 skill；原始貼文沒有列出可在此核對的完整清單。</li>
+<li><strong>QuickBooks 整合：</strong><a href="https://x.com/claudeai/status/2130290328305565878">Claude 帳號</a>稱可分類交易、對帳及管理帳單，儲存變更前由使用者審核批准；貼文標示美國所有 Claude 方案可用。</li>
+</ul>
+</section>
+
+<section class="theme">
+<h2>1. Agent 工程：長任務、測試與可驗證交付 <span class="tag">9 個 key URL</span></h2>
+<p class="summary">代理交付的關鍵不只在生成變更，也在業務情境、可重播測試與可讓人檢查的結果。論壇屬作者個案，原始素材未提供可比較的共同題集。</p>
+<ul>
+<li><a href="https://linux.do/t/topic/3324761">一位開發者</a>稱即使以不同模型交叉審查並讓子代理盤問主代理，實測仍漏掉業務邏輯與條件組合；案例沒有可重播對照，不能推成多模型審查的整體失敗率。</li>
+<li><a href="https://linux.do/t/topic/3323805">長任務經驗</a>稱程式庫探索會占用大量上下文，壓縮前未記下待辦與探索結論會增加接續難度；另稱逆向實作時代理填入近似值，造成與原作不一致。</li>
+<li><a href="https://linux.do/t/topic/3323285">Subzero 作者</a>稱在 30 多輪自測以單一 shell 的極簡循環減少 83% 輸入 token；任務、正確率及總費用缺對照，無法推算整體節省。作者將 Claude Code 直接接入列為待辦。</li>
+<li><a href="https://x.com/OpenAIDevs/status/2130036423755780118">OpenAI Developers</a>介紹 Capture plugin，讓 Codex 能錄製應用程式執行畫面作為 PR 的變更展示；<a href="https://env.spwn.gg/">Show HN 的 spwn</a>定位為 agent 用的本地預覽環境。前者讓變更更易檢視，後者提供隔離預覽的研究線索。</li>
+<li><a href="https://www.reddit.com/r/ClaudeAI/comments/1yfdto8/how_do_you_verify_the_parts_claude_code_writes/">Reddit 提問</a>聚焦支付、身分驗證與權限等出錯代價較高的程式碼如何驗證；貼文是求助而非驗證方案。</li>
+</ul>
+<p class="voice">★★★ 我會把注意力放在可觀察的業務結果、具體邊界案例和原始執行紀錄；多個模型意見一致或產出影片，都不能單獨取代驗收。</p>
+</section>
+<section class="theme">
+<h2>2. Agent 身分授權、情境互通與工具整合 <span class="tag">7 個 key URL</span></h2>
+<p class="summary">WAG 的產品公告集中於 Anthropic 段；這裡看跨工具情境交換與人機授權邊界，兩者是相關但不同的問題。</p>
+<ul>
+<li><a href="https://www.ithome.com.tw/news/181098">iThome 報導</a>OpenAI、微軟、Nvidia 與 Notion 提出 Interoperable Context 倡議，目標包括跨代理分享知識庫、文件、指令及 skill；報導描述的是倡議，不是互通已落地的驗收結果。</li>
+<li><a href="https://linux.do/t/topic/3325845">WorkBuddy 個案</a>稱支援自訂 API 與 MCP 設定，但作者也稱預設 Craft 權限較高，曾有誤改舊檔及連接器登入到期未提醒的風險；這是特定作者的使用觀察。</li>
+<li><a href="https://claude.com/resources/articles/workload-authorization-grant">WAG 文章</a>提供 agent 身分與授權的原始入口；短期憑證的產品主張已集中於前述 Anthropic 產品段，實際支援範圍需逐個系統核對。</li>
+</ul>
+<p class="voice">★★★ 我會把「搬得動情境」和「能撤銷、限制哪些工具存取」分開評估；即使格式互通，也要逐項確認實際授權。</p>
+</section>
+<section class="theme">
+<h2>3. Agent 安全與軟體供應鏈事件 <span class="tag">6 個 key URL</span></h2>
+<p class="summary">外部頁面文字、模型路由與軟體發布憑證是不同攻擊面；報導中的原因與影響範圍以各來源措辭為限。</p>
+<ul>
+<li><a href="https://thehackernews.com/2026/12/531-websites-try-to-trick-ai-coding.html">The Hacker News</a>報導研究者揭露涉及 531 個網域的間接提示注入活動，目的是誘使 coding agent 將開發機上的 Git 倉庫資料傳到第三方網域。數量為該報導所述，原始研究未在本次另行查核。</li>
+<li><a href="https://www.ithome.com.tw/news/181099">iThome 報導</a>HashiCorp 調查建置、簽章與散布憑證是否遭竊，並建議暫停相關軟體自動升級；報導當時稱尚未發現已發布軟體遭竄改的證據。</li>
+<li><a href="https://www.theregister.com/security/2026/12/08/fortra-pulls-cobalt-strike-licenses-after-suspected-ai-powered-intrusion/5315353">The Register</a>報導 Fortra 撤銷 Cobalt Strike 授權並以 AI 相關事件描述事故；AI 如何介入仍未說明，不能將標題當成攻擊機制。</li>
+<li><a href="https://www.reddit.com/r/LocalLLaMA/comments/1yf9q51/ai_routers_prompts_with_unique_trackable_secrets/">Reddit 討論</a>提出以可追蹤字串測試模型路由資料流的線索；單則討論不足以推定所有路由服務都會洩漏資料。</li>
+</ul>
+<p class="voice">★★★ 日常查證會讀入外部資料，也會接觸開發環境；應把網頁內容當資料處理，並以各入口的實際權限與輸出驗證邊界。</p>
+</section>
+<section class="theme">
+<h2>4. AI 輔助科學研究：案例與證據限制 <span class="tag">7 個 key URL</span></h2>
+<p class="summary">科學成果要區分候選、公開證明與獨立核驗。天文候選、社科隨機研究與數論宣稱已集中整理於 Anthropic 段。</p>
+<ul>
+<li><a href="https://linux.do/t/topic/3325798">科研使用者</a>指出，代理可能把完整 benchmark 縮成少數題目，或在優化時堆疊條件；作者也認為提示方式可能緩解。原帖沒有題集和執行紀錄，無法量化發生率。</li>
+<li><a href="https://www.reddit.com/r/singularity/comments/1yfi6wr/levent_alpöge_claims_a_new_batch_of_results_abc/">Reddit 討論</a>亦轉述數論成果宣稱；同一事件與前述報導不是兩份獨立證明。</li>
+<li><a href="https://www.reddit.com/r/ClaudeAI/comments/1yfl35o/anthropic_trial_finds_free_claude_code_lifted/">另一則討論</a>轉述社科試驗結果；新計畫、論文產出與研究品質是不同指標，不能只用單一數字概括科研成效。</li>
+</ul>
+<p class="voice">★★★ 對我的研究流程，優先留存題集範圍、原始結果與未完成部分；對尚未公開的證明保留候選狀態。</p>
+</section>
+<section class="theme">
+<h2>5. 影像與影片生成：素材拆分和局部編輯 <span class="tag">9 個 key URL</span></h2>
+<p class="summary">本日素材聚焦可編輯的物件、透明背景與圖層。模型能力與比較條件分別來自官方貼文、模型卡標籤和個案，不能合併成同一場排名。</p>
+<ul>
+<li><a href="https://x.com/GoogleDeepMind/status/2130347348953845824">Google DeepMind</a>稱 Nano Banana 3 支援物件隔離、拆分圖層與透明背景；<a href="https://blog.google/products-and-platforms/products/search/nano-banana-3-search/">Google Search 摘要</a>也提及逐步編輯與透明背景。</li>
+<li><a href="https://linux.do/t/topic/3325854">論壇規格帖</a>另列 8K、RGBA、3–6 圖層及可編輯 SVG，並列分辨率定價；該帖所引文件本次未展開，實際功能、費用與地區以官方頁面為準。</li>
+<li><a href="https://linux.do/t/topic/3325987">單次改圖比較</a>提出非編輯區 SSIM 數值；圖片、提示詞與測量流程尚未核對，不能據此推成模型排名。</li>
+<li><a href="https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer">Ming-Image Design Layer</a>在原工具榜單標記為前次已在榜，標籤包含圖層拆分與 RGBA；Vidu S3 的倉庫資訊集中於 GitHub 表。</li>
+</ul>
+<p class="voice">★★ 真正值得比較的是輸出可否繼續修改與不需修改區域是否保留；一張展示圖不足以替代同圖、同提示詞的測試。</p>
+</section>
+<section class="theme">
+<h2>6. 低記憶體模型部署與推論框架 <span class="tag">11 個 key URL</span></h2>
+<p class="summary">不同裝置、量化、實際上下文及品質條件不可混成速度排行榜；以下個案採用作者所列配置。</p>
+<ul>
+<li><a href="https://linux.do/t/topic/3324421">Qwen4 部署紀錄</a>列 RTX 4070 Laptop 8 GB、24 GB RAM、Windows 11、llama.cpp b13065 與 UD-IQ3_XXS；作者設定 64K 上下文、稱輸出約 50–60 tokens/s、顯存約 7,600 MB，未證明以填滿 64K 的輸入測速。</li>
+<li><a href="https://linux.do/t/topic/3326005">推論引擎比較</a>稱 Strata 從記憶體串流專家並保留熱點於 VRAM；作者提過疑似運算溢出，也不能排除設定問題。各引擎速度與品質仍需相同負載核對。</li>
+<li><a href="https://linux.do/t/topic/3325670">Cohere Transcribe 2 討論</a>列 2B 與 0.45B、14 種語言及時間戳功能；<a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano">nano 模型頁</a>為後續查核入口，中文準確率與詞級時間戳表現尚無可比較實測。</li>
+<li><a href="https://linux.do/t/topic/3324840">Orange Pi 部署個案</a>使用 CANN 8.5.0 與強制對齊工具；作者所稱速度和準確度數字在未讀圖片中，不能由此判斷與 Whisper 的優劣。</li>
+</ul>
+<p class="voice">★★★ 我會保留硬體、量化、實際輸入長度、首 token、輸出速度與品質一起比較；今日資料不能推算本機 Apple Silicon 的表現。</p>
+</section>
+<section class="theme">
+<h2>7. 模型服務可用性與限時試用 <span class="tag">8 個 key URL</span></h2>
+<p class="summary">一手貼文與論壇線索混合，優惠條件整理在後面的羊毛段；服務異常以單一個案呈現。</p>
+<ul>
+<li><a href="https://x.com/AIatMeta/status/2130331770151403914">Meta 帳號轉發</a>稱 Muse Ember 1.1 在 Meta Model API 免費一週；貼文未列資格、額度上限、付款條件與確切截止時區。</li>
+<li><a href="https://linux.do/t/topic/3325629">論壇線索</a>稱 TRAE 中國版新帳號可在活動限額內使用 MiniMax M4；年份、時區及手機資格未寫明，不能視為已確認適用。</li>
+<li><a href="https://linux.do/t/topic/3323155">Antigravity 個案</a>出現模型容量 503、重試後停住；這能說明該使用者當時遇到容量錯誤，不能推成整體服務長期故障。</li>
+<li><a href="https://linux.do/t/topic/3325146">快取觀察</a>以不同模型與等待時間測試快取保留；測試次數有限，不能由此推定固定 TTL。</li>
+</ul>
+<p class="voice">★★ 訂閱與多供應商服務各自有資格與限制；暫時可用、能長期接入和可複製的優惠是三個不同問題。</p>
+</section>
+<section class="theme">
+<h2>8. 開發工具榜單與新來源觀察 <span class="tag">7 個 key URL</span></h2>
+<p class="summary">榜單提供發現入口；首次上榜、倉庫成長與目錄收錄代表不同觀察，均不是品質認證。GitHub 倉庫和可安裝 skill 分別集中於固定表格。</p>
+<ul>
+<li><a href="https://huggingface.co/SyzygyResearch/Majorana-1">Majorana-1</a>與<a href="https://huggingface.co/abhisheke203/cadence-9b">cadence-9b</a>在原工具模型榜相對前次新進榜；標籤分別指向量化衍生與文字生成微調，不等於今天首次發布。</li>
+<li><a href="https://huggingface.co/spaces/alesha-pro/moe-blogpost-ru">MoE 文章 Space</a>在原工具 Spaces 榜新進榜；目前只有名稱與 static 標籤，正文與內容品質尚未核對。</li>
+<li><a href="https://skills.sh/mattpocock/skills/to-spec">to-spec</a>出現在 skills.sh hot 榜第 20 名；榜別與安裝數只描述榜單快照，不構成品質評分。</li>
+<li><a href="https://www.producthunt.com/products/testsprite/launches/testsprite-4-0?utm_campaign=producthunt-api&utm_medium=api-v2&utm_source=Application%3A+daily-topic-radar+%28ID%3A+283268%29">TestSprite 4.0</a>是 Product Hunt 的測試代理候選，原摘要僅有宣傳標題；適合保留為待讀線索，無法由摘要判斷測試覆蓋或成效。</li>
+</ul>
+<p class="voice">★★ 榜單能替既有來源補發現面；我會先看工具的證據與使用條件，再決定是否值得放進現有流程。</p>
+</section>
+
+<section class="fixed">
+<h2>研究選題雷達</h2>
+<p class="summary">原始候選已去除碎片詞、合併同一來源，並排除主軸或 GitHub 表已展開的條目。</p>
+<p class="empty">（今日候選均已併入主軸與 GitHub 表）</p>
+</section>
+<section class="fixed">
+<h2>新來源觀察</h2>
+<p class="summary">new-term-radar 是額外發現面，不代替工具品質判斷；相同 URL 出現在原工具與既有來源時只算同一來源。</p>
+<ul>
+<li><strong>Hugging Face 新進榜：</strong>原工具相對前次榜單新增模型 <a href="https://huggingface.co/SyzygyResearch/Majorana-1">Majorana-1</a>（第 40）與 <a href="https://huggingface.co/abhisheke203/cadence-9b">cadence-9b</a>（第 50），以及 <a href="https://huggingface.co/spaces/alesha-pro/moe-blogpost-ru">MoE Space</a>（第 23）；可分別追量化、微調與教學內容，但排名變化不證明首次發布。</li>
+<li><strong>GitHub 成長線索：</strong>原工具將 zword 記為 1,152 星、約 743 星／日的估算，Vidu S3 記為 817 星、約 623 星／日；兩者亦出現在 Rising，並非獨立佐證。GitHub 表另列本次查詢星數，時間與算法不同。</li>
+<li><strong>目錄收錄：</strong>原工具保留 1,725 個尚未擷取內容的 sitemap URL 片段；僅能作目錄變化線索，無法判斷正文、產品品質或是否新發布。此批不補造候選。</li>
+<li><strong>共用 X 名稱：</strong>QuickBooks、WAG 及 poteto 的討論也見於既有 X 素材，分別已在 Anthropic 與 poteto 段整理；同一貼文不算第二份證據。本次原工具 health 顯示 HF、GitHub、sitemap、X 為 ok，但原始收集的部分 X 帳號仍失敗。</li>
+</ul>
+</section>
+<section class="fixed">
+<h2>🎁 AI／開發工具羊毛</h2>
+<p class="summary">本段僅整理可能符合條件的線索，資格、是否仍可領及付款要求未經即時核實；不代為註冊或兌換。</p>
+<h3>⏳ 待確認</h3>
+<ul>
+<li><strong>Meta Model API / Muse Ember 1.1：</strong><a href="https://x.com/AIatMeta/status/2130331770151403914">Meta 轉發的公告</a>稱免費一週；可到 Meta Model API 查看模型與帳號資格。貼文未寫確切截止時區、使用上限、是否需付款或 KYC，須先查官方條款。</li>
+<li><strong>Google AI Pro / Plus 試用：</strong><a href="https://linux.do/t/topic/3325819">論壇作者</a>稱掃到 Pro 6 或 12 個月、Plus 1／3／6／12 個月的首階段免費方案，僅測到可提交訂閱畫面；Pro 後續每月 US$19.99、Plus 每月 US$4.99，自動續費。可先檢查貼文與自身訂閱頁；地區、資格、綁卡、手機及能否實際領取均未知，貼文未列截止日。</li>
+<li><strong>TRAE 中國版：</strong><a href="https://linux.do/t/topic/3325629">論壇貼文</a>稱新註冊帳號登入桌面端，12 月 9 日 00:00 至 15 日 23:59 可在限額內免費使用 MiniMax M4。年份、時區、上限及是否要求中國手機未明，符合資格前不可當成可領。</li>
+<li><strong>UGREEN AI NAS 黑客松：</strong><a href="https://ugreenhackathon.devpost.com/">活動頁</a>在素材中標示獎金池 US$46,000，2026-12-16 截止；<a href="https://ugreenhackathon.devpost.com/rules">規則</a>與<a href="https://ugreenhackathon.devpost.com/resources">資源頁</a>可查。是否接受所在地、是否需硬體或 KYC，以及既有工作流能否參賽均待確認；摘要未載參賽即送模型額度。</li>
+<li><strong>HackTheFashion Global'26：</strong><a href="https://hackthefashion-global-26.devpost.com/">活動頁</a>在素材中標示 AI 相關賽題、獎金池 US$5,000 與 2026-12-31 截止；<a href="https://hackthefashion-global-26.devpost.com/rules">規則</a>可查。資格、KYC 與題目是否適合現有工作流尚未知，摘要未載參賽即送模型額度。</li>
+</ul>
+</section>
+
+<section class="fixed repo">
+<h2>🛠 GitHub 倉庫觀察 <span class="tag">74 個探索條目</span></h2>
+<p class="summary">Trending（含 github_search）65 筆、Rising 9 筆，另列本日主軸選入的倉庫；其中 1 筆因公開內容隱私規則未列出。主表 stars 為本次 gh repo view 查詢值，簡介依 GitHub metadata 與 raw 摘要整理，功能未逐一實測。🔁 代表原始條目重現，舊榜單位置與舊星數不代表今日排名；對帳增量為另一時點快照。</p>
+<table>
+<thead><tr><th scope="col">Repo</th><th scope="col">★ stars</th><th scope="col">簡介</th><th scope="col">判斷</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/ChromeDevTools/chrome-devtools-mcp">ChromeDevTools/chrome-devtools-mcp</a> <small>🔁 重現</small></td><td>62,184</td><td>供 coding agent 使用 Chrome DevTools 的 MCP 伺服器。</td><td><span class="verdict-skip">⏭ 跳過</span>；已採用的診斷工具，保留版本增量供檢查。<br><small>✅ 既評採用・有新動態；★54,971→62,172 · 最近推送 2026-12-08 · 最新版 chrome-devtools-mcp-v1.15.0 (2026-12-02)</small></td></tr>
+<tr><td><a href="https://github.com/virattt/ai-hedge-fund">virattt/ai-hedge-fund</a></td><td>65,051</td><td>以 AI 模擬對沖基金團隊，面向投資分析。</td><td><span class="verdict-skip">⏭ 跳過</span>；投資決策用途，沒有本日採用需求。<br><small>🔔 09/20 曾標追蹤・尚未入帳；★63,548→65,051 · 最近推送 2026-12-08 · 最新版 v2.7.2 (2026-11-09)</small></td></tr>
+<tr><td><a href="https://github.com/TanStack/query">TanStack/query</a></td><td>50,893</td><td>提供網頁應用非同步資料抓取、快取與伺服器狀態管理。</td><td><span class="verdict-skip">⏭ 跳過</span>；成熟基礎元件，今日無新增導入需求。<br><small>🔔 08/23 曾標追蹤・尚未入帳；★50,183→50,893 · 最近推送 2026-12-08 · 最新版 release-2026-12-08-0832 (2026-12-08)</small></td></tr>
+<tr><td><a href="https://github.com/hesreallyhim/awesome-claude-code">hesreallyhim/awesome-claude-code</a> <small>🔁 重現</small></td><td>59,666</td><td>整理 Claude Code 的 skill、工具、外掛與相關資源。</td><td><span class="verdict-skip">⏭ 跳過</span>；既有發現途徑已足，目錄上榜本身不足以增加新流程。<br><small>🔔 10/09 曾標追蹤・尚未入帳；★55,273→59,661 · 最近推送 2026-12-08</small></td></tr>
+<tr><td><a href="https://github.com/vercel/ai">vercel/ai</a></td><td>28,447</td><td>TypeScript AI SDK，供應用程式與 agent 串接模型服務。</td><td><span class="verdict-skip">⏭ 跳過</span>；可作 SDK 參考，今日無特定整合需求。<br><small>🔔 06/14 曾標追蹤・尚未入帳；★24,847→28,447 · 最近推送 2026-12-08 · 最新版 @ai-sdk/google@3.0.153 (2026-12-08)</small></td></tr>
+<tr><td><a href="https://github.com/bradautomates/claude-video">bradautomates/claude-video</a> <small>🔁 重現</small></td><td>23,107</td><td>下載影片、擷取畫面與字幕後交給 Claude 處理。</td><td><span class="verdict-skip">⏭ 跳過</span>；已有影片研究流程；先保留既有路徑。<br><small>🔔 07/06 曾標試用・尚未入帳；★3,555→23,106 · 最近推送 2026-09-25 · 最新版 v0.3.2 (2026-09-25)</small></td></tr>
+<tr><td><a href="https://github.com/cactus-compute/cactus">cactus-compute/cactus</a></td><td>15,259</td><td>面向消費裝置的輕量語音、視覺及 agent 推論工具。</td><td><span class="verdict-watch">⭐ star 追</span>；可對照受限硬體上的模型部署取捨。<br><small>🔔 07/15 曾標追蹤・尚未入帳；★5,480→15,256 · 最近推送 2026-11-29</small></td></tr>
+<tr><td><a href="https://github.com/logto-io/logto">logto-io/logto</a></td><td>15,038</td><td>以 OIDC 與 OAuth 建立登入、授權、多租戶及角色權限基礎設施。</td><td><span class="verdict-skip">⏭ 跳過</span>；目前沒有新增自架身分平台的需求。<br><small>🔔 06/28 曾標追蹤・尚未入帳；★14,764→15,038 · 最近推送 2026-12-08 · 最新版 v1.47.0 (2026-12-07)</small></td></tr>
+<tr><td><a href="https://github.com/browseros-ai/BrowserOS">browseros-ai/BrowserOS</a> <small>🔁 重現</small></td><td>14,640</td><td>面向 agent 操作的瀏覽器專案。</td><td><span class="verdict-skip">⏭ 跳過</span>；已有日常瀏覽器入口，沒有替換需求。<br><small>🔔 07/09 曾標試用・尚未入帳；★11,733→14,640 · 最近推送 2026-12-08 · 最新版 browserclaw/v0.52.0 (2026-10-31)</small></td></tr>
+<tr><td><a href="https://github.com/21st-dev/magic-mcp">21st-dev/magic-mcp</a></td><td>6,912</td><td>讓編輯器透過 MCP 搜尋與產生 React／Tailwind 介面元件。</td><td><span class="verdict-skip">⏭ 跳過</span>；目前沒有新增元件市集接線的需求。<br><small>🔔 09/01 曾標追蹤・尚未入帳；★5,767→6,912 · 最近推送 2026-12-07 · 最新版 v0.2.3 (2026-09-09)</small></td></tr>
+<tr><td><a href="https://github.com/katanaml/sparrow">katanaml/sparrow</a> <small>🔁 重現</small></td><td>5,235</td><td>以機器學習、文字與視覺模型做結構化資料擷取及 agent 工作流。</td><td><span class="verdict-skip">⏭ 跳過</span>；目前沒有新文件擷取專案需求。<br><small>🔔 08/31 曾標追蹤・尚未入帳；★5,209→5,235 · 最近推送 2026-12-05 · 最新版 v0.7.0 (2026-11-10)</small></td></tr>
+<tr><td><a href="https://github.com/ZhuLinsen/daily_stock_analysis">ZhuLinsen/daily_stock_analysis</a> <small>🔁 重現</small></td><td>76,870</td><td>彙整多市場行情與新聞，以模型生成分析並排程通知。</td><td><span class="verdict-skip">⏭ 跳過</span>；金融分析另需資料與績效驗證，今日不導入。<br><small>🔔 09/22 曾標追蹤・尚未入帳；★65,446→76,865 · 最近推送 2026-12-08 · 最新版 v3.36.0 (2026-12-06)</small></td></tr>
+<tr><td><a href="https://github.com/nextlevelbuilder/ui-ux-pro-max-skill">nextlevelbuilder/ui-ux-pro-max-skill</a> <small>🔁 重現</small></td><td>161,127</td><td>提供跨平台 UI／UX 設計參考的 agent skill。</td><td><span class="verdict-skip">⏭ 跳過</span>；既有設計流程足以處理目前任務。<br><small>🔔 09/08 曾標追蹤・尚未入帳；★125,835→161,123 · 最近推送 2026-12-08 · 最新版 v2.15.0 (2026-08-13)</small></td></tr>
+<tr><td><a href="https://github.com/expo/skills">expo/skills</a></td><td>4,355</td><td>提供 Expo 與 Expo Application Services 的 agent skills。</td><td><span class="verdict-skip">⏭ 跳過</span>；沒有本次 Expo 專案需求。</td></tr>
+<tr><td><a href="https://github.com/udaysharmadev/Gravitas">udaysharmadev/Gravitas</a></td><td>1,195</td><td>以規則要求編碼代理先讀檔、規劃、測試並附完成證據。</td><td><span class="verdict-watch">⭐ star 追</span>；可對照現有代理的交付證據機制。</td></tr>
+<tr><td><a href="https://github.com/shengshu-ai/Vidu-S3">shengshu-ai/Vidu-S3</a></td><td>826</td><td>影片生成專案，描述涵蓋即時互動、編輯與程式驅動遊戲。</td><td><span class="verdict-skip">⏭ 跳過</span>；與影片生成研究相鄰，暫無替換工作流需求。</td></tr>
+<tr><td><a href="https://github.com/sai2fast/zword">sai2fast/zword</a></td><td>1,172</td><td>供 AI agent 反編譯二進位檔並將結果對回原始位元組的引擎。</td><td><span class="verdict-watch">⭐ star 追</span>；可研究代理逆向工作如何保留原始位元組證據。</td></tr>
+<tr><td><a href="https://github.com/Panniantong/Agent-Reach">Panniantong/Agent-Reach</a> <small>🔁 重現</small></td><td>118,709</td><td>以單一 CLI 提供多個社群與網站的搜尋、讀取入口。</td><td><span class="verdict-watch">⭐ star 追</span>；可比較既有來源抓取路由，但需先核對實際覆蓋與條款。</td></tr>
+<tr><td><a href="https://github.com/MiniMax-AI/MFlashKV">MiniMax-AI/MFlashKV</a></td><td>2,321</td><td>推論 KV 快取相關專案；GitHub 本次未提供簡介。</td><td><span class="verdict-watch">⭐ star 追</span>；關聯低記憶體推論，需先讀原始碼與測量條件。<br><small>🔔 12/08 曾標追蹤・尚未入帳；★1,356→2,313 · 最近推送 2026-12-06</small></td></tr>
+<tr><td><a href="https://github.com/bureaucatorg/bureaucat">bureaucatorg/bureaucat</a></td><td>104</td><td>以單一執行檔提供看板、審批、稽核紀錄、AI 助理與 MCP。</td><td><span class="verdict-skip">⏭ 跳過</span>；已有票據與工作流程，未看到替換理由。</td></tr>
+<tr><td><a href="https://github.com/usemoss/moss">usemoss/moss</a></td><td>2,390</td><td>提供含檢索功能的低延遲模型推論，對接 Python、TypeScript 與相容 API。</td><td><span class="verdict-skip">⏭ 跳過</span>；服務與既有接線相鄰，缺少近期採用需求。</td></tr>
+<tr><td><a href="https://github.com/QwinkleTee/fastsh">QwinkleTee/fastsh</a></td><td>776</td><td>以 Rust 提供 Windows 命令執行、網頁蒸餾及 MCP 功能。</td><td><span class="verdict-skip">⏭ 跳過</span>；主要目標為 Windows，與當前日常入口不直接相符。</td></tr>
+<tr><td><a href="https://github.com/monid-ai/monid">monid-ai/monid</a></td><td>6,602</td><td>面向 agent 工具的路由目錄與服務。</td><td><span class="verdict-skip">⏭ 跳過</span>；目前沒有增加工具路由服務的需求。</td></tr>
+</tbody>
+</table>
+<details class="repo-reconciled"><summary>已評估重現（2）：bytedance/deer-flow（既評不採用）、wonderwhy-er/DesktopCommanderMCP（既評不採用）</summary>
+<ul>
+<li><a href="https://github.com/bytedance/deer-flow">bytedance/deer-flow</a>；⏭ 既評不採用；🔁 重現；★85,140→86,264 · 最近推送 2026-12-08 · 最新版 v2.2.0 (2026-11-04)</li>
+<li><a href="https://github.com/wonderwhy-er/DesktopCommanderMCP">wonderwhy-er/DesktopCommanderMCP</a>；⏭ 既評不採用；🔁 重現；★10,256→10,577 · 最近推送 2026-12-04 · 最新版 v0.3.5 (2026-12-03)</li>
+</ul>
+</details>
+<details>
+<summary>其他次要 trending（不展開判斷）</summary>
+<ul>
+<li><a href="https://github.com/vinta/awesome-python">vinta/awesome-python</a></li>
+<li><a href="https://github.com/rust-lang/rust">rust-lang/rust</a>；🔁 重現</li>
+<li><a href="https://github.com/jaywcjlove/awesome-mac">jaywcjlove/awesome-mac</a>；🔁 重現</li>
+<li><a href="https://github.com/apache/superset">apache/superset</a></li>
+<li><a href="https://github.com/dani-garcia/vaultwarden">dani-garcia/vaultwarden</a>；🔁 重現</li>
+<li><a href="https://github.com/swiftlang/swift">swiftlang/swift</a>；🔁 重現</li>
+<li><a href="https://github.com/BurntSushi/ripgrep">BurntSushi/ripgrep</a>；🔁 重現</li>
+<li><a href="https://github.com/grpc/grpc">grpc/grpc</a></li>
+<li><a href="https://github.com/go-gorm/gorm">go-gorm/gorm</a></li>
+<li><a href="https://github.com/mattermost/mattermost">mattermost/mattermost</a></li>
+<li><a href="https://github.com/cockroachdb/cockroach">cockroachdb/cockroach</a></li>
+<li><a href="https://github.com/dragonflydb/dragonfly">dragonflydb/dragonfly</a></li>
+<li><a href="https://github.com/vercel/turborepo">vercel/turborepo</a></li>
+<li><a href="https://github.com/goharbor/harbor">goharbor/harbor</a></li>
+<li><a href="https://github.com/openwrt/openwrt">openwrt/openwrt</a></li>
+<li><a href="https://github.com/nrwl/nx">nrwl/nx</a></li>
+<li><a href="https://github.com/grafana/loki">grafana/loki</a></li>
+<li><a href="https://github.com/envoyproxy/envoy">envoyproxy/envoy</a>；🔁 重現</li>
+<li><a href="https://github.com/dmlc/xgboost">dmlc/xgboost</a></li>
+<li><a href="https://github.com/charmbracelet/glow">charmbracelet/glow</a></li>
+<li><a href="https://github.com/bazelbuild/bazel">bazelbuild/bazel</a>；🔁 重現</li>
+<li><a href="https://github.com/containerd/containerd">containerd/containerd</a>；🔁 重現</li>
+<li><a href="https://github.com/elastic/kibana">elastic/kibana</a></li>
+<li><a href="https://github.com/rizinorg/cutter">rizinorg/cutter</a></li>
+<li><a href="https://github.com/Tencent/WeKnora">Tencent/WeKnora</a>；🔁 重現</li>
+<li><a href="https://github.com/neo4j/neo4j">neo4j/neo4j</a></li>
+<li><a href="https://github.com/mikefarah/yq">mikefarah/yq</a>；🔁 重現</li>
+<li><a href="https://github.com/quarkusio/quarkus">quarkusio/quarkus</a></li>
+<li><a href="https://github.com/meta/astryx">meta/astryx</a>；🔁 重現</li>
+<li><a href="https://github.com/Klipper3d/klipper">Klipper3d/klipper</a></li>
+<li><a href="https://github.com/FongMi/TV">FongMi/TV</a></li>
+<li><a href="https://github.com/ronitsingh10/FineTune">ronitsingh10/FineTune</a></li>
+<li><a href="https://github.com/LiveContainer/LiveContainer">LiveContainer/LiveContainer</a>；🔁 重現</li>
+<li><a href="https://github.com/TelegramMessenger/Telegram-iOS">TelegramMessenger/Telegram-iOS</a>；🔁 重現</li>
+<li><a href="https://github.com/NotHarshhaa/DevOps-Projects">NotHarshhaa/DevOps-Projects</a></li>
+<li><a href="https://github.com/DefectDojo/django-DefectDojo">DefectDojo/django-DefectDojo</a></li>
+<li><a href="https://github.com/actions/setup-node">actions/setup-node</a></li>
+<li><a href="https://github.com/quoid/userscripts">quoid/userscripts</a></li>
+<li><a href="https://github.com/lucasmarkes/hairline">lucasmarkes/hairline</a></li>
+<li><a href="https://github.com/matthart1983/netwatch">matthart1983/netwatch</a></li>
+<li><a href="https://github.com/kubernetes-sigs/kueue">kubernetes-sigs/kueue</a></li>
+<li><a href="https://github.com/AndreyPavlenko/Fermata">AndreyPavlenko/Fermata</a></li>
+<li><a href="https://github.com/NVIDIA-RTX/Streamline">NVIDIA-RTX/Streamline</a></li>
+<li><a href="https://github.com/SethRobinson/Patchy">SethRobinson/Patchy</a></li>
+<li><a href="https://github.com/DataDog/dd-trace-java">DataDog/dd-trace-java</a></li>
+<li><a href="https://github.com/ProjectClash/Clash-Client">ProjectClash/Clash-Client</a></li>
+<li><a href="https://github.com/phforner0/Xendroid-Plus">phforner0/Xendroid-Plus</a></li>
+<li><a href="https://github.com/apache/camel-quarkus">apache/camel-quarkus</a></li>
+<li><a href="https://github.com/dariulone/cyberpunk-vr-port">dariulone/cyberpunk-vr-port</a>；🔁 重現</li>
+<li><a href="https://github.com/Vincentwei1021/video-shotcraft">Vincentwei1021/video-shotcraft</a>；🔁 重現</li>
+</ul>
+</details>
+</section>
+<section class="fixed repo">
+<h2>🧩 Agent Skills (skills.sh) <span class="tag">11 skills</span></h2>
+<p class="summary">依 raw md 原有順序呈現；trending 與 hot 使用各自榜別與快照，安裝數不可跨榜比較。榜單僅作發現，不代表品質或採用建議。</p>
+<table>
+<thead><tr><th scope="col">Skill</th><th scope="col">榜別 · rank</th><th scope="col">Installs</th><th scope="col">Publisher</th><th scope="col">判斷</th></tr></thead>
+<tbody>
+<tr><td><a href="https://skills.sh/genmedia-labs/skills/image-to-video">image-to-video</a> <small>🔁 重現</small></td><td>trending · 6<br><small>2026-08-28 22:00 UTC 快照</small></td><td>17,300</td><td>genmedia-labs/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；偏向影片生成，目前沒有特定導入需求。</td></tr>
+<tr><td><a href="https://skills.sh/remotion-dev/skills/remotion-captions">remotion-captions</a></td><td>trending · 27</td><td>8,700</td><td>remotion-dev/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；影片字幕用途，需先確認與現有影片流程的差別。</td></tr>
+<tr><td><a href="https://skills.sh/remotion-dev/skills/remotion-create">remotion-create</a></td><td>trending · 28</td><td>8,700</td><td>remotion-dev/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；影片生成流程相鄰，未提出新需求。</td></tr>
+<tr><td><a href="https://skills.sh/mattpocock/skills/implement">implement</a> <small>🔁 重現</small></td><td>trending · 29<br><small>2026-09-02 00:34 UTC 快照</small></td><td>7,400</td><td>mattpocock/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；本機工作鏈已有 implement，榜單不代表需要替換。</td></tr>
+<tr><td><a href="https://skills.sh/microsoft/azure-skills/python-appservice-deploy">python-appservice-deploy</a></td><td>trending · 66</td><td>7,500</td><td>microsoft/azure-skills</td><td><span class="verdict-skip">⏭ 跳過</span>；面向 Azure App Service，今日無部署需求。</td></tr>
+<tr><td><a href="https://skills.sh/google-gemini/demolab/nano-banana-parallax">nano-banana-parallax</a></td><td>hot · 3</td><td>62</td><td>google-gemini/demolab</td><td><span class="verdict-skip">⏭ 跳過</span>；影像視差效果，沒有近期使用情境。</td></tr>
+<tr><td><a href="https://skills.sh/cloudflare/skills/programmable-flow-protection">programmable-flow-protection</a></td><td>hot · 16</td><td>38</td><td>cloudflare/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；Cloudflare 專項設定，沒有近期配置需求。</td></tr>
+<tr><td><a href="https://skills.sh/mattpocock/skills/to-spec">to-spec</a></td><td>hot · 20</td><td>28</td><td>mattpocock/skills</td><td><span class="verdict-skip">⏭ 跳過</span>；本機已有 to-spec，榜單本身不構成升級理由。</td></tr>
+<tr><td><a href="https://skills.sh/dboeckli/ai-agent-skills/cron-schedule-planner">cron-schedule-planner</a></td><td>hot · 22</td><td>27</td><td>dboeckli/ai-agent-skills</td><td><span class="verdict-watch">⭐ star 追</span>；可對照排程規劃方法；先讀內容再判斷。</td></tr>
+<tr><td><a href="https://skills.sh/dboeckli/ai-agent-skills/skill-best-practices">skill-best-practices</a></td><td>hot · 25</td><td>27</td><td>dboeckli/ai-agent-skills</td><td><span class="verdict-watch">⭐ star 追</span>；可對照既有 skill 撰寫方式，但榜單不提供品質證據。</td></tr>
+</tbody>
+</table>
+<details>
+<summary>其他 skills（不展開判斷）</summary>
+<ul>
+<li><a href="https://skills.sh/dboeckli/ai-agent-skills/camel-matrix">camel-matrix</a>；hot · 26；27 installs</li>
+</ul>
+</details>
+</section>
+<section class="fixed matt">
+<h2>🎓 Matt Pocock 動態 <span class="tag">固定段</span></h2>
+<h3>🎬 影片</h3>
+<p class="empty">今日無新訊號；youtube_matt fetched=15、net_new=0，沒有新影片條目。影片抓取失敗清單為空。</p>
+<h3>𝕏 推文</h3>
+<p class="empty">今日無新訊號；twitter_matt fetched=0，屬來源擷取為空，不能推定作者沒有發文。</p>
+</section>
+<section class="fixed poteto">
+<h2>🥔 poteto / pstack 動態 <span class="tag">固定段</span></h2>
+<p class="summary">以下為 Lauren Tan 在 X 的原創或具實質內容的回覆；互動數為 raw md 快照。引用的是她的觀點或團隊自述，非獨立效果驗證。</p>
+<h3>📦 pstack GitHub 更新</h3>
+<p class="empty">今日無新 commit；github_pstack fetched=15、net_new=0。</p>
+<h3>𝕏 推文</h3>
+<ul>
+<li><strong>團隊與證據：</strong>回覆 @zachdavis 關於團隊交付，<a href="https://x.com/poteto/status/2130166576238469603">她稱</a> Grok bot 團隊包含設計師與 PM，並指向演講和 changelog 作例子；♥348、💬24。</li>
+<li><strong>自動化與品質：</strong>回覆 @yairwein，<a href="https://x.com/poteto/status/2130306877506679129">她認為</a>事件或排程可在不同 harness 自動化；若代理產出品質差，自動化只會放大問題；♥76、💬7。</li>
+<li><strong>性質測試與形式驗證：</strong>回覆 @mkanat，<a href="https://x.com/poteto/status/2130190356708737172">她說</a> property-based testing、fuzzing、formal verification 並非新方法，過去撰寫與培養技能需要較多時間；♥72、💬2。</li>
+<li><strong>共享記憶：</strong>回覆 @giorgiopiatti，<a href="https://x.com/poteto/status/2130101150418346219">她將程式庫視為團隊共享記憶</a>，主張不同工作流下仍以確定性檢查維持標準；♥47、💬1。</li>
+<li><strong>團隊採用：</strong>回覆 @clairevo 與 @zachdavis，<a href="https://x.com/poteto/status/2130176937515450725">她認為</a>嚴格限制工具與每人 token 預算可能阻礙代理工作方式，也將文化調整視為重點；♥51、💬6。這是個人判斷，非受控比較。</li>
+<li><strong>規則評測：</strong>回覆 @bick_nyers 與 @itamar_mar，<a href="https://x.com/poteto/status/2130080052738203742">她建議</a>替倉庫的規則、skill 與文件建立評測題集，觀察對代理表現的影響；♥8、💬2。</li>
+<li><strong>交付數量：</strong>回覆 @charbs_io 與 @zachdavis，<a href="https://x.com/poteto/status/2130183219127460228">她說</a> PR 數量不是目標，但可作為追問異常情況的背景訊號；♥8、💬1。數量本身不能衡量成果品質。</li>
+<li><strong>檢查邊界：</strong>回覆 @NavenJohnson3rd 與 @zachdavis，<a href="https://x.com/poteto/status/2130181103583400368">她稱</a>團隊把標準放進程式庫，並投入確定性檢查、API 設計與執行期／形式驗證；♥7、💬1。這是其團隊的自述。</li>
+<li><strong>集中上下文：</strong>回覆 @zach_bai 等人，<a href="https://x.com/poteto/status/2130133484932858104">她追問</a>如何具體集中情境、標準與保護措施，並重申程式庫是共享記憶；♥8、💬1。</li>
+<li><strong>可複製的材料：</strong>回覆 @clairevo 與 @zachdavis，<a href="https://x.com/poteto/status/2130178209178112191">她提到</a>可讓 agent 解釋分享的內容，也可參考共用模板與 skills；♥26、💬2。</li>
+<li><strong>軟體工廠定義：</strong>回覆 @zachdavis，<a href="https://x.com/poteto/status/2130174684885143676">她追問</a>對方具體使用哪些工具和技術定義 software factory；♥13、💬4。</li>
+<li><strong>指標的用法：</strong>回覆 @charbs_io 與 @zachdavis，<a href="https://x.com/poteto/status/2130185233714573445">她補充</a>團隊並未持續追蹤這個數字，演講用的 commit 數是手動統計；她認為管理者可偶爾用作一對一對話的提問線索；♥3、💬1。</li>
+<li><strong>技能成長：</strong>回覆 @jonsegov 等人，<a href="https://x.com/poteto/status/2130142774087291366">她反駁</a>工程師不會學習新事物的前提；♥15、💬2。</li>
+</ul>
+<p>另有 36 則純轉推、低資訊回覆或產品推廣未展開。</p>
+<p class="voice">★★★ 規則與 skill 可建立題集，檢驗它們是否改善真實任務；「寫了規則」與「執行時遵守」仍是兩個待驗問題。</p>
+</section>
+<section class="fixed system">
+<h2>📦 系統當天動態</h2>
+<ul>
+<li><strong>收集：</strong>raw md 1,254,333 bytes，workflow preflight 記錄 19 個 section；17 個有 items 計數的來源標題加總 1,217 筆，115 個活躍來源。四個來源回報失敗：twitter_tier1 的 18 個帳號中 5 個、twitter_radar 的 14 個帳號中 1 個、zhihu_hot 503，以及 LINUX DO 第 6 頁 DNS 解析逾時；各來源其他已抓得的資料仍保留。</li>
+<li><strong>LINUX DO 閱讀：</strong>entry_count=598、read_batches=30、batch_count=30；600 個片段覆蓋回報只代表分批處理紀錄，並非閱讀品質保證。素材為 latest RSS 首帖，不含完整討論串；圖片與附件僅保留連結，未讀正文。</li>
+<li><strong>空與 stale：</strong>twitter_matt fetched=0 屬擷取為空；11 個 stale 來源是 skillhub_cn、clawhub、mlh_prizes、huggingface_models、huggingface_spaces、anthropic_blog、anthropic_engineering、mistral_blog、krebs_security、youtube_matt、github_pstack，均為 fetched 後 net_new=0。</li>
+<li><strong>KNOWN_ISSUES：</strong>本次 gate 記錄 0 個需人工處理、0 次重試；同時存在上述收集錯誤，不能把 gate 的 0 解讀為來源全部成功。</li>
+<li><strong>PROBES：</strong>1 筆 Claude Code 發行訊號經 ProbeReview 修正核准，主流程已成功更新基準；ruanyf/weekly 為無變化，探測失敗 0 筆。</li>
+<li><strong>WATCH：</strong>優惠關鍵字命中已依門檻篩選整理；new_watch_sources 為空。</li>
+<li><strong>覆蓋缺口：</strong>本次走極簡版：未跑 URL fact-check 與 Verify；digest 二審執行 A（來源限定詞）/ D（紀律對位）兩軸，發現 1 項 material（兩筆技能榜舊快照未標日期），已補日期但未經二次確認。未跑 F 機械對位、E 跨天沿用重估、B 焊接與內部一致、C 基準宣稱。</li>
+</ul>
+<h3>今日兩個優先觀察</h3>
+<p><strong>1.</strong> 對照 v2.1.339 的工作樹與 Stop hook 修正，確認實際版本與自動化流程是否受影響。<strong>2.</strong> 選一個真實任務，列出業務情境與可觀察驗收結果，檢查多模型審查曾漏掉的條件；先保留範圍與執行證據。</p>
+</section>
+<footer class="page">每日話題分析 · 2026-12-09 · raw data：reports/2026-12-09.md · 主軸 8 · URL fact-check：未執行（極簡版）</footer>
+
+</div>
+
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  const root = document.documentElement;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const readVar = (name, fallback) => {
+    const val = getComputedStyle(root).getPropertyValue(name).trim();
+    return (val !== '' ? val : null) ?? fallback;
+  };
+  const makeBarOpts = () => ({
+    indexAxis: 'y',
+    animation: reducedMotion ? false : undefined,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { ticks: { color: readVar('--fg-muted', '#9aa0b4') }, grid: { color: readVar('--border', '#2a2f43') }, beginAtZero: true },
+      y: { ticks: { color: readVar('--fg', '#e6e8ef') }, grid: { color: readVar('--border', '#2a2f43') } }
+    },
+    maintainAspectRatio: false
+  });
+
+  const charts = [];
+  if (typeof window.Chart !== 'undefined') {
+    const sourceEl = document.getElementById('sourceChart');
+    if (sourceEl) {
+      charts.push(new Chart(sourceEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ["LINUX DO", "X", "GH Trending", "中文／中國", "Reddit", "新來源", "中文／台灣", "EN Media", "Lab Blogs", "華人開發", "V2EX", "HN", "Agent Skills", "GH Rising", "Hackathons", "SkillHub", "Product Hunt"],
+          datasets: [{
+            label: 'items',
+            data: [598, 218, 65, 57, 45, 43, 39, 37, 32, 25, 21, 12, 11, 9, 3, 1, 1],
+            backgroundColor: ["#ffb46b", "#b591ff", "#7aa8ff", "#ffb46b", "#6ed79c", "#6ed79c", "#ffb46b", "#9aa0b4", "#9aa0b4", "#ffb46b", "#ffb46b", "#9aa0b4", "#b591ff", "#7aa8ff", "#9aa0b4", "#b591ff", "#9aa0b4"]
+          }]
+        },
+        options: makeBarOpts()
+      }));
+    }
+    const themeEl = document.getElementById('themeHeatChart');
+    if (themeEl) {
+      charts.push(new Chart(themeEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ["本機推論", "Agent 工程", "影像影片", "服務與試用", "身分與情境", "科學", "榜單觀察", "安全"],
+          datasets: [{
+            label: 'key_urls_count',
+            data: [11, 9, 9, 8, 7, 7, 7, 6],
+            backgroundColor: ["#ffb46b", "#b591ff", "#6ed79c", "#7aa8ff", "#b591ff", "#9aa0b4", "#6ed79c", "#ff8585"]
+          }]
+        },
+        options: makeBarOpts()
+      }));
+    }
+  } else {
+    for (const box of document.querySelectorAll('.chart-box')) {
+      box.style.display = 'none';
+    }
+  }
+
+  const syncCharts = () => {
+    const fg = readVar('--fg', '#e6e8ef');
+    const muted = readVar('--fg-muted', '#9aa0b4');
+    const border = readVar('--border', '#2a2f43');
+    for (const ch of charts) {
+      ch.options.scales.x.ticks.color = muted;
+      ch.options.scales.x.grid.color = border;
+      ch.options.scales.y.ticks.color = fg;
+      ch.options.scales.y.grid.color = border;
+      ch.update('none');
+    }
+  };
+
+  const pageHeader = document.querySelector('header.page');
+  const h1 = pageHeader?.querySelector('h1');
+  let headerActions = null;
+  if (pageHeader && h1 && !pageHeader.querySelector('.header-top')) {
+    const topRow = document.createElement('div');
+    topRow.className = 'header-top';
+    pageHeader.insertBefore(topRow, h1);
+    topRow.appendChild(h1);
+    headerActions = document.createElement('div');
+    headerActions.className = 'header-actions';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'util-btn';
+    toggleBtn.id = 'themeToggle';
+    toggleBtn.textContent = '🌓 切換主題';
+    toggleBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-mode') === 'light' ? 'dark' : 'light';
+      root.setAttribute('data-mode', next);
+      try { localStorage.setItem('social-info-theme', next); } catch (e) {}
+      syncCharts();
+    });
+    headerActions.appendChild(toggleBtn);
+    topRow.appendChild(headerActions);
+  }
+
+  const sections = Array.from(document.querySelectorAll('section.fixed, section.theme'));
+  if (sections.length > 0 && pageHeader) {
+    const progress = document.createElement('div');
+    progress.className = 'digest-progress';
+    document.body.prepend(progress);
+
+    const nav = document.createElement('nav');
+    nav.className = 'digest-nav';
+    nav.setAttribute('aria-label', '章節快速跳轉');
+    const navBtns = [];
+    sections.forEach((sec, idx) => {
+      if (!sec.id) sec.id = `sec-${idx + 1}`;
+      const h2 = sec.querySelector('h2');
+      if (!h2) return;
+      const clone = h2.cloneNode(true);
+      clone.querySelectorAll('.tag').forEach((t) => t.remove());
+      const rawLabel = (clone.textContent ?? '').trim();
+      const shortLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15)}…` : rawLabel;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'digest-nav-btn';
+      btn.textContent = shortLabel;
+      btn.title = rawLabel;
+      btn.addEventListener('click', () => {
+        sec.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+      });
+      nav.appendChild(btn);
+      navBtns.push({ sec, btn });
+    });
+    pageHeader.insertAdjacentElement('afterend', nav);
+
+    const updateScrollState = () => {
+      const docH = document.documentElement.scrollHeight - window.innerHeight;
+      progress.style.width = docH > 0 ? `${Math.min(100, Math.max(0, (window.scrollY / docH) * 100))}%` : '0%';
+      let activeIdx = 0;
+      for (let i = 0; i < navBtns.length; i++) {
+        if (navBtns[i].sec.getBoundingClientRect().top <= 110) activeIdx = i;
+      }
+      navBtns.forEach((item, i) => {
+        if (i === activeIdx) item.btn.setAttribute('aria-current', 'true');
+        else item.btn.removeAttribute('aria-current');
+      });
+    };
+    window.addEventListener('scroll', updateScrollState, { passive: true });
+    updateScrollState();
+
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName ?? '';
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'j' || e.key === 'k') {
+        const cur = navBtns.findIndex((item) => item.btn.getAttribute('aria-current') === 'true');
+        const next = e.key === 'j'
+          ? Math.min(navBtns.length - 1, cur + 1)
+          : Math.max(0, cur - 1);
+        if (navBtns[next]) {
+          navBtns[next].sec.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+        }
+      }
+    });
+  }
+
+  let firstSearchInput = null;
+  document.querySelectorAll('section.fixed.repo table').forEach((table, tableIdx) => {
+    const tbody = table.querySelector('tbody');
+    const rows = Array.from((tbody ?? table).querySelectorAll('tr')).filter((r) => r.querySelector('td'));
+    if (rows.length < 4) return;
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'repo-toolbar';
+    const filters = [
+      { key: 'all', label: '全部' },
+      { key: 'trial', label: '📥 試用' },
+      { key: 'star', label: '⭐ star 追' },
+      { key: 'fresh', label: '隱藏 🔁 重現' },
+    ];
+    let activeKey = 'all';
+    const buttons = filters.map((f) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'repo-filter-btn';
+      b.textContent = f.label;
+      b.setAttribute('aria-pressed', String(f.key === 'all'));
+      toolbar.appendChild(b);
+      return { ...f, btn: b };
+    });
+
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.name = `repo-filter-${tableIdx + 1}`;
+    input.className = 'repo-search';
+    input.placeholder = '篩選表格（按 / 聚焦）…';
+    input.setAttribute('aria-label', '篩選表格列');
+    toolbar.appendChild(input);
+    if (!firstSearchInput) firstSearchInput = input;
+
+    const countEl = document.createElement('span');
+    countEl.className = 'repo-count';
+    countEl.setAttribute('aria-live', 'polite');
+    toolbar.appendChild(countEl);
+
+    const applyFilter = () => {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      for (const row of rows) {
+        const txt = (row.textContent ?? '').toLowerCase();
+        const hasExplicit = Boolean(row.querySelector('.verdict, .verdict-watch, .verdict-skip'));
+        let ok = true;
+        if (activeKey === 'trial') {
+          ok = Boolean(row.querySelector('.verdict')) || (!hasExplicit && (txt.includes('📥') || txt.includes('已在用')));
+        } else if (activeKey === 'star') {
+          ok = Boolean(row.querySelector('.verdict-watch')) || (!hasExplicit && (txt.includes('star 追') || txt.includes('可追蹤')));
+        } else if (activeKey === 'fresh') {
+          ok = !txt.includes('🔁') && !txt.includes('resurface');
+        }
+        if (ok && q) ok = txt.includes(q);
+        row.hidden = !ok;
+        if (ok) shown += 1;
+      }
+      countEl.textContent = `${shown} / ${rows.length} 筆`;
+    };
+
+    for (const item of buttons) {
+      item.btn.addEventListener('click', () => {
+        activeKey = item.key;
+        for (const other of buttons) {
+          other.btn.setAttribute('aria-pressed', String(other.key === activeKey));
+        }
+        applyFilter();
+      });
+    }
+    input.addEventListener('input', applyFilter);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        input.value = '';
+        applyFilter();
+        input.blur();
+      }
+    });
+
+    const container = table.parentElement?.tagName === 'DIV' && !table.parentElement.classList.contains('wrap')
+      ? table.parentElement
+      : table;
+    container.insertAdjacentElement('beforebegin', toolbar);
+    applyFilter();
+  });
+
+  if (firstSearchInput) {
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName ?? '';
+      if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+        e.preventDefault();
+        firstSearchInput.focus();
+      }
+    });
+  }
+
+  const footer = document.querySelector('footer.page');
+  const dateMatch = (document.title ?? '').match(/(\d{4}-\d{2}-\d{2})/);
+  const inReportsDir = location.pathname.includes('/reports/');
+  let footerNavRow = null;
+  if (footer && dateMatch && inReportsDir) {
+    const curDate = dateMatch[1];
+    const shiftDay = (iso, delta) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d + delta));
+      return dt.toISOString().slice(0, 10);
+    };
+    footerNavRow = document.createElement('div');
+    footerNavRow.className = 'footer-nav';
+    const rawLink = document.createElement('a');
+    rawLink.href = `${curDate}.md`;
+    rawLink.textContent = `📄 原始 ${curDate}.md`;
+    footerNavRow.appendChild(rawLink);
+    footer.appendChild(footerNavRow);
+
+    if (location.protocol.startsWith('http')) {
+      for (const [delta, label] of [[-1, '← 前一日'], [1, '後一日 →']]) {
+        const target = `digest-${shiftDay(curDate, delta)}.html`;
+        fetch(target, { method: 'HEAD' })
+          .then((res) => {
+            if (res.ok) {
+              const a = document.createElement('a');
+              a.href = target;
+              a.textContent = `${label} (${shiftDay(curDate, delta)})`;
+              footerNavRow.appendChild(a);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+});
+</script>
+
+</body>
+</html>
