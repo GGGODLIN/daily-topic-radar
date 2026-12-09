@@ -3,7 +3,7 @@
 #
 # 由 ~/.claude/workflows/local-analysis.js 透過子 workflow ~/.claude/workflows/memory-ripple-check.js 執行：
 # 1. memory-ripple-batches.py prepare 讀 ~/.claude/logs/memory-channel-state.json 的 last_ripple_ts，
-#    對 memory-ripple-audit.jsonl 中所有 fired=true 且 ts > last_ripple_ts 的事件一次讀庫算齊兄弟檔並按 20 檔切批（不截斷上限；>=100 檔標警告）。
+#    對 memory-ripple-audit.jsonl 中所有 fired=true 且 ts > last_ripple_ts 的事件一次讀庫算齊兄弟檔並按 10 檔切批（不截斷上限；>=100 檔標警告）。
 # 2. 0 件時直接靜默跳過、不開比對 agent；有件數時分波（峰值 5 並行）逐批比對「仍把舊前提當現行」。
 # 3. 報告由 main 落檔至 /Users/linhancheng/code/social-info/reports/local-analysis/<date>-memory-ripple.md 且確認非空後，
 #    才依 deferred_writeback 推進 last_ripple_ts。若任一批掃描失敗，deferred_writeback 為空字串、游標不推進，下次重查。

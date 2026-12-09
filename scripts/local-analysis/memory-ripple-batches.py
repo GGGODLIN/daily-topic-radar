@@ -19,7 +19,7 @@ DEFAULT_LOG = Path("~/.claude/logs/memory-ripple-audit.jsonl").expanduser()
 DEFAULT_MEMORY_DIR = Path("~/.claude/memory").expanduser()
 DEFAULT_RUNTIME = Path("~/.claude/hooks/memory-ripple-runtime.py").expanduser()
 DEFAULT_SINCE = "2026-09-25T00:00:00+0800"
-DEFAULT_BATCH_SIZE = 20
+DEFAULT_BATCH_SIZE = 10
 DEFAULT_WARN_THRESHOLD = 100
 
 
