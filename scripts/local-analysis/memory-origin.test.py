@@ -191,6 +191,9 @@ class ReportTest(unittest.TestCase):
         self.assertIn('--agree-with', steps)
         self.assertIn('--date d --dry-run', steps)
         self.assertIn('不要手改', steps)
+        # 2026-12-09：使用者不讓背景工作用 Devin／Kiro／Antigravity 的 Claude；訂閱失敗時 opus 席直接失敗、當天不套用。
+        self.assertIn('--model opus=native:claude-opus-5-5 ', steps)
+        self.assertNotIn('group/claude', steps)
 
 
 class FixSelectionTest(unittest.TestCase):

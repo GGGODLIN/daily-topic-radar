@@ -1266,7 +1266,9 @@ def load_scan(run_dir):
     return labels, notes
 
 
-FIXERS = ('sol-high=group/gpt-sol:high', 'sol-luna=group/sol-luna-high', 'opus=native:claude-opus-5-5,group/claude-opus-5-5')
+# opus 席只走 Claude 訂閱：使用者 2026-12-08 不讓背景工作用 Devin／Kiro／Antigravity 的 Claude。
+# 訂閱失敗時這席沒有結果，apply 會把缺席算成不同意，當天不套用，等重新登入後再跑。
+FIXERS = ('sol-high=group/gpt-sol:high', 'sol-luna=group/sol-luna-high', 'opus=native:claude-opus-5-5')
 
 
 def fix_steps(run_dir, date):
