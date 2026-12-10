@@ -1120,6 +1120,41 @@ class NativeClaudeFallbackTest(unittest.TestCase):
         # 第一次試了 cfg_a 撞限後熔斷，第二次直接跳過 cfg_a 只打 cfg_b
         self.assertEqual(calls, [str(cfg_a), str(cfg_b), str(cfg_b)])
 
+    def test_native_logged_out_dir_falls_through_to_same_email_dir(self):
+        # 2026-12-10 實例：預設 ~/.claude 已登出但 ~/.claude.json 仍記同一 email，team-p 因 email 去重被跳過
+        cfg_a = self.tmp / 'cfg-a'
+        cfg_b = self.tmp / 'cfg-b'
+        cache = self.tmp / 'cache'
+        for d in (cfg_a, cfg_b, cache):
+            d.mkdir()
+        for d in (cfg_a, cfg_b):
+            (d / '.claude.json').write_text(json.dumps({'oauthAccount': {'emailAddress': 'same@example.com'}}), encoding='utf-8')
+        fake_bin = self.tmp / 'claude'
+        fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+
+        calls = []
+        def fake_run(cmd, **kwargs):
+            cfg = kwargs['env'].get('CLAUDE_CONFIG_DIR')
+            calls.append(cfg)
+            if cfg == str(cfg_a):
+                out = json.dumps({'is_error': True, 'subtype': 'success',
+                                  'result': 'Failed to authenticate: this login reached its time limit and cannot be renewed.'})
+                return type('P', (), {'returncode': 1, 'stdout': out, 'stderr': ''})()
+            out = json.dumps({'is_error': False, 'subtype': 'success', 'result': '{"edits":[]}', 'modelUsage': {'claude-opus-5-5': {}}})
+            return type('P', (), {'returncode': 0, 'stdout': out, 'stderr': ''})()
+
+        with mock.patch.object(mo, 'CLAUDE_BIN', fake_bin), \
+             mock.patch.object(mo, 'NATIVE_CONFIG_DIRS', (cfg_a, cfg_b)), \
+             mock.patch.object(mo, 'QUOTA_CACHE_DIR', cache), \
+             mock.patch.object(mo.subprocess, 'run', side_effect=fake_run):
+            _, _, m1, e1 = mo._call_native_claude('claude-opus-5-5', 'p1')
+            _, _, m2, e2 = mo._call_native_claude('claude-opus-5-5', 'p2')
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        self.assertEqual(m1, 'native:claude-opus-5-5@same@example.com')
+        # 登出的 cfg_a 熔斷，第二次直接打 cfg_b
+        self.assertEqual(calls, [str(cfg_a), str(cfg_b), str(cfg_b)])
+
     def test_batch_first_versions_handles_merges_glob_recreate_and_corrupt_git(self):
         repo = self.tmp / 'claude-repo'
         mem = repo / 'memory'

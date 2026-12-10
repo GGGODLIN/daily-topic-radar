@@ -524,6 +524,11 @@ _NATIVE_RATE_LIMIT_RE = re.compile(
     r'hit your limit|rate[ -]?limit|usage limit|quota|overloaded|\b429\b',
     re.I,
 )
+# 登出的 config dir 仍可能在 .claude.json 留著同一 email；不放行會讓同 email 的下一個已登入 dir 被去重跳過
+_NATIVE_AUTH_FAIL_RE = re.compile(
+    r'failed to authenticate|not logged in|/login|auth login|invalid api key|oauth token',
+    re.I,
+)
 
 JUDGE_PROMPT = """你是記憶筆記的核對員。下面有一條 AI 助理寫的記憶筆記，以及它當初寫成的那段對話的摘錄（每段前面是對話紀錄的行號與角色）。
 
@@ -676,6 +681,10 @@ def _call_native_claude(model, prompt, timeout=180, total_budget=300):
         if _NATIVE_RATE_LIMIT_RE.search(str(reason)):
             with _NATIVE_TRIP_LOCK:
                 _NATIVE_TRIPPED_DIRS.add(cfg_key)
+        elif _NATIVE_AUTH_FAIL_RE.search(str(reason)):
+            with _NATIVE_TRIP_LOCK:
+                _NATIVE_TRIPPED_DIRS.add(cfg_key)
+            seen_emails.discard(email)
         errors.append(f'{email or cfg_dir.name}: {str(reason)[:160]}')
     return '', None, None, 'native failed: ' + '; '.join(errors or ['no config dir'])
 
