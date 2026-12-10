@@ -444,7 +444,9 @@ def main(argv=None):
     except ValueError as exc:
       print(f"magpie-rot-audit: invalid date {date_str!r}: {exc}", file=sys.stderr)
       return 2
-    now_dt = datetime.datetime.combine(ref_date, datetime.time(23, 59, 59), tzinfo=TAIPEI)
+    # 當天清晨例行跑時若用當日 23:59:59 當結算點，24h 窗起點會落在當日零時、實際只涵蓋起跑前幾小時（2026-12-10 漏算 102 筆接手、誤探有流量的來源）；重播過去日期才停在當日結尾。
+    day_end = datetime.datetime.combine(ref_date, datetime.time(23, 59, 59), tzinfo=TAIPEI)
+    now_dt = min(day_end, datetime.datetime.now(TAIPEI))
   else:
     now_dt = datetime.datetime.now(TAIPEI)
     ref_date = now_dt.date()
@@ -602,9 +604,9 @@ def main(argv=None):
     except Exception as exc:
       findings.append(f"⚠ [點數監看失敗] 無法讀取 `magpie quota`（{type(exc).__name__}: {str(exc)[:80]}）——免費點數有沒有被扣未驗證")
     else:
-      # 讀完才取時間，剛觸發的那筆紀錄才不會被當成未來排除；帶日期重播時 now_dt 是當天 23:59:59。
+      # 讀完才取時間，剛觸發的那筆紀錄才不會被當成未來排除；帶日期時只以當天 23:59:59 封頂，不能用讀取前取的 now_dt。
       read_dt = datetime.datetime.now(TAIPEI)
-      end_dt = min(now_dt, read_dt) if date_str else read_dt
+      end_dt = min(day_end, read_dt) if date_str else read_dt
       drained, watched_accounts = check_credit_drain(quota_now, quota_hist, watched, end_dt)
       credit_selfcheck = f"點數監看 {watched_accounts} 個帳號"
       for pid in sorted(drained):

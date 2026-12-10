@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for magpie-rot-audit.py (known-good, known-bad, boundary, and fail-loud lifecycle)."""
 
+import datetime
 import gzip
 import json
 import os
@@ -303,6 +304,40 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.assertEqual(self.srv.probed_systemone, ["decider-only/d1"])
     self.assertIn("dynamic-gpu/hosted-free", self.srv.probed_models)
     self.assertIn("主動探測通過 3", res.stdout)
+
+  def test_same_day_run_windows_end_at_run_time_not_day_end(self):
+    # 例行清晨跑時帶的是當天日期；窗口要從起跑時刻往回算，前一天深夜的拒絕、接手與流量都要算進來。
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    today = datetime.datetime.now(tz).date()
+    if datetime.datetime.now(tz).time() >= datetime.time(23, 58):
+      self.skipTest("最後兩分鐘新舊口徑重疊，無法區分")
+    late_yesterday = datetime.datetime.combine(today, datetime.time(0, 0), tzinfo=tz) - datetime.timedelta(minutes=1)
+    week_edge = late_yesterday - datetime.timedelta(days=6)
+    self.write_clean_fixture()
+    led = json.loads(self.ledger_file.read_text())
+    for meta in led["sources"].values():
+      meta["expires_at"] = None
+    self.ledger_file.write_text(json.dumps(led))
+    self.usage_file.write_text("\n".join([
+      json.dumps({"t": week_edge.isoformat(), "provider": "dormant", "status": 200}),
+      json.dumps({"t": late_yesterday.isoformat(), "provider": "openrouter", "status": 402, "err": "Insufficient balance"}),
+    ]) + "\n")
+    with (self.routing_dir / f"{(today - datetime.timedelta(days=1)).isoformat()}.jsonl").open("w", encoding="utf-8") as fh:
+      for _ in range(10):
+        fh.write(json.dumps({
+          "t": late_yesterday.isoformat(),
+          "status": 200,
+          "tries": [
+            {"id": "openrouter@acct1", "model": "acme/free-chat:free", "status": 429, "fail": "rate limited"},
+            {"id": "dormant", "model": "m1", "status": 200},
+          ],
+        }) + "\n")
+    res = self.run_audit(date=today.isoformat())
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertIn("[餘額／下架拒絕] 啟用中的 `openrouter` 過去 24 小時出現 HTTP 402 ×1", res.stdout)
+    self.assertIn("[備援遮蔽／灰故障] 首腿 `openrouter/acme/free-chat:free` 過去 24 小時失敗並退至 `dormant` 接手 ×10", res.stdout)
+    # dormant 六天多前有成功流量，不該被當成 7 天零流量再探一次
+    self.assertEqual(self.srv.probed_models, [])
 
   def test_missing_usage_or_corrupt_routing_and_missing_pricing_keys_fail_loud(self):
     self.write_clean_fixture()
