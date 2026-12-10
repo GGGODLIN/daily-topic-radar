@@ -23,11 +23,21 @@ SK = "sk-" + "proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
 AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
 GH = "ghp_" + "a" * 36
 JWT = "eyJ" + "x" * 12 + "." + "y" * 12 + "." + "z" * 12
+GOAUTH_ID = "1234567890" + "12-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6" + ".apps.googleusercontent.com"
+GOAUTH_SECRET = "GOCSPX" + "-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S"
 
 
 @pytest.mark.parametrize(
     "token, kind",
-    [(ARK, "ark"), (SK, "sk"), (AWS, "aws"), (GH, "github"), (JWT, "jwt")],
+    [
+        (ARK, "ark"),
+        (SK, "sk"),
+        (AWS, "aws"),
+        (GH, "github"),
+        (JWT, "jwt"),
+        (GOAUTH_ID, "google_oauth_client"),
+        (GOAUTH_SECRET, "google_oauth_secret"),
+    ],
 )
 def test_known_provider_shapes_are_masked(token, kind):
     out = redact_text(f"分享一下我的 key：{token} 用完記得換")

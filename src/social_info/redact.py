@@ -26,6 +26,10 @@ _KINDS: tuple[tuple[str, str], ...] = (
     ("aws", r"AKIA[0-9A-Z]{16}"),
     ("github", r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"),
     ("google", r"AIza[0-9A-Za-z_-]{35}"),
+    # 2026-12-11: a LINUX DO post shared harness OAuth client id/secret pairs; GitHub push
+    # protection flags both halves, so the client id is masked too even though it is public-ish.
+    ("google_oauth_client", r"[0-9]{6,}-[a-z0-9]{32}\.apps\.googleusercontent\.com"),
+    ("google_oauth_secret", r"GOCSPX-[A-Za-z0-9_-]{20,}"),
     ("slack", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     ("stripe", r"[sr]k_live_[0-9a-zA-Z]{24,}"),
     ("groq", r"gsk_[A-Za-z0-9]{20,}"),
