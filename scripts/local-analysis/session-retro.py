@@ -2266,8 +2266,8 @@ def promotion_basis(issue):
   """(history sessions, threshold) a matched issue adds before a repeat must be raised as primary, or None.
 
   Undecided: all history counts toward 4. Held: only sessions first seen after the hold count, toward 2.
-  Declined or approved: the repeat is linked back but never forced up (a credential leak or data loss still
-  becomes primary through the model's own rule (c)); approved issues are watched through their changes.
+  Declined or approved: the repeat is linked back but never forced up (irreversible data loss still becomes
+  primary through the model's own rule (c); credential and redaction findings are rejected upstream); approved issues are watched through their changes.
   """
   if issue is None:
     return set(), PRIMARY_SESSIONS
