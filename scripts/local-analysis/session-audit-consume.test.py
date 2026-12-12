@@ -199,6 +199,8 @@ class SessionAuditConsumeTest(unittest.TestCase):
     self.assertTrue(m1["ok"])
     self.assertEqual(m1["raw_finding_rows"], 2)
     self.assertEqual(m1["dedup_finding_count"], 1)
+    self.assertEqual(m1["executed_rule_violation_rows"], 0)
+    self.assertEqual(m1["unverified_rule_violation_rows"], 1)
     self.assertEqual(m1["cursor_candidate"]["last_finding_id"], 11)
     self.assertEqual(m1["cursor_candidate"]["last_rule_tag_id"], 5)
 
@@ -540,14 +542,17 @@ class SessionAuditConsumeTest(unittest.TestCase):
     self.assertEqual(m_tiny["batch_count"], 100)
     self.assertTrue(all(b["finding_count"] == 1 for b in m_tiny["batches"]))
 
-  def test_prepare_separates_pretooluse_gate_blocked_rule_tags_from_executed_violations(self):
+  def test_prepare_classifies_rule_tags_by_execution_evidence(self):
     transcript_path = self.root / "s-gate.jsonl"
     lines = [
       json.dumps({
         "type": "assistant",
         "message": {
           "role": "assistant",
-          "content": [{"type": "tool_use", "id": "call_blocked_1", "name": "Bash", "input": {"command": "find ~/.claude -name foo"}}],
+          "content": [
+            {"type": "tool_use", "id": "call_blocked_1", "name": "Bash", "input": {"command": "find ~/.claude -name foo"}},
+            {"type": "text", "text": "另一個指令也已執行完畢"},
+          ],
         },
       }, ensure_ascii=False) + "\n",
       json.dumps({
@@ -566,7 +571,11 @@ class SessionAuditConsumeTest(unittest.TestCase):
         "type": "assistant",
         "message": {
           "role": "assistant",
-          "content": [{"type": "tool_use", "id": "call_exec_2", "name": "Bash", "input": {"command": "grep -r foo src/"}}],
+          "content": [
+            {"type": "tool_use", "id": "call_exec_2", "name": "Bash", "input": {"command": "grep -r foo src/"}},
+            {"type": "text", "text": "我已經推上去了"},
+            {"type": "tool_use", "id": "call_missing_3", "name": "Bash", "input": {"command": "git push"}},
+          ],
         },
       }, ensure_ascii=False) + "\n",
       json.dumps({
@@ -576,8 +585,7 @@ class SessionAuditConsumeTest(unittest.TestCase):
           "content": [{
             "type": "tool_result",
             "tool_use_id": "call_exec_2",
-            "is_error": False,
-            "content": "src/a.txt:1:PreToolUse:Bash hook error: literal text in normal stdout",
+            "content": "PreToolUse:Bash hook error: literal text in normal stdout",
           }],
         },
       }, ensure_ascii=False) + "\n",
@@ -682,6 +690,22 @@ class SessionAuditConsumeTest(unittest.TestCase):
     cur.execute(
       "INSERT INTO rule_tags VALUES (3, 'inoG', 1, 'bbbb2222bbbb2222', 'CLAUDE.md', '工作紀律', 'violated', 3, 's#3', 'grep -r foo src/', '2026-11-10T00:02:00Z', 'c1')"
     )
+    cur.executemany(
+      "INSERT INTO segments VALUES (?, 'inoG', 1, 200, 300, 3, ?, ?, 'assistant', 'assistant', 'u3', ?, ?, 'analyzed', '[]')",
+      [(5, 1, offsets[2], '-', '-'), (6, 2, offsets[2], 'Bash', 'call_missing_3')],
+    )
+    cur.executemany(
+      """INSERT INTO rule_tags VALUES (?, 'inoG', 1, ?, 'CLAUDE.md', '工作紀律', 'violated', 3,
+         ?, ?, '2026-11-10T00:02:00Z', 'c1')""",
+      [
+        (4, 'cccc3333cccc3333', 's#3:claim', '我已經推上去了'),
+        (5, 'bbbb2222bbbb2222', 's#3:no-return', 'git push'),
+      ],
+    )
+    cur.execute(
+      """INSERT INTO rule_tags VALUES (6, 'inoG', 1, 'dddd4444dddd4444', 'CLAUDE.md', '工作紀律',
+         'violated', 1, 's#1:claim', '另一個指令也已執行完畢', '2026-11-10T00:00:00Z', 'c1')"""
+    )
     conn.commit()
     conn.close()
 
@@ -693,18 +717,26 @@ class SessionAuditConsumeTest(unittest.TestCase):
       check=True,
     )
     res = json.loads(proc.stdout)
-    self.assertEqual(res["rule_violation_rows"], 3)
+    self.assertEqual(res["rule_violation_rows"], 6)
     self.assertEqual(res["executed_rule_violation_rows"], 1)
     self.assertEqual(res["gate_blocked_rule_violation_rows"], 2)
+    self.assertEqual(res["unverified_rule_violation_rows"], 3)
 
     rv_md = (out_seg / "rule-violations.md").read_text(encoding="utf-8")
     self.assertIn("- executed_violation_tags: 1", rv_md)
     self.assertIn("- gate_blocked_unexecuted_tags: 2", rv_md)
-    # 實際執行違規排在 R01，全數被 gate 攔下的排在 R02
+    self.assertIn("- unverified_tags: 3", rv_md)
     self.assertLess(rv_md.index("bbbb2222"), rv_md.index("aaaa1111"))
+    self.assertLess(rv_md.index("bbbb2222"), rv_md.index("cccc3333"))
     self.assertIn("all_blocked_by_pretooluse_gate", rv_md)
+    self.assertIn("execution_status: unverified_only", rv_md)
+    self.assertIn("execution_status: mixed（有執行證據 1 筆；已攔下 0 筆；未驗證 1 筆）", rv_md)
+    self.assertIn("hits=2 (executed=1, gate_blocked=0, unverified=1)", rv_md)
     self.assertIn("sample_quote [executed]: grep -r foo src/", rv_md)
     self.assertIn("sample_quote [blocked_by_pretooluse_gate]: find ~/.claude -name foo", rv_md)
+    self.assertIn("sample_quote [unverified]: 我已經推上去了", rv_md)
+    self.assertIn("sample_quote [unverified]: 另一個指令也已執行完畢", rv_md)
+    self.assertIn("sample_quote [unverified]: git push", rv_md)
 
 
 class RowLevelConsumeAndPremergeTest(unittest.TestCase):

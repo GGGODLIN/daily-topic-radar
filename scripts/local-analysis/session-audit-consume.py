@@ -370,94 +370,119 @@ def slice_finding_batches(
   return sliced
 
 
-def extract_tool_result_error_text(raw_line: str, tool_use_id: str) -> str:
-  try:
-    obj = json.loads(raw_line)
-  except (json.JSONDecodeError, ValueError):
+def transcript_block_text(block) -> str:
+  if isinstance(block, str):
+    return block
+  if not isinstance(block, dict):
     return ""
-  if not isinstance(obj, dict):
-    return ""
-  msg = obj.get("message")
-  content = msg.get("content") if isinstance(msg, dict) else None
-  if not isinstance(content, list):
-    return ""
-  parts = []
-  for blk in content:
-    if not isinstance(blk, dict):
-      continue
-    if blk.get("type") != "tool_result" or blk.get("tool_use_id") != tool_use_id:
-      continue
-    if blk.get("is_error") is not True:
-      continue
-    val = blk.get("content")
-    if isinstance(val, str):
-      parts.append(val)
-    elif isinstance(val, list):
-      parts.extend(x.get("text", "") for x in val if isinstance(x, dict) and isinstance(x.get("text"), str))
-  return "\n".join(parts)
+  if block.get("type") == "tool_use":
+    return json.dumps(block.get("input"), ensure_ascii=False)
+  value = block.get("content") if block.get("type") == "tool_result" else block.get("text")
+  if isinstance(value, str):
+    return value
+  if isinstance(value, list):
+    parts = [part if isinstance(part, str) else part.get("text") for part in value if isinstance(part, (str, dict))]
+    return "\n".join(part for part in parts if isinstance(part, str))
+  return ""
 
 
-def detect_pretooluse_gate_blocks(cur: sqlite3.Cursor, rt_rows: list) -> set:
+def transcript_tool_id(role: str, block) -> str:
+  tool_id = None
+  if isinstance(block, dict):
+    if role == "assistant" and block.get("type") == "tool_use":
+      tool_id = block.get("id")
+    elif role == "user" and block.get("type") == "tool_result":
+      tool_id = block.get("tool_use_id")
+  return tool_id if isinstance(tool_id, str) and tool_id else "-"
+
+
+def classify_rule_tag_execution(cur: sqlite3.Cursor, rt_rows: list) -> dict:
   required_seg_cols = {"inode", "generation", "line", "byte_offset", "role", "tool_use_id"}
   has_segments = required_seg_cols.issubset(table_columns(cur, "segments"))
-  line_block_cache = {}
-  raw_line_cache = {}
-  blocked_ids = set()
+  line_events = {}
+  event_status = {}
+  blocks_at_offset = {}
+  statuses = {}
 
-  def read_line_at(spath: str, byte_offset: int) -> str:
+  def read_blocks_at(spath: str, byte_offset: int) -> list:
     cache_key = (spath, byte_offset)
-    if cache_key in raw_line_cache:
-      return raw_line_cache[cache_key]
-    line_str = ""
-    try:
-      p = Path(spath)
-      if p.is_file():
-        with p.open("rb") as fh:
+    if cache_key not in blocks_at_offset:
+      blocks = []
+      try:
+        with Path(spath).open("rb") as fh:
           fh.seek(byte_offset)
-          line_str = fh.readline().decode("utf-8", errors="replace")
-    except OSError:
-      line_str = ""
-    raw_line_cache[cache_key] = line_str
-    return line_str
+          obj = json.loads(fh.readline().decode("utf-8", errors="replace"))
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+          blocks = content
+      except (OSError, ValueError):
+        pass
+      blocks_at_offset[cache_key] = blocks
+    return blocks_at_offset[cache_key]
+
+  def status_for_event(inode, gen, spath, tuid):
+    key = (inode, gen, spath, tuid)
+    if key not in event_status:
+      call_lines = set()
+      result_lines = set()
+      status = "unverified"
+      rows = cur.execute(
+        """
+        SELECT DISTINCT role, line, byte_offset
+        FROM segments
+        WHERE inode = ? AND generation = ? AND tool_use_id = ? AND role IN ('assistant', 'user')
+        """,
+        (inode, gen, tuid),
+      ).fetchall()
+      for role, line, boff in rows:
+        for block in read_blocks_at(spath, int(boff)):
+          if transcript_tool_id(role, block) != tuid:
+            continue
+          if role == "assistant":
+            call_lines.add(line)
+          elif block.get("is_error") is True and PRETOOLUSE_BLOCK_RE.search(transcript_block_text(block)):
+            status = "gate_blocked"
+          elif block.get("is_error", False) is False and isinstance(block.get("content"), (str, list)):
+            result_lines.add(line)
+      if status != "gate_blocked" and len(call_lines) == 1 and max(result_lines, default=0) > min(call_lines):
+        status = "executed"
+      event_status[key] = status
+    return event_status[key]
 
   for rtid, _rpath, _rhead, _rid, quote, _ctime, inode, _scls, gen, sline, spath in rt_rows:
+    status = "unverified"
     if PRETOOLUSE_BLOCK_RE.search(quote or ""):
-      blocked_ids.add(rtid)
-      continue
-    if not has_segments or not sline or not spath:
-      continue
-    loc_key = (inode, gen, sline)
-    if loc_key not in line_block_cache:
-      is_blocked = False
-      tu_rows = cur.execute(
-        """
-        SELECT DISTINCT tool_use_id
-        FROM segments
-        WHERE inode = ? AND generation = ? AND line = ? AND tool_use_id != '-'
-        """,
-        (inode, gen, sline),
-      ).fetchall()
-      for (tuid,) in tu_rows:
-        tr_rows = cur.execute(
+      status = "gate_blocked"
+    elif has_segments and sline and spath:
+      loc_key = (inode, gen, sline)
+      if loc_key not in line_events:
+        rows = cur.execute(
           """
-          SELECT DISTINCT byte_offset
+          SELECT DISTINCT role, byte_offset, tool_use_id
           FROM segments
-          WHERE inode = ? AND generation = ? AND tool_use_id = ? AND role = 'user'
+          WHERE inode = ? AND generation = ? AND line = ? AND tool_use_id != '-'
           """,
-          (inode, gen, tuid),
+          (inode, gen, sline),
         ).fetchall()
-        for (boff,) in tr_rows:
-          err_txt = extract_tool_result_error_text(read_line_at(spath, int(boff)), tuid)
-          if err_txt and PRETOOLUSE_BLOCK_RE.search(err_txt):
-            is_blocked = True
-            break
-        if is_blocked:
-          break
-      line_block_cache[loc_key] = is_blocked
-    if line_block_cache[loc_key]:
-      blocked_ids.add(rtid)
+        candidates = {tuid: status_for_event(inode, gen, spath, tuid) for _, _, tuid in rows}
+        line_blocks = [
+          (transcript_tool_id(role, block), transcript_block_text(block))
+          for role, boff in {(role, boff) for role, boff, _ in rows}
+          for block in read_blocks_at(spath, int(boff))
+        ]
+        line_events[loc_key] = candidates, line_blocks
+      candidates, line_blocks = line_events[loc_key]
+      # 同一行可能有多個工具和文字區塊；不能把另一區塊的回件當成這段引文的證據。
+      matching_ids = {tuid for tuid, text in line_blocks if quote and quote in text}
+      if len(matching_ids) == 1:
+        status = candidates.get(matching_ids.pop(), "unverified")
+      elif not matching_ids and len(line_blocks) == 1 and "gate_blocked" in candidates.values():
+        # 單一來源區塊仍沿用回件攔截判法，即使引文經遮罩後無法與原文比對。
+        status = "gate_blocked"
+    statuses[rtid] = status
 
-  return blocked_ids
+  return statuses
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
@@ -595,7 +620,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
       row[:11] for row in raw_rt_rows
       if is_source_ready(row[6], int(row[8]), float(row[11] or 0.0), has_shadow, shadow_map, bg_mode)
     ]
-    blocked_rt_ids = detect_pretooluse_gate_blocks(cur, rt_rows)
+    rt_statuses = classify_rule_tag_execution(cur, rt_rows)
 
   prepared_rule_tag_ids = [row[0] for row in rt_rows]
   finding_groups = [
@@ -612,16 +637,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
   rule_why = load_rule_why_map(state_dir)
   max_rule_tag_id = min_rule_tag_id
   rule_groups = {}
-  executed_total = 0
-  blocked_total = 0
+  status_totals = dict.fromkeys(("executed", "gate_blocked", "unverified"), 0)
   for rtid, rpath, rhead, rid, quote, _ctime, inode, scls, _gen, _sline, _spath in rt_rows:
     if rtid > max_rule_tag_id:
       max_rule_tag_id = rtid
-    is_blocked = rtid in blocked_rt_ids
-    if is_blocked:
-      blocked_total += 1
-    else:
-      executed_total += 1
+    status = rt_statuses[rtid]
+    status_totals[status] += 1
     why_text = rule_why.get(rid, f"{rpath} > {rhead} (@{rid[:8]})")
     key = why_text if rid in rule_why else rid
     grp = rule_groups.setdefault(key, {
@@ -632,30 +653,33 @@ def cmd_prepare(args: argparse.Namespace) -> int:
       "hits": 0,
       "executed_hits": 0,
       "gate_blocked_hits": 0,
+      "unverified_hits": 0,
       "inodes": set(),
       "main_inodes": set(),
       "executed_inodes": set(),
       "executed_main_inodes": set(),
       "executed_quotes": [],
       "blocked_quotes": [],
+      "unverified_quotes": [],
     })
     grp["rule_ids"].add(rid)
     grp["hits"] += 1
     grp["inodes"].add(inode)
     if scls == "human-main":
       grp["main_inodes"].add(inode)
+    grp[f"{status}_hits"] += 1
     q_clean = one_line(quote, 140)
-    if is_blocked:
-      grp["gate_blocked_hits"] += 1
-      if q_clean and len(grp["blocked_quotes"]) < 2 and q_clean not in grp["blocked_quotes"]:
-        grp["blocked_quotes"].append(q_clean)
-    else:
-      grp["executed_hits"] += 1
+    if status == "gate_blocked":
+      quotes, quote_limit = grp["blocked_quotes"], 2
+    elif status == "executed":
       grp["executed_inodes"].add(inode)
       if scls == "human-main":
         grp["executed_main_inodes"].add(inode)
-      if q_clean and len(grp["executed_quotes"]) < 3 and q_clean not in grp["executed_quotes"]:
-        grp["executed_quotes"].append(q_clean)
+      quotes, quote_limit = grp["executed_quotes"], 3
+    else:
+      quotes, quote_limit = grp["unverified_quotes"], 2
+    if q_clean and len(quotes) < quote_limit and q_clean not in quotes:
+      quotes.append(q_clean)
 
   out_dir.mkdir(parents=True, exist_ok=True)
   batch_size = int(args.batch_size or 280)
@@ -689,25 +713,30 @@ def cmd_prepare(args: argparse.Namespace) -> int:
   rules_md_lines = [
     "# Session-Audit Rule Violations Summary",
     f"- total_violation_tags: {len(rt_rows)}",
-    f"- executed_violation_tags: {executed_total}",
-    f"- gate_blocked_unexecuted_tags: {blocked_total}",
+    f"- executed_violation_tags: {status_totals['executed']}",
+    f"- gate_blocked_unexecuted_tags: {status_totals['gate_blocked']}",
+    f"- unverified_tags: {status_totals['unverified']}",
     f"- distinct_merged_rules: {len(sorted_rules)}",
     f"- rule_tag_id_range: {rt_range}",
-    "- execution_note: gate_blocked 代表該工具呼叫已被 PreToolUse gate 當場攔下未實際執行（既有防線已生效），判讀時不得將已攔截嘗試當成無防護繞過缺口；優先審視 executed > 0 的規則。",
+    "- execution_note: executed 有同一工具事件的非錯誤回件，證明工具執行，不代表工具聲稱的外部結果已確認；gate_blocked 表示既有 PreToolUse gate 當場攔下，不是無防護繞過；unverified 表示僅有文字主張或缺乏可對應的執行證據，不得算為實際執行。優先審視 executed > 0 的規則。",
     "",
   ]
   for r_idx, g in enumerate(sorted_rules, 1):
     rids = ",".join(sorted(r[:8] for r in g["rule_ids"]))
-    if g["gate_blocked_hits"] > 0 and g["executed_hits"] == 0:
-      exec_status = f"all_blocked_by_pretooluse_gate（全數 {g['gate_blocked_hits']} 筆皆已被既有 PreToolUse gate 當場攔下未執行，非無防護繞過）"
-    elif g["gate_blocked_hits"] > 0:
-      exec_status = f"mixed（實際執行違規 {g['executed_hits']} 筆；另有 {g['gate_blocked_hits']} 筆已被既有 PreToolUse gate 當場攔下未執行）"
+    executed, blocked, unverified = g["executed_hits"], g["gate_blocked_hits"], g["unverified_hits"]
+    if blocked == g["hits"]:
+      exec_status = f"all_blocked_by_pretooluse_gate（全數 {blocked} 筆皆被攔下未執行）"
+    elif executed == g["hits"]:
+      exec_status = f"executed_only（全數 {executed} 筆皆有執行證據）"
+    elif unverified == g["hits"]:
+      exec_status = f"unverified_only（全數 {unverified} 筆皆無足夠執行證據）"
     else:
-      exec_status = f"executed_only（{g['executed_hits']} 筆皆為實際執行）"
+      exec_status = f"mixed（有執行證據 {executed} 筆；已攔下 {blocked} 筆；未驗證 {unverified} 筆）"
     quote_lines = [f"- sample_quote [executed]: {q}" for q in g["executed_quotes"]]
     quote_lines.extend(f"- sample_quote [blocked_by_pretooluse_gate]: {q}" for q in g["blocked_quotes"])
+    quote_lines.extend(f"- sample_quote [unverified]: {q}" for q in g["unverified_quotes"])
     rules_md_lines.append(
-      f"## R{r_idx:02d} | main_sessions={len(g['main_inodes'])} (executed={len(g['executed_main_inodes'])}) | all_files={len(g['inodes'])} | hits={g['hits']} (executed={g['executed_hits']}, gate_blocked={g['gate_blocked_hits']}) | {g['rule_path']} > {g['rule_heading']} ({rids})\n"
+      f"## R{r_idx:02d} | main_sessions={len(g['main_inodes'])} (executed={len(g['executed_main_inodes'])}) | all_files={len(g['inodes'])} | hits={g['hits']} (executed={executed}, gate_blocked={blocked}, unverified={unverified}) | {g['rule_path']} > {g['rule_heading']} ({rids})\n"
       f"- rule_text: {g['rule_text']}\n"
       f"- execution_status: {exec_status}\n"
       + ("\n".join(quote_lines) + "\n" if quote_lines else "")
@@ -733,8 +762,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     "batch_count": len(batches),
     "batches": batches,
     "rule_violation_rows": len(rt_rows),
-    "executed_rule_violation_rows": executed_total,
-    "gate_blocked_rule_violation_rows": blocked_total,
+    "executed_rule_violation_rows": status_totals["executed"],
+    "gate_blocked_rule_violation_rows": status_totals["gate_blocked"],
+    "unverified_rule_violation_rows": status_totals["unverified"],
     "distinct_merged_rules": len(sorted_rules),
     "rules_summary_path": str(rules_path),
     "rules_summary_chars": len(rules_content),
