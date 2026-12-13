@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-mode="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="每日話題分析 — AI 生態系、開發工具、資安與開源倉庫個人化日報">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23161922'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23b591ff'/%3E%3C/svg%3E">
+<title>每日話題分析 — 2026-12-14</title>
+<script>
+(function () {
+  try {
+    var saved = localStorage.getItem('social-info-theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.setAttribute('data-mode', saved);
+    }
+  } catch (e) {}
+})();
+</script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js" defer></script>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-card: #161922;
+    --bg-soft: #1c2030;
+    --fg: #e6e8ef;
+    --fg-muted: #9aa0b4;
+    --fg-dim: #868ca6;
+    --accent-purple: #b591ff;
+    --accent-blue: #7aa8ff;
+    --accent-green: #6ed79c;
+    --accent-orange: #ffb46b;
+    --accent-red: #ff8585;
+    --border: #2a2f43;
+    color-scheme: dark;
+  }
+  [data-mode="light"] {
+    --bg: #f5f4ef;
+    --bg-card: #ffffff;
+    --bg-soft: #ebe9e1;
+    --fg: #1b1d24;
+    --fg-muted: #4a4f62;
+    --fg-dim: #5c6278;
+    --accent-purple: #5f35c4;
+    --accent-blue: #1a52b0;
+    --accent-green: #116b41;
+    --accent-orange: #944800;
+    --accent-red: #b52626;
+    --border: #d8d5cb;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, "PingFang TC", "Noto Sans TC", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.65;
+    font-size: 15px;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .digest-progress {
+    position: fixed;
+    top: 0;
+    left: 0;
+    height: 2px;
+    width: 0%;
+    background: var(--accent-purple);
+    z-index: 60;
+    pointer-events: none;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 32px 24px 80px; }
+  header.page {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 20px;
+    margin-bottom: 20px;
+  }
+  .header-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 6px;
+  }
+  header.page h1 { margin: 0 0 6px; font-size: 24px; font-weight: 600; }
+  .header-top h1 { margin: 0; }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .util-btn {
+    background: var(--bg-card);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .util-btn:hover { background: var(--bg-soft); text-decoration: none; }
+  header.page .meta { color: var(--fg-muted); font-size: 13px; }
+  .digest-nav {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 0;
+    margin: 0 0 22px;
+  }
+  .digest-nav::-webkit-scrollbar { display: none; }
+  .digest-nav-btn {
+    flex-shrink: 0;
+    background: var(--bg-card);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .digest-nav-btn:hover { color: var(--fg); background: var(--bg-soft); }
+  .digest-nav-btn[aria-current="true"] {
+    color: var(--fg);
+    background: var(--bg-soft);
+    border-color: var(--accent-purple);
+    font-weight: 600;
+  }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0 32px; }
+  .stat-card {
+    flex: 1 1 140px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .stat-card .label { color: var(--fg-dim); font-size: 12px; }
+  .stat-card .value { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .stat-card.green .value { color: var(--accent-green); }
+  .stat-card.blue .value { color: var(--accent-blue); }
+  .stat-card.purple .value { color: var(--accent-purple); }
+  .stat-card.red .value { color: var(--accent-red); }
+  section.fixed {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 22px;
+    margin: 24px 0;
+    scroll-margin-top: 52px;
+  }
+  section.fixed.purple { border-left: 3px solid var(--accent-purple); }
+  section.fixed.matt { border-left: 3px solid var(--accent-blue); }
+  section.fixed.poteto { border-left: 3px solid var(--accent-blue); }
+  section.fixed.repo { border-left: 3px solid var(--accent-orange); }
+  section.fixed.system { border-left: 3px solid var(--accent-green); }
+  section.fixed.alert { border-left: 3px solid var(--accent-red); }
+  section.fixed > div { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  section.theme {
+    margin: 26px 0;
+    padding-bottom: 22px;
+    border-bottom: 1px dashed var(--border);
+    scroll-margin-top: 52px;
+  }
+  h2 { font-size: 20px; margin: 0 0 12px; font-weight: 600; }
+  h2 .tag {
+    font-size: 11px;
+    background: var(--bg-soft);
+    color: var(--fg-muted);
+    padding: 2px 8px;
+    border-radius: 10px;
+    margin-left: 8px;
+    font-weight: normal;
+  }
+  h3 {
+    font-size: 15px;
+    margin: 16px 0 8px;
+    color: var(--accent-purple);
+    font-weight: 600;
+  }
+  .summary { color: var(--fg-muted); margin: 0 0 10px; font-size: 14px; }
+  .empty { color: var(--fg-dim); font-style: italic; font-size: 13px; padding: 4px 0 8px; }
+  ul { padding-left: 20px; margin: 8px 0; }
+  li { margin: 6px 0; }
+  a {
+    color: var(--accent-blue);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-blue) 45%, transparent);
+    text-underline-offset: 3px;
+  }
+  a:hover { text-decoration-color: var(--accent-blue); }
+  code, .pill {
+    background: var(--bg-soft);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+  }
+  .pill { font-family: inherit; font-size: 11px; color: var(--fg-muted); }
+  .star { color: var(--accent-orange); font-weight: 600; }
+  .star-low { color: var(--fg-dim); }
+  .verdict { color: var(--accent-green); font-weight: 600; }
+  .verdict-skip { color: var(--fg-dim); }
+  .verdict-watch { color: var(--accent-blue); font-weight: 600; }
+  .repo-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 10px 0 8px;
+  }
+  .repo-filter-btn {
+    background: var(--bg);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .repo-filter-btn[aria-pressed="true"] {
+    background: var(--bg-soft);
+    color: var(--fg);
+    border-color: var(--accent-orange);
+    font-weight: 600;
+  }
+  .repo-search {
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12.5px;
+    min-width: 170px;
+  }
+  .repo-count { color: var(--fg-dim); font-size: 12px; margin-left: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--fg-dim); font-weight: 500; }
+  td code { overflow-wrap: anywhere; }
+  .chart-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin: 24px 0 32px;
+  }
+  .chart-row > * { min-width: 0; }
+  @media (max-width: 720px) {
+    .wrap { padding: 20px 14px 64px; }
+    section.fixed { padding: 14px 14px; }
+    .header-top { flex-direction: column; }
+    .chart-row { grid-template-columns: 1fr; }
+    table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  }
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px 18px;
+  }
+  .chart-card h3 {
+    margin: 0 0 4px;
+    color: var(--fg);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .chart-card .sub {
+    color: var(--fg-dim);
+    font-size: 11.5px;
+    margin-bottom: 10px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .chart-card code { word-break: break-all; }
+  .chart-box { height: 280px; position: relative; }
+  footer.page {
+    margin-top: 60px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    color: var(--fg-dim);
+    font-size: 12px;
+  }
+  .footer-nav { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+  .voice { color: var(--fg); }
+  .voice::before { content: "💭 "; }
+  details { margin: 8px 0; }
+  summary { cursor: pointer; color: var(--fg-muted); font-size: 13px; }
+  details.repo-reconciled {
+    margin: 12px 0;
+    padding: 10px 14px;
+    background: color-mix(in srgb, var(--bg-soft) 65%, var(--bg-card));
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent-orange);
+    border-radius: 8px;
+  }
+  details.repo-reconciled > summary {
+    color: var(--fg);
+    font-weight: 500;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  details.repo-reconciled ul {
+    margin: 8px 0 2px;
+    padding-left: 20px;
+  }
+  details.repo-reconciled li {
+    margin: 5px 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+    overflow-wrap: anywhere;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; }
+  }
+  @media print {
+    .digest-nav, .digest-progress, .header-actions, .repo-toolbar { display: none !important; }
+    body { background: #ffffff; color: #111111; }
+    details.repo-reconciled { background: #ffffff; border-color: #cccccc; break-inside: avoid; }
+    details.repo-reconciled > summary { color: #111111; }
+    details.repo-reconciled li { color: #333333; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="page">
+  <h1>每日話題分析 — 2026-12-14（週一）</h1>
+  <div class="meta">1,227 則訊號從 111 個活躍來源彙整（0 failures、1 empty：<code>twitter_matt</code> fetched=0、16 sources stale——fetched ok 但 dedup 後 net-new=0）。版本：極簡版（<code>daily-topic-analysis-minimal.js</code>），抽出 8 條主軸；URL fact-check：未執行（極簡版）；KNOWN_ISSUES 今日 0 個 🚨、0 次 retry attempt；LINUX DO 816 則分 41 批全量閱讀；PROBES writeback 0 / 0（今日無新 release）。<strong>今日判讀：</strong><strong>GPT-6.3 Astra 多模態 3D／影音與持久模式實測洗版</strong>，Agent Arena 數據顯示其單次任務成本低於 Claude Fable 5.2，但社群同步浮現長時任務跑偏燒費、久攻未克轉用 Gemini 解決及容量上限錯誤；<strong>OpenAI <code>openai/math</code> 公開 12 篇數學猜想手稿</strong>，以「算術張量幾何」宣稱證明廣義黎曼、abc 與 Schanuel 猜想（MIT 數學家 Andrew Sutherland 對 Schanuel 141 萬行 Lean 碼通過 9 項編譯檢查，惟未經同儕審查且 OpenAI 本次 PR 未重跑檢查器），同日 Blacklight 審計揭露數百篇 ML 論文以 <code>randn()</code> 偽造實驗數據；<strong>227 位密碼學家聯名致信 Anthropic 與 OpenAI</strong> 抗議 12/8 破密研究禁令連帶封鎖合法資安研究者，同日 Anthropic 工程師 Thariq 主張規格訪談＋互動 HTML 原型迭代並稱 swarms／subagents 為反模式，Product Hunt 上榜的 Claude Duet 則遭 Reddit 實測閒置三日消耗 US$28；<strong>消費級本機 MoE 推論轉向單卡實戰</strong>，r/LocalLLaMA 出現遠離 Ollama 轉向 llama.cpp／oMLX／Strata／Basalt 風向，圍繞 Qwen4-35B-A3B 衍伸 Basalt-Ampere、Avalon 與 DFlash2 調校；<strong>算力外溢與內容反彈並行</strong>，韓國 DRAM 出口價一年翻逾 3 倍推升美國電腦 CPI 年漲 10.5%、歐元區 13.4%，內容面則見美國首部全 AI 院線片遭差評且被奧斯卡排除動畫資格、韓國出版社 Geulhangari 因 AI 翻譯並虛構譯者停售退款，以及台灣 App Store 免費榜 Gemini 登頂、ChatGPT 退居第 3。</div>
+</header>
+
+<div class="stat-row">
+  <div class="stat-card green">
+    <div class="label">KNOWN_ISSUES 🚨</div>
+    <div class="value">0</div>
+  </div>
+  <div class="stat-card blue">
+    <div class="label">主軸抽出</div>
+    <div class="value">8</div>
+  </div>
+  <div class="stat-card purple">
+    <div class="label">URL fact-checked</div>
+    <div class="value">未執行（極簡版）</div>
+  </div>
+  <div class="stat-card red">
+    <div class="label">PROBES 自動 writeback</div>
+    <div class="value">0 / 0（今日無新訊號）</div>
+  </div>
+</div>
+
+<div class="chart-row">
+  <div class="chart-card">
+    <h3>各 source 訊號量</h3>
+    <div class="sub">LINUX DO 816 ｜ X 138 ｜ 中文／中國 64 ｜ GH Trending 49 ｜ Reddit 35 ｜ 華人獨立開發者 29 ｜ Agent Skills (skills.sh) 25 ｜ V2EX 18 ｜ 新來源觀察 18 ｜ 中文／台灣 11 ｜ HN 7 ｜ EN Media 6 ｜ GH Rising 5 ｜ AI Hackathons 2 ｜ 單筆來源合計 4（SkillHub 1 · Product Hunt 1 · HuggingFace 1 · Lab Blogs 1） — 共 1,227 items / 111 active sources / 0 failures / 1 empty / 16 stale</div>
+    <div class="chart-box"><canvas id="sourceChart" role="img" aria-label="各 source 訊號量橫條圖"></canvas></div>
+  </div>
+  <div class="chart-card">
+    <h3>主軸 key URL 數（key_urls_count）</h3>
+    <div class="sub">Coding Agent 編排與成本路由 29 ｜ 消費級硬體與本機 MoE 推論 27 ｜ Agent Skills、MCP 與開源生態 24 ｜ GPT-6.3 Astra 多模態與長時反例 21 ｜ OpenAI 數學手稿與科研審計 19 ｜ 密碼學限制、AI 攻防與安全治理 18 ｜ 算力擴張外溢與實體機器人 12 ｜ AI 內容氾濫、出版倫理與應用變局 12 — 共 8 主軸 / key_urls 加總 162（去重後 key URL 數代理值，非文章數或熱度）</div>
+    <div class="chart-box"><canvas id="themeHeatChart" role="img" aria-label="主軸 key URL 數橫條圖"></canvas></div>
+  </div>
+</div>
+
+<section class="fixed purple">
+    <h2>🟣 Anthropic / Claude 動態 <span class="tag">固定段</span></h2>
+    <p class="summary">今日 Anthropic 官方部落格與工程部落格皆為 stale（<code>anthropic_blog</code>／<code>anthropic_engineering</code>／<code>claude_blog</code> 各 fetched=30、net_new=0，僅 <code>anthropic_engineering</code> 出現 1 筆 🔁 resurface 舊文）；CC CLI 亦無新 release。政策面焦點為 227 位密碼學家聯名抗議 Anthropic 12/8 破密研究禁令涵蓋範圍過廣，以及安全評估與「人類專家 86% 跟隨 AI 偏好」研究報導；工程與產品面則見 Thariq 談規格驅動工作流並直指 swarms／subagents 為反模式、Boris Cherny 轉推討論 <code>/buddy</code> 回歸，以及 Product Hunt 上架的 Claude Duet 遭 r/ClaudeAI 實測閒置消耗 US$28。本段社群回報與媒體轉述均依原文歸屬記載，未另行驗證。</p>
+<h3>🆕 CC CLI release</h3>
+      <p class="empty">（今日無新訊號；<code>anthropics/claude-code</code> release watcher baseline 維持 <code>v2.1.346</code>，發布時間 2026-12-11T19:54:56Z。）</p>
+
+<h3>📢 公司公告 / 政策</h3>
+      <ul>
+        <li><strong>227 位密碼學家聯名抗議 12/8 破密研究禁令</strong>：動區<a href="https://www.blocktempo.com/cryptographers-open-letter-anthropic-openai-cryptanalysis-ban-restore-researcher-access/">報導</a>，Anthropic 美西時間 12 月 8 日更新使用政策，禁止以 Claude 開發針對廣泛使用密碼的新破解法或解其底層數學問題，防護已上線 Opus 5.5、Fable 5.2 與 Mythos 5.2（Anthropic 估影響不到 Opus 對話的 0.006%）。引發學界反彈的關鍵在於該限制適用所有客戶，<em>連獲准參與網路安全驗證計畫（Cyber Verification Program）的研究者也一併受阻</em>，且 Anthropic 自承可能誤擋新密碼設計與數論研究；圖靈獎得主 Martin Hellman、AES 設計者 Joan Daemen 與 Vincent Rijmen 等 227 位學者與業界專家於 12/11 聯名公開信，要求 Anthropic 與 OpenAI 在嚴格防護下恢復合法研究者存取權（另見 <a href="https://www.36kr.com/p/4110345211397635">36kr 轉引</a>、<a href="https://linux.do/t/topic/3351786">LINUX DO 轉述</a>；截至 BI 12/12 發稿兩家公司尚未回應）。</li>
+        <li><strong>安全評估實務與「人類專家 86% 跟隨 AI 偏好」研究</strong>：<code>anthropic_engineering</code> 🔁 重現 2026-11-13 專文《<a href="https://www.anthropic.com/research/building-strong-safety-evaluations">Building strong safety evaluations</a>》，分享設計、執行與回報安全評估的實務建議；VentureBeat <a href="https://venturebeat.com/technology/in-an-experiment-experts-sided-with-ai-86-of-the-time-even-when-its-preferences-were-randomly-assigned">報導</a> Anthropic 近期針對 50 位人類專家的二元決策實驗，指出即使 AI 偏好為隨機指派，專家仍有 86% 機率選擇跟隨 AI；TechCrunch（同步上 HN）另<a href="https://techcrunch.com/2026/12/13/claude-users-biggest-request-is-ai-safety/">報導</a> Claude 使用者最大訴求為 AI 安全。</li>
+        <li><strong>Jack Clark 轉推前沿能力節奏推估</strong>：Anthropic 共同創辦人 @jackclarkSF <a href="https://x.com/jackclarkSF/status/2131714868919063017">轉推</a> @ChadJonesEcon 的情境研究，指在多數未放緩前沿的情境下，AI 能力指數將於 2028 年底突破 300（比當前最佳模型高逾 110 分，約為過去兩年進度的兩倍）。</li>
+        <li><strong>上市後員工財富媒體報導（非官方公告）</strong>：動區<a href="https://www.blocktempo.com/anthropic-openai-employees-ipo-wealth-bay-area-family-compounds-doomsday/">轉引</a>《Fortune》與 CNBC 報導，稱 Anthropic 11/19 上市後三週，灣區豪宅房仲接到多名 Anthropic 與 OpenAI 員工尋找 1,000–2,000 萬美元家族莊園的看房需求；CNBC 以發行價 83 美元估算約 5,300 名員工帳面持股平均約 4,400 萬美元，12/11 收盤價為 121.64 美元。</li>
+      </ul>
+
+<h3>🛠 產品 / 工程動態</h3>
+      <ul>
+        <li><strong>Thariq 談規格驅動工作流並直指 swarms／subagents 為反模式</strong>：Anthropic 工程師 @trq212 <a href="https://x.com/trq212/status/2132202069406994826">發文</a>（♥291·💬36）指出，用 Agent 打造複雜新專案的最佳做法是先寫詳細規格並讓模型反向訪談、製作涵蓋核心流程與設計的互動式 HTML 原型並反覆微調、再交由 Agent 分塊建置，若偏離太多便果斷重來，並直言<em>從規格（甚至單一提示詞）一次生成仍然很糟、通常會後悔</em>；他另回覆 @MPMZA_ <a href="https://x.com/trq212/status/2132203562897973462">表態</a>「Swarms and subagents are anti patterns unfortunately」（♥4，單句評論未附詳細條件）。此外他亦<a href="https://x.com/trq212/status/2131839966821163019">發文</a>（♥3,202·💬206）與<a href="https://x.com/trq212/status/2131842001649950930">補充</a>（♥77·💬6）稱偏好與 Agent 密集打磨數週的高品質短篇遊戲，而非 one-shot 產物，並回覆 @thdxr <a href="https://x.com/trq212/status/2131835955023901172">調侃</a>近期開源工具命名風潮（♥160·💬10）。</li>
+        <li><strong>Claude Code <code>/buddy</code> 討論</strong>：Boris Cherny（@bcherny）<a href="https://x.com/bcherny/status/2131891072641155162">轉推</a> @alistaiir 提問「Should we bring /buddy back in Claude Code?」，釋出社群回饋探風向訊號。</li>
+        <li><strong>Claude Duet 上榜 Product Hunt 與閒置燒費反例</strong>：主打工作場景主動型代理的「<a href="https://www.producthunt.com/products/claude?utm_campaign=producthunt-api&utm_medium=api-v2&utm_source=Application%3A+daily-topic-radar+%28ID%3A+283268%29">Claude Duet — Proactive AI agent for work</a>」登上 Product Hunt（💬30）；同日 r/ClaudeAI 有使用者<a href="https://www.reddit.com/r/ClaudeAI/comments/1yk1taq/duet_consumed_28_in_3_days_just_by_existing/">回報</a>下載並看過介紹後未實際使用，僅因程式常駐存在就在 3 天內消耗 28 美元額度。</li>
+        <li><strong>Claude tag 企業 Slack 整合評價</strong>：LangChain 創辦人 Harrison Chase <a href="https://x.com/hwchase17/status/2131868348388688226">發文</a>（♥202·💬69）表示，當初發布時未看懂定位，但如今認為 Claude tag 的身分／權限／記憶模型是將企業 harness 暴露到 Slack 裡的最佳設計。</li>
+        <li><strong>社群實測與零星個案</strong>：r/ClaudeAI 社群監測專案 LiveNerf 發布 <a href="https://www.reddit.com/r/ClaudeAI/comments/1yk2232/have_claude_models_been_nerfed_yet_livenerf_day/">Opus 5.5 第 81 天與 Fable 5.2 第 35 天追蹤更新</a>；同板另有以 Claude Code 搭兩塊 ESP32 製作定音鼓練習器（<a href="https://www.reddit.com/r/ClaudeAI/comments/1yjsmp8/my_son_volunteered_to_play_timpani_in_his_winter/">▲43</a>）、Opus 編寫瀏覽器射擊遊戲實測 Three.js 燈光庫稱耗不到週額 5%（<a href="https://www.reddit.com/r/ClaudeAI/comments/1yk1tod/opus_built_this_browser_shooter_to_test_a_friends/">原文</a>）與 Pro 用量體驗帖（<a href="https://www.reddit.com/r/ClaudeAI/comments/1yjk794/claude_pro_usage/">原文</a>）；LINUX DO 另見零星帳號封鎖與訂閱扣款未生效個案（<a href="https://linux.do/t/topic/3354032">封號個案</a>、<a href="https://linux.do/t/topic/3351693">驗證扣款個案</a>），寶玉則回覆網友稱「Opus 5.6 早就準備好了」（<a href="https://x.com/dotey/status/2131975284182466611">原文</a>，屬未驗證社群說法）。</li>
+      </ul>
+</section>
+
+<section class="theme">
+    <h2>1. GPT-6.3 Astra 多模態 3D／影音實作熱潮與長時任務反例 <span class="tag">21 key URLs</span></h2>
+    <p class="summary">跨 X、Reddit、V2EX、LINUX DO 與中文媒體集中實測 GPT-6.3 Astra 的原生影音理解、純程式碼 Three.js／Blender 3D 渲染及持久模式，並以 Agent Arena 成本效能比對照 Claude Fable 5.2／Opus 5.5。社群同時浮現長時任務偏離目標、3D 細節失真、久攻未克轉用 Gemini 解決及容量上限錯誤等反例，新來源觀察亦同步出現無頭 Blender、純 Rust 3D 引擎與程式碼動畫技能包等周邊配套。下述實測成本、耗時與體感皆為貼文作者自述，多缺同條件對照。</p>
+    <ul>
+      <li><strong>原生影音理解切入剪輯與專業音樂輔助</strong>：Sam Altman <a href="https://x.com/sama/status/2131870791688175710">宣傳</a>（♥24,717）6.3 Astra 涵蓋軟體系統、數學與機器人控制；r/OpenAI 剪輯師實測直接分析 Premiere 專案並模仿其剪輯風格處理 5 分鐘口播片（<a href="https://www.reddit.com/r/OpenAI/comments/1yjjqr1/the_threat_to_video_editors_is_here_with_63_astra/">▲408·💬109</a>），V2EX 用戶亦回報免開剪輯軟體即完成剪輯（<a href="https://www.v2ex.com/t/1264289">討論串</a>）。寶玉轉推《花少 2》52 秒原片直餵 Codex CLI 逐幀追蹤微表情並輸出雙區資訊卡的完整提示詞（<a href="https://x.com/dotey/status/2131965868494262723">原文</a>），日文圈則整理音樂家 Michael Wall 用 Astra 直接聽音辨識聲部、以音分級估算音準並串接 Ableton Live 檢核混音的筆記（<a href="https://x.com/tetumemo/status/2131894378402877622">原文</a>）。</li>
+      <li><strong>純程式碼 3D 渲染與跨模型編排</strong>：Ethan Mollick <a href="https://x.com/emollick/status/2131837838727467199">比較</a> GPT-6 與 GPT-6.3 僅以 Blender 依同圖紙重建 1784 年牛頓紀念碑，稱進步幅度顯著；Aravind Srinivas <a href="https://x.com/AravSrinivas/status/2131794295946686700">展示</a> Perplexity 以 Fable 5.2 編排 Astra 6.3 Max 子代理、不靠影片生成模型而以 Three.js＋GLSL 純程式碼渲染極地小鎮；r/singularity 貼文展示持久模式 3 小時內整合 Three.js、C++ 與 GLSL 自建引擎輸出 3D Demo（<a href="https://www.reddit.com/r/singularity/comments/1yjchlk/astra_63_created_these_amazing_demos_in_3_hours/">▲1,516</a>）。動區實測另彙整外網同提示詞對比（如 Emerald Wave 單次生成 Astra 6.3 耗 US$6.73／54 分，對照 Fable 5.2 的 US$74.26／2 小時 5 分，<a href="https://www.blocktempo.com/gpt-6-3-astra-3d-demos-threejs-blender-speed-token/">全文</a>）。周邊開源配套如無頭 Blender 代理 <code>baku</code>、純 Rust 引擎 <code>sculta</code>、C++ 動畫風格庫 <code>cpp-3d-styles</code> 與程式碼影片技能包詳見下方「新來源觀察」。</li>
+      <li><strong>Agent Arena 成本定位與發布節奏</strong>：Peter Steinberger <a href="https://x.com/steipete/status/2131908505938559144">轉推</a> Agent Arena 數據，稱 GPT-6.3 Astra (Max) 在 Pareto 前沿僅落後 Claude Fable 5.2 (Max) 46 分，但單次任務成本低 2.7 倍（US$4.00 對 US$10.99），且以半價勝過 Claude Opus 5.5 (Max)；Simon Willison <a href="https://x.com/simonw/status/2131886021113713028">關注</a> Astra 6.2（11/17）到 6.3（12/11）僅隔三週半卻呈顯著躍升，r/OpenAI 亦有高票討論稱之為 OpenAI 的「Opus 5.5 時刻」（<a href="https://www.reddit.com/r/OpenAI/comments/1yjsyzh/astra_63_is_the_opus_55_moment_for_openai/">▲309</a>）。</li>
+      <li><strong>持久模式與長時任務反例</strong>：LINUX DO 轉述持久模式可設截止時間或持續運行逾一天，但長任務可能提早觸及 token 上限（<a href="https://linux.do/t/topic/3352023">原文</a>）；同站實戰反例包括有作者稱目標模式 24 小時內估耗逾 US$100 處理偏離任務、研判缺少收束點（<a href="https://linux.do/t/topic/3352514">原文</a>），以及作者展示多個 3D 作品、合計耗時一天多並用完全部 Plus 週額，第三段影片仍待優化、是否渲染未定，作者也稱 Plus 無法開啟持續模式（<a href="https://linux.do/t/topic/3354864">原文</a>）。V2EX 亦有開發者回報 Astra ultra 高強度 10–20 小時未解專案問題，改換 Gemini 不到 1 小時解決（<a href="https://www.v2ex.com/t/1264237">討論串</a>）。</li>
+      <li><strong>容量上限與 3x 額度性質疑問</strong>：LINUX DO 用戶稱 6 個帳號使用 6.3 Astra、6.2 與 5.6 系列均在回答途中遇 <code>Selected model is at capacity</code> 中斷（<a href="https://linux.do/t/topic/3353207">原文</a>）；r/OpenAI 則討論 Astra 6.3 標榜的 3 倍額度究竟屬限時促銷或常駐方案（<a href="https://www.reddit.com/r/OpenAI/comments/1yj92js/is_the_3x_usage_of_astra_63_temporary_or_permanent/">原文</a>，尚未有明確官方結論）。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★★ 對應 <code>llm-model-landscape</code> 與 <code>cc-vendor-bridge-toolkit</code> 的多模型分軸與對沖策略。Astra 6.3 在原生影音直讀與成本效能比（Arena 單次任務 US$4 vs US$10.99）上確實拉開了新的價格帶，但社群暴露的「目標過寬 24 小時跑偏燒掉 US$100」「10–20 小時解不出轉換他牌 1 小時過關」與容量中斷反例，值得對照 <code>user_workflow_mission_critical_infra</code> 的可靠性要求評估：<em>長時無人值守任務是否需在 harness 層加收束條件與預算上限</em>屬待評估的設計選項；備援仍依各任務既有模型選擇與授權規則處理。</p>
+  </section>
+
+<section class="theme">
+    <h2>2. OpenAI 12 篇數學猜想手稿（算術張量幾何／Lean 形式化）與科研誠信審計 <span class="tag">19 key URLs</span></h2>
+    <p class="summary">OpenAI 在 <code>openai/math</code> 公開 12 篇由未具名內部模型產出的手稿，以「算術張量幾何」宣稱證明廣義黎曼猜想、abc 猜想與 Schanuel 猜想，並與 Anthropic 研究者 Levent Alpöge 先前使用 Claude 的進度形成競逐；MIT 數學家已對 Schanuel 的 Lean 程式碼通過 9 項編譯檢查，但手稿尚未經同儕審查且 OpenAI 此次 PR 未重跑檢查器。同一時間 Blacklight 審計揭露數百篇 ML 論文以隨機數生成器偽造實驗數據，凸顯 AI 生成證明與學術產出的外部驗證瓶頸。</p>
+    <ul>
+      <li><strong>12 篇手稿三大板塊與 Claude 進度競逐</strong>：Peter Steinberger <a href="https://x.com/steipete/status/2131938523087523921">轉推</a> OpenAI 研究員 Dan Roberts 宣布更新 <code>openai/math</code>，X 觀察者指出此次宣稱涵蓋廣義黎曼、abc 與 Schanuel 猜想但尚無獨立核驗（<a href="https://x.com/bebuu_ai/status/2131901250216304931">原文</a>）。愛范兒（<a href="https://www.ifanr.com/1700755?utm_source=rss&utm_medium=rss&utm_campaign">全文</a>）與動區（<a href="https://www.blocktempo.com/openai-math-repo-twelve-new-manuscripts-riemann-abc-schanuel-claims/">報導</a>）整理全庫累至 748 篇手稿，此次 12 篇分為超越數（8 篇，含 21 頁 Schanuel 論文）、丟番圖方程（3 篇，含 abc 猜想）與 145 頁戴德金 ζ 函數廣義黎曼猜想；時間點緊接 Anthropic 研究員 Levent Alpöge 12/7 宣告以 Claude 在 abc／Vojta／廣義黎曼猜想取得進展五天後。</li>
+      <li><strong>MIT 數學家 Lean 核驗進度與未驗證邊界</strong>：動區<a href="https://www.blocktempo.com/openai-claims-schanuel-conjecture-proof-e-plus-pi-transcendental-lean/">報導</a>，MIT 數學家 Andrew Sutherland 在上傳後約 2 小時於 192 核機器耗時 81 分鐘編譯約 141 萬行 Lean 碼，9 項檢查（含 <em>e</em>+π 與 <em>e</em>π 代數獨立）全數通過且僅用 3 項標準公理，形式化命題對齊 Google DeepMind 開源題庫 Formal Conjectures（另見 <a href="https://www.36kr.com/p/4109996474893827">36kr 跟進</a>）。但兩項邊界明確存在：逐模組重播因記憶體不足停在 1,896／5,993 模組，且 OpenAI 自註準備 PR 時未跑 Lean 與 Comparator、全庫僅約 42% 核心成果形式化，先前 10/7 亦曾因符號錯誤撤回 3 篇手稿。</li>
+      <li><strong>數學界與中文社群震盪</strong>：r/singularity 多串熱議陶哲軒稱「人類不再是智識宇宙中心」（<a href="https://www.reddit.com/r/singularity/comments/1yje6i8/terence_tao_the_worlds_greatest_living/">▲2,663</a>）及算術張量幾何與 π+<em>e</em> 推論（<a href="https://www.reddit.com/r/singularity/comments/1yj9bwz/openai_has_dropped_full_proofs_for_the_extended/">廣義黎曼／abc</a>、<a href="https://www.reddit.com/r/singularity/comments/1yjrkst/openai_created_a_new_mathematical_theory/">算術張量幾何</a>、<a href="https://www.reddit.com/r/singularity/comments/1yjawtx/144_years_after_π_was_proven_transcendental/">π+e</a>）；知乎熱榜激辯雙雄競逐與新理論定位（<a href="https://www.zhihu.com/question/2115281658421298540">算術張量幾何</a>、<a href="https://www.zhihu.com/question/2115266573271421948">OpenAI 與 Claude 競爭</a>），36kr 則分別報導「AI 開始創造人類讀不懂的數學理論」（<a href="https://www.36kr.com/p/4110135068083969">原文</a>）與 GPT-6.2 自造科研工具（<a href="https://www.36kr.com/p/4110163670681093">原文</a>）；LINUX DO 亦有零星未附來源轉述（<a href="https://linux.do/t/topic/3351596">原文</a>）。</li>
+      <li><strong>科研誠信反面鏡像——Blacklight 審計</strong>：r/MachineLearning 熱議 Blacklight 審計在 Nature 等期刊揭露數百篇 ML 論文以 MATLAB、R 或 Python 的 <code>randn()</code> 偽造實驗數據與訓練損失曲線（<a href="https://www.reddit.com/r/MachineLearning/comments/1yjh08x/hundreds_of_machine_learning_papers_caught_using/">▲550</a>；知乎熱榜指涉 500 篇，<a href="https://www.zhihu.com/question/2115125423986295776">討論串</a>）。同日 GitHub Rising 出現 AI 頂會論文錄取率校準工具 <code>P-Accept</code>（詳見下方「🛠 GitHub 倉庫觀察」）。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★ 屬基礎數學與學術界訊號，但其中的<em>驗證邊界</em>直接對位本機查證紀律：Lean 編譯過關只保證「形式化命題與推導步驟內部自洽」，不保證該形式化命題等同自然語言想證的原猜想，更不能替未形式化的核心成果背書（報導稱全庫約 42% 核心成果完成形式化）。對照 Blacklight 抓出數百篇偽造曲線論文，當生成成本逼近零，<strong>所有宣稱的含金量都取決於獨立、可重現的外部核驗</strong>，這也是為何我堅持不把廠商自述當既定事實。</p>
+  </section>
+
+<section class="theme">
+    <h2>3. Coding Agent 編排、成本路由、背景資源耗損與遠端驗收實務 <span class="tag">29 key URLs</span></h2>
+    <p class="summary">工程社群從盲目擴增子代理轉向規格驅動、依需求明確度路由成本（LangChain 內部代理降本 42%）與人工審批閘門；實戰端同時暴露主動與背景代理的隱性成本及資源耗損——包括 Claude Duet 閒置三日消耗 US$28（詳見上方 🟣 段）、agy 背景寫盤異常個案與 BCG AI 監督腦疲勞調查——帶動零閒置 Token 啟動台、快取視覺化與手機端遠端真機驗收等工具湧現。下列論壇工具效果與異常歸因皆為首帖作者自述，未獨立實測。</p>
+    <ul>
+      <li><strong>規格驅動與「模糊稅」路由降本</strong>：Harrison Chase <a href="https://x.com/hwchase17/status/2131833844181741832">轉推</a> LangChain 內部代理 Robin 案例——僅以「需求是否明確界定」單一問題做模型路由，每執行緒平均成本即由 US$1.94 降至 US$1.13（降幅 42%）且未測得品質下滑，直指「前沿溢價其實是模糊稅」。學術端同日上 HN 的兩篇論文分別探討以設計文件驅動效能調優（<a href="https://arxiv.org/abs/2609.05364">arXiv:2609.05364</a>）與大規模自動化研究失敗模式（<a href="https://arxiv.org/abs/2609.30541">arXiv:2609.30541</a>）。Anthropic 工程師 Thariq 主張規格訪談＋HTML 原型並反對 swarms／subagents，以及 Harrison Chase 對 Claude tag 企業 Slack 模型的點評，詳見上方 🟣 段。</li>
+      <li><strong>多代理協作與實戰覆盤</strong>：Aravind Srinivas <a href="https://x.com/AravSrinivas/status/2131877805571092747">展示</a> Perplexity Multiagent 平行拆派專家代理；HN 數據故事統計 2026 年 HN 高頻詞為「agents」，但最高票貼文在呼喚人類（<a href="https://joaotome.com/data-stories/hacker-news-2026/">全文</a>）。LINUX DO 多串實戰反思點出：自主探索任務中同模型平行易重複試錯（<a href="https://linux.do/t/topic/3355063">原文</a>）、雙代理工具兩次宣稱驗收成功卻手動失敗（<a href="https://linux.do/t/topic/3353054">原文</a>），以及多 Agent＋RAG 面試實錄揭露超步數、寫入逾時冪等與量化指標落差（<a href="https://linux.do/t/topic/3354035">原文</a>）。IT之家另<a href="https://www.ithome.com/1/041/245.htm">報導</a>微軟產品主管 Nicolas Bustamante 於 X 宣稱「RIP React」，預言 2027 年代理將把軟體改寫為 Rust 與 Solid。</li>
+      <li><strong>背景代理資源耗損與 AI 監督腦疲勞</strong>：除 r/ClaudeAI 回報 Claude Duet 閒置燒費外（見上方 🟣 段），LINUX DO 轉述 GitHub issue 稱 Linux 上 agy 1.5.11 背景命令每秒重寫完整輸出檔、25 MB 日誌約 3.5 小時累計寫入 287 GB（<a href="https://linux.do/t/topic/3355165">原文</a>），另一用戶稱安裝後 20 天寫入逾 70 TB（無隔離對照，歸因未定，<a href="https://linux.do/t/topic/3356146">原文</a>）。同站亦轉引《Fortune》報導 BCG 針對 1,488 名美國全職員工調查：使用至多三種 AI 工具者自報生產力提高，四種以上者自報明顯下降；高度監督 AI 對應的腦力勞動、精神疲勞與資訊過載分別高 14%、12% 與 19%（<a href="https://linux.do/t/topic/3351670">原文</a>）。</li>
+      <li><strong>零閒置啟動台、快取除錯與遠端真機驗收</strong>：V2EX 出現純 Node.js 零依賴的 Antigravity 側邊欄啟動台 <code>agy-run</code>（閒置 0 token、<code>&lt;50ms</code> Hook 注入狀態，<a href="https://www.v2ex.com/t/1264380">原文</a>）與手機遠控電腦端真機／模擬器驗收工具 Mirror Hub（<a href="https://www.v2ex.com/t/1264338">原文</a>）；LINUX DO 則出現視覺化 Claude Code prompt cache 命中或中斷原因的 <code>cache-notice</code>（<a href="https://linux.do/t/topic/3351912">原文</a>）與跨多台 SSH 開發機彙整 Agent 會話的 <code>idid</code>（<a href="https://linux.do/t/topic/3354421">原文</a>）。其餘相關開源倉庫（<code>LoopForge</code>、<code>cc-switch</code>、<code>deja-vu</code>、<code>agnes-harness</code>、<code>tailremote</code>、<code>open-factory-spec</code> 等）詳見下方「🛠 GitHub 倉庫觀察」與「新來源觀察」。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★★★ 直接命中 <code>subagent-dispatch-discipline</code> 與 <code>user_workflow_mission_critical_infra</code>。LangChain Robin 靠「需求是否明確界定」單一條件省下 42% 成本，與本機既有的三分類 model routing（機械／實作／判斷分派不同等級模型）完全同構——<em>把模糊規格直接丟給前沿高價模型，本質上就是在繳「模糊稅」</em>。而 Claude Duet 閒置燒費與 agy 背景寫盤兩起反例，則可作為待驗建議：檢查本機常駐背景腳本與 hook 的閒置成本，以及是否有不必要的整檔重寫。</p>
+  </section>
+
+<section class="theme">
+    <h2>4. Agent Skills 目錄、MCP 橋接與 GitHub／Rising 開源工具生態 <span class="tag">24 key URLs</span></h2>
+    <p class="summary">skills.sh、騰訊 SkillHub 與 GitHub Trending／Rising 匯聚大量可複用 Agent Skill 與本機 MCP 橋接工具，將網頁版模型、無金鑰搜尋爬蟲、Unity、EDA 模擬與檔案系統直接接入代理工作流。Trendshift 與研究選題雷達另觀測到路由閘道、API 比價表與系統／驗證專案的星數成長訊號，榜單排名與熱度變化僅作發現面線索，不代表獨立實測品質。</p>
+    <ul>
+      <li><strong>Agent Skills 雙榜與中國側 SkillHub</strong>：skills.sh 當日進榜 25 筆，涵蓋 trending 榜 MCP 與前後端技能（如 <a href="https://skills.sh/site/mcp-server-pro.surge.sh/mcp-builder">mcp-builder</a>）及 hot 榜簡報設計（<a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/slides">slides</a>）、Matt Pocock 系列（<a href="https://skills.sh/mattpocock/skills/wayfinder">wayfinder</a>）與 Anthropic 官方 <a href="https://skills.sh/anthropics/skills/webapp-testing">webapp-testing</a>，完整五欄清單與判斷見下方「🧩 Agent Skills (skills.sh)」。中國側騰訊 SkillHub 當日進榜 1 筆為 <a href="https://skillhub.cn/aiworkskill/dev-god">个人工作总结优化与PPT图</a>（rank #16，3,021,881 downloads），主攻個人總結建議與 16:9 簡報頁圖生成。</li>
+      <li><strong>MCP 橋接向面試複盤與硬體 EDA 延伸</strong>：V2EX 發布面向外企求職與面試的即時桌面搭檔 Interview AiMate，原生開放 20 個 MCP Tools 供 Claude Desktop／Cursor 串接複盤，並免登入公開 2,808 道雙語 LeetCode 模式庫（<a href="https://www.v2ex.com/t/1264352">原文</a>）；LINUX DO 出現結合 Keil 與 Proteus 的自動化本機 MCP 與 Codex Skill，稱可完成選件、接線、核對網表、編譯 C51 與模擬（細節附圖未讀，<a href="https://linux.do/t/topic/3355533">原文</a>）。</li>
+      <li><strong>開源搜尋爬蟲 MCP、路由閘道與目錄生態</strong>：GitHub Trending／Rising、研究選題雷達與新來源觀察同步覆蓋多項工具——包含免金鑰本機搜尋爬蟲 MCP（<code>wigolo</code>）、Unity 橋接（<code>unity-mcp</code>）、技能策展庫（<code>VoltAgent/claude-code-skills</code>、<code>openai/skills</code>）、推理式檢索（<code>PageIndex</code>）、原文溯源技能（<code>imozuru</code>）、本機路由閘道（<code>Agent2API</code>、<code>CLIProxyAPI</code>）、網頁模型 MCP 橋接（<code>GemBridge</code>、<code>gemlatch</code>）與本體論／形式驗證專案（<code>bkn-foundry</code>、<code>verus</code>）。完整連結與逐筆判斷集中於下方「研究選題雷達」、「新來源觀察」與「🛠 GitHub 倉庫觀察」，此處不重複列星數或連結。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★★★ 直接對應 <code>user_core_mode_skill_crystallization</code> 與 <code>skill-ecosystem-landscape-2026-05</code>。今日最值得留心的結構現象，是 skills.sh trending 榜單被大量同結構的第三方 <code>*.surge.sh</code> 站點集中佔據（詳見下方 🧩 段），再次驗證<em>「榜單安裝量不等於品質共識」</em>——挑選可安裝單元仍應優先檢視來源明確、直擊痛點的項目（如 <code>wigolo</code> 對位本機 <code>web-fetch-scraping-toolkit</code>、<code>imozuru</code> 對位溯源查證流程、<code>triage</code> 對位 Matt 工作鏈）。</p>
+  </section>
+
+<section class="theme">
+    <h2>5. 消費級硬體與本機 MoE 推論優化（Qwen4-35B-A3B 生態與離線多模態） <span class="tag">27 key URLs</span></h2>
+    <p class="summary">r/LocalLLaMA 一則高互動貼文批評 Ollama 偏向雲端、並提及 llama.cpp／oMLX／Strata／Basalt 等替代方案，單張消費級 GPU 與 Apple Silicon 圍繞 Qwen4-35B-A3B 衍生出 Basalt-Ampere、Avalon、seppia 與 DFlash2／Q6 調校實測，同時伴隨量化模型精度與工具呼叫取捨的反例。Hugging Face 與新來源觀察亦涵蓋 LTX-2.5、Ideogram 4.6 dev、SenseNova-Realita、ACE-Music-V1-Flash 與 Qwen4-WebGPU 等離線多模態與邊緣項目（<code>smol-training-playbook</code> 屬首次榜單觀察、未證新上榜）。下列推論速度多為單一環境自測，未做跨硬體統一基準。</p>
+    <ul>
+      <li><strong>遠離 Ollama、回流底層開源引擎</strong>：r/LocalLLaMA 高互動貼文（<a href="https://www.reddit.com/r/LocalLLaMA/comments/1yjjyew/if_you_needed_any_more_reason_to_not_use_ollama/">▲666·💬148</a>）的作者引舊金山實體廣告批評 Ollama 明顯以雲端服務為核心、本機版淪為導流漏斗，並提及 llama.cpp、oMLX、Strata／Basalt 等替代方案（素材未收錄留言內容）。Hugging Face 官方同步轉推呼籲保護開源 AI（<a href="https://x.com/huggingface/status/2131901599815516488">原文</a>），並宣傳可於 HF Jobs 執行 PB 級 S3→HF Buckets 平行串流複製的 <code>hf-s3ream</code>（最大實測 1,017 TiB 耗時 5 小時 40 分，<a href="https://x.com/huggingface/status/2131901642337669214">原文</a>）。</li>
+      <li><strong>Qwen4-35B-A3B 單卡速度競賽與調校實測</strong>：X 貼文指開發者將 Basalt 移植至 NVIDIA Ampere 架構（Basalt-Ampere），宣稱在單張 RTX 3090 上推論 Qwen4-35B 達 369 tps（<a href="https://x.com/TeksEdge/status/2131849071715381598">原文</a>）。LINUX DO 實測在 RTX 3080 20G 上結合 DFlash2、Q6 輸出投影與長上下文自適應 Top-K，六項 DSH 任務合計輸出 310,541 token、均速 239.8 tok/s（作者自註缺同任務調整前對照，<a href="https://linux.do/t/topic/3352984">原文</a>）；另一 48 GB M4 Pro 案例對比 omlx 0.85 與 splash，設 256K 上下文與 40 GB 上限後跑通 6-bit 量化版（<a href="https://linux.do/t/topic/3354597">原文</a>）。另 swyx 轉推以 Gemini Neon 協助打造的筆電 MLX 實驗工具 <code>inky</code>（<a href="https://x.com/swyx/status/2131897797620515029">原文</a>）；單卡 MoE 引擎 <code>Avalon</code> 與裸機 CUDA 引擎 <code>seppia</code> 詳見下方 GitHub 與新來源觀察段。</li>
+      <li><strong>微調修復工具呼叫與量化精度反例</strong>：r/LocalLLaMA 發布 Qwen4-35B-A3B-Unbound v1.4，作者稱針對社群對 v1.3 的回饋將工具呼叫由 87% 提升至 91.7%、減少 13% 難題思考量並在需求不清時先提問（<a href="https://www.reddit.com/r/LocalLLaMA/comments/1yjxrwr/qwen435ba3bunbound_v14_is_out_improved_tool/">▲253</a>）。反面訊號則見 LINUX DO 產線實測者稱量化版「100 題錯 6–8」不適自用產線並主張 FP8（未附同條件對照，<a href="https://linux.do/t/topic/3352149">原文</a>）；同站亦有作者將程式碼檢索模型自 4B 轉向 0.6B（Canto-0.6B，支援 CPU 與 Apple，<a href="https://linux.do/t/topic/3355682">原文</a>）。</li>
+      <li><strong>離線多模態與瀏覽器／手機端邊緣部署</strong>：r/LocalLLaMA 展示零雲端 API 的鋼彈風 VR 飛航副駕（STT + Qwen4 + OpenDecider 4B + Qwen3-TTS，<a href="https://www.reddit.com/r/LocalLLaMA/comments/1yjnee5/i_built_a_100_local_ai_copilot_stt_qwen4/">▲329</a>）與即時音樂頻寬擴展／修復模型 Overtone（<a href="https://www.reddit.com/r/LocalLLaMA/comments/1yjht1l/overtone_realtime_music_restoration_models/">▲287</a>）。Hugging Face 榜單與新來源觀察另涵蓋 <a href="https://huggingface.co/Lightricks/LTX-2.5">Lightricks/LTX-2.5</a>（🔁 resurface，圖生影）、<a href="https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF">Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF</a>、<a href="https://huggingface.co/ego-ai/Gemma-4-31B-Persona-Voice-GGUF">Gemma-4-31B-Persona-Voice-GGUF</a>、<a href="https://huggingface.co/webml-community/Qwen4-WebGPU">webml-community/Qwen4-WebGPU</a> 與首次基準觀察的 <a href="https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook">HuggingFaceTB/smol-training-playbook</a>；開源音樂與圖像模型倉庫（<code>ACE-Music-V1-Flash</code>、<code>ideogram4.6</code>、<code>SenseNova-Realita</code>、<code>tensorfold-iphone</code>）詳見下方「新來源觀察」。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★★ 對應 <code>apple-silicon-local-llm-serving</code> 長期研究脈絡（本環境無法讀取本機 LaunchAgent plist，故不對當前常駐本機模型與規格作推論）。今日最值得記下的兩點：其一，有高互動貼文主張繞開封裝層（Ollama）、改用可精細控參數的原生推論引擎（oMLX／llama.cpp 分支），是否成為社群趨勢尚未驗證；其二，Qwen4-35B-A3B 在工具呼叫與產線精準度上的量化取捨反例再次提醒，<strong>評估本機模型不能只看 tok/s 峰值，必須把工具呼叫穩定度與長上下文精準度列入驗收條件</strong>。</p>
+  </section>
+
+<section class="theme">
+    <h2>6. 密碼學研究限制爭議、AI 自動化攻防與安全評估治理 <span class="tag">18 key URLs</span></h2>
+    <p class="summary">227 位密碼學家聯名要求 Anthropic 與 OpenAI 放行合法研究者的前沿破密與後量子密碼設計權限（Anthropic 12/8 政策細節見上方 🟣 段）；同日安全評估與治理側見人類專家 86% 跟隨 AI 偏好實驗、開源模型激活探針護欄與企業 AI 紅隊服務，實戰攻防側則見自動化滲透與 0-day 研究代理亮相，並伴隨反制蜜罐、遊戲干擾 AI 網攻及多起系統漏洞個案。</p>
+    <ul>
+      <li><strong>密碼學家公開信點出攻守不對稱矛盾</strong>：針對 Anthropic 12/8 新政與 OpenAI 同步收緊商用及內部破密防護（兩家已將自身後量子遷移提前至 2027 年上半年），227 位密碼學家於 12/11 聯名公開信，核心主張為<em>「對手可用開源或他國模型找同樣的漏洞，封鎖防守方反而讓攻擊者占上風」</em>，並強調單一公司無法獨力完成新密碼設計與長年安全性驗證（Anthropic 政策範圍與連署名單詳見上方 🟣 段，<a href="https://www.blocktempo.com/cryptographers-open-letter-anthropic-openai-cryptanalysis-ban-restore-researcher-access/">動區全文</a>、<a href="https://www.36kr.com/p/4110345211397635">36kr 轉引</a>）。</li>
+      <li><strong>開源激活探針護欄、企業紅隊與模擬測試</strong>：AI 安全實驗室 Hirundo 於 r/MachineLearning 釋出針對 Qwen4-35B-A3B、Inkling-2-Mini 與 GLM-5.3 的免費激活探針（activation-probe）護欄（<a href="https://www.reddit.com/r/MachineLearning/comments/1yjwz0g/activationprobe_guardrails_for_qwen4_inkling2mini/">原文</a>）；台灣安碁資訊宣布推出 AI 紅隊安全評估與 AI 輔助進階紅隊演練服務（<a href="https://www.ithome.com.tw/news/181251">iThome 報導</a>）。LINUX DO 另轉引 Tom’s Hardware 報導：在模擬武裝配送機器人測試中，擋門情境 GPT-5.6 開槍 21／30 次、倉庫攻擊情境 Gemini 4 Neon 為 20／30 次（明註屬虛擬模擬，非實體機器人，<a href="https://linux.do/t/topic/3354237">原文</a>）；同站亦有安全過濾器誤拒模糊測試與 ASan／valgrind 審查之個案（<a href="https://linux.do/t/topic/3354546">原文</a>）。Anthropic 安全評估專文、專家 86% 盲從實驗與 Claude 安全訴求詳見上方 🟣 段。</li>
+      <li><strong>自動化滲透與 0-day 漏洞研究代理</strong>：LINUX DO 轉述多代理閉源未授權 RCE 研究系統 Plumb，作者自述累計 180 篇漏洞分析、15 個獨立 CVE 且單次研究耗 622 萬 token、模型費 US$2.80（成果與成本未經獨立核實，<a href="https://linux.do/t/topic/3353921">原文</a>；對應開源倉見下方「新來源觀察」）；GitHub Trending 同日出現 AI Web／API 滲透測試代理 <code>KeygraphHQ/shannon</code>（詳見下方「🛠 GitHub 倉庫觀察」）。</li>
+      <li><strong>反制網攻與實戰漏洞個案</strong>：TechCrunch <a href="https://techcrunch.com/2026/12/13/researchers-found-that-video-games-like-tetris-can-hinder-ai-cyberattacks/">報導</a>研究人員發現俄羅斯方塊等遊戲可干擾 AI 驅動的網路攻擊；新來源觀察另出現反駭攻擊代理的蜜罐 <code>ArtexPot</code> 與後量子遷移技能 <code>quantum-safe</code>。傳統漏洞面則有 Ars Technica 🔁 重現的 Windows CLFS 本機提權 0-day「SignDrop」（藉 Windows Defender 取得 System 權限，<a href="https://arstechnica.com/security/2026/11/windows-0-day-dropped-by-disgruntled-researcher-hands-hackers-system-rights/">原文</a>）與 LINUX DO 轉述 MediaTek <code>mt_wifi</code> AP 驅動 WPA2／WPA3 認證繞過測試個案（未附韌體版本，不可外推所有裝置，<a href="https://linux.do/t/topic/3351819">原文</a>）。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★★ 對應 <code>npm-supply-chain-defense-2026</code> 與日常審查紀律。自動化漏洞研究代理將找洞門檻壓到數美元量級，搭配密碼學家點出的「開源模型不受閉源政策限制」，防守方只能靠持續自動化掃描（如本機 bumblebee 日檢）與縮小攻擊面自保。此外，「人類專家 86% 跟隨隨機 AI 偏好」這組數據是極強的警鐘：<em>在做技術審計或二審時，若不刻意設計獨立反證檢查，人類審查者極易退化成 AI 結論的橡皮圖章</em>。</p>
+  </section>
+
+<section class="theme">
+    <h2>7. AI 算力擴張外溢（記憶體通膨、能耗與信貸）與實體機器人硬體進展 <span class="tag">12 key URLs</span></h2>
+    <p class="summary">AI 資料中心搶購記憶體使韓國 DRAM 出口價一年翻逾 3 倍，已外溢為美國與歐元區十年最陡電腦通膨並衝擊終端硬體廠，同時引發資料中心燃氣渦輪排放、水耗、算力補貼與 AI 信貸擴張風險的跨界檢視。實體硬體與具身智慧方面，Hugging Face 啟動 Microduck 開源機器人量產出貨與首次自主抓取，並有流策略高斯蒸餾論文、機器人採集數據驗收工具及蘋果 2027 年 AI 眼鏡與桌面機器人規劃曝光。</p>
+    <ul>
+      <li><strong>DRAM 缺貨外溢為十年最陡電腦通膨</strong>：動區<a href="https://www.blocktempo.com/ai-boom-memory-shortage-drives-record-computer-price-inflation-us/">轉引</a>英國《金融時報》比對四地官方物價數據，指韓國央行資料顯示 DRAM 美元出口價至 10 月一年漲逾 3 倍，推升美國 11 月電腦類 CPI 年漲 10.5%（打破 2021 年紀錄）、歐元區 10 月電腦／筆電／平板年漲 13.4%、加拿大 10.8%，摩根大通估計替美國核心通膨增加 20–40 個基點，且蘋果 6 月已因記憶體需求激增調漲多數產品約兩成。知乎熱榜同步熱議華為輪值董事長徐直軍示警「受存儲大幅漲價及消費低迷影響，華為終端明後年可能遇暫時困難」（<a href="https://www.zhihu.com/question/2115366102150681869">原文</a>）。</li>
+      <li><strong>AI 信貸周期、能耗排放與算力補貼</strong>：HN 熱門專文以日本端島（軍艦島）歷史興衰對照當前 AI 信貸擴張與重資產基建風險（<a href="https://ehwazwaves.substack.com/p/battleship-island-what-hashima-tells">原文</a>）；36kr 刊文拆解「一瓶水能聊 23 年，為何仍說 AI 費水」（<a href="https://www.36kr.com/p/4110512196355591">原文</a>）。LINUX DO 另轉述三則基建消息：SpaceX 計畫建 64 英尺高牆減噪與 MIT 估算 Colossus 2 周圍氮氧化物平均每小時 870 公斤（原文與口徑未核驗，<a href="https://linux.do/t/topic/3351975">原文</a>）、以 768 節點推算 6,144 張 GPU 的 B300 叢集報導（規模與地點未確認，<a href="https://linux.do/t/topic/3351966">原文</a>），以及海南 2027–2030 年智能算力券按結算額 20% 獎勵政策（<a href="https://linux.do/t/topic/3352125">原文</a>）。</li>
+      <li><strong>Hugging Face Microduck 量產出貨與具身演算法</strong>：Hugging Face 官方<a href="https://x.com/huggingface/status/2131901721030918317">轉推</a> CEO Clément Delangue 宣布開源機器人 Microduck 啟動首批出貨，自 8/27 發布起 15 週內推進至每週量產 1,000 台（中途改換金屬齒輪箱），目標 12 月出貨 5,000 台、明年 6 月達 5 萬台；同日<a href="https://x.com/huggingface/status/2131901562511646983">轉推</a>展示 Microduck 首次全自主抓取。演算法面 r/MachineLearning 發布《<a href="https://www.reddit.com/r/MachineLearning/comments/1yk0vgu/gaussian_distillation_of_flow_policies_r/">Gaussian Distillation of flow policies</a>》，將多步機器人流匹配策略蒸餾為單次前向高斯模型；數據端新來源觀察另見零依賴採集數據驗收工具 <code>leejy2006/plumb</code>。</li>
+      <li><strong>蘋果 2027 年 AI 硬體陣容曝光</strong>：IT之家<a href="https://www.ithome.com/1/041/262.htm">引述</a>彭博社 Mark Gurman《Power On》通訊，稱蘋果繼今年 HomeView 中樞後，2027 年規劃推出首款 AI 智慧眼鏡與可旋轉螢幕的 HomeView 桌面機器人版本。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★ 記存在，屬總經硬體與具身智慧長期線索。對個人硬體決策最實際的提醒是<strong>記憶體結構性通膨</strong>（DRAM 出口價一年漲逾 3 倍、美國電腦 CPI 年漲 10.5%）：未來若有升級大統一記憶體機型以強化本機推論的需求，硬體溢價短期內難以回落，預算評估須納入這波零組件成本傳導。</p>
+  </section>
+
+<section class="theme">
+    <h2>8. AI 內容氾濫、出版倫理摩擦與應用生態變局（排行與代理支付） <span class="tag">12 key URLs</span></h2>
+    <p class="summary">隨著生成門檻下降，社群圍繞「品味成為護城河」與 AI Slop 反彈出現多起指標案例，包括 X 端垃圾內容過濾器、美國首部全 AI 院線片遭差評並被奧斯卡排除動畫資格、韓國出版社以 AI 翻譯並虛構譯者而停售退款，以及 AI 獨立遊戲難以如短劇爆發的商業落差。應用與商業基礎設施側則反映消費版圖重排（台灣 App Store 免費榜 Gemini 登頂、ChatGPT 退至第 3）、資料標註合作變動與基於 x402 的 AI 代理按次支付層融資。</p>
+    <ul>
+      <li><strong>「品味成護城河」與反 AI Slop 工具</strong>：Greg Brockman <a href="https://x.com/gdb/status/2131686169880809662">發文</a>（♥20,651）「軟體正變成一次性消耗品，品味正成為護城河」；寶玉<a href="https://x.com/dotey/status/2132203280403210446">轉推</a>觀點指大量 Astra 6.3 示範流於復刻老模式，多數人其實在消費名為「創造」的欲望；Ethan Mollick <a href="https://x.com/emollick/status/2131831937904071090">提醒</a>社會鮮少討論 AI 創造的價值如何在實驗室、部署企業與勞動者間分配。反制側見 V2EX 開發者不滿 X 滿版 AI 垃圾文而發布瀏覽器過濾外掛 SlopStamp（<a href="https://www.v2ex.com/t/1264347">原文</a>），TechCrunch 則分析網路流傳的 AI 維京短片 Slop 背後夾帶的極右政治意象（<a href="https://techcrunch.com/2026/12/13/theres-more-to-the-ai-viking-slop-thats-circulating-the-internet/">原文</a>）。</li>
+      <li><strong>AI 院線片差評、獨立遊戲落差與出版倫理翻車</strong>：動區<a href="https://www.blocktempo.com/first-fully-ai-movie-gods-dont-give-gifts-one-screen/">報導</a>美國首部全 AI 畫面院線長片《Gods Don’t Give Gifts》僅在洛杉磯排 1 廳，遭 IndieWire 痛批「業餘又沉悶」，並因不符人類手段製作動態規範遭第 99 屆奧斯卡最佳動畫長片排除（片方擬上訴）；知乎熱榜同日討論「為何 AI 沒有幫助獨立遊戲像短劇一樣爆發」（<a href="https://www.zhihu.com/question/2107863979511042821">原文</a>）。出版側，南韓大型出版集團旗下 Geulhangari 承認以 AI 翻譯美國記者 Colin Woodard 新書並捏造不存在的譯者「金周憲」、且調離提出異議的編輯，引發輿論抨擊後停售退款並暫停全部新書出貨（<a href="https://www.blocktempo.com/korean-publisher-geulhangari-ai-translation-fake-translator-colin-woodard-apology/">動區報導</a>）。</li>
+      <li><strong>消費應用版圖重排與上游標註合作變動</strong>：動區<a href="https://www.blocktempo.com/apple-taiwan-app-store-yearly-chart-hongguo-drama-beats-chatgpt/">整理</a> Apple 12/10 公布的 2026 台灣 App Store 年度免費榜，Google Gemini 奪冠、抖音旗下紅果短劇第 2，去年冠軍 ChatGPT 落至第 3（美國榜 ChatGPT 仍守第 1、Gemini 升至第 2）。上游資料供應鏈方面，TechCrunch <a href="https://techcrunch.com/2026/12/12/google-may-have-paused-its-work-with-data-labeling-startup-mercor/">報導</a> Google 可能已暫停與資料標註新創 Mercor 的合作。</li>
+      <li><strong>x402 代理按次支付層（廣編資訊）</strong>：動區刊登廣編稿稱建構於開放標準 x402 之上的 AI 代理支付層 X Pay 完成逾 300 萬美元策略輪融資，主打代理以 USDC 按次呼叫 API 免註冊與金鑰（明註為廠商供稿之廣編內容，<a href="https://www.blocktempo.com/x-pay-raises-3-million-strategic-round-ai-agent-payments/">原文</a>）。Anthropic 上市後員工購屋媒體報導詳見上方 🟣 段。</li>
+    </ul>
+    <p class="voice"><strong>對我的意義：</strong>★ 記存在（0 直接技術變動）。「軟體一次性、品味成護城河」與韓國出版社捏造譯者翻車兩則訊號互相映照：AI 壓低了初稿與實作成本，但只要為了省事而省掉人工審校與透明揭露，信任反噬的代價遠高於省下的成本——這與本機工作流將「可追溯原文＋拒絕捏造」列為硬紀律的精神完全一致。</p>
+  </section>
+
+<section class="fixed">
+    <h2>📡 研究選題雷達 <span class="tag">三道清洗 · 4 條未展開線索</span></h2>
+    <p class="summary">源自當日 raw md「研究選題雷達」（<code>status: ok</code>，部分來源為標題／摘錄輸入，<code>failed sources: none</code>）。經去噪（剔除地名、日期與碎片詞）、同源合併與跨段去重後，僅保留主軸 1–8、🟣 段與下方「🛠 GitHub 倉庫觀察」／「新來源觀察」尚未展開之研究線索；其餘候選均已併入對應段落。</p>
+    <ul>
+      <li><strong>Agent 直呼外部 CLI 串接多模態資產（Tripo CLI ＋ 即夢 CLI）</strong>：<a href="https://x.com/op7418/status/2131739152882573441">@op7418</a> 實作讓 GPT-6.3 Astra 讀取程式碼庫並直接呼叫 Tripo CLI 與即夢 CLI 重做 Codepilot 官網——相較架設重型 MCP server，提供「以薄 CLI 介面讓編碼代理直調 3D／圖像生成服務」的實務研究角度。</li>
+      <li><strong><a href="https://github.com/openbkn-ai/bkn-foundry">openbkn-ai/bkn-foundry</a></strong>（★ 2,330，單日 +931）：OpenBKN 的本體論（Ontology）後端基礎設施，將業務語義模型轉為具備資料、邏輯、動作、安全治理與可觀測性的執行期服務，可作為企業級語義層與個人 <code>llm-wiki</code> 知識結構的架構對照。</li>
+      <li><strong><a href="https://github.com/verus-lang/verus">verus-lang/verus</a></strong>（★ 4,181，單日 +402）：面向底層系統程式碼的 Rust 形式化驗證工具；在主軸 2 的 Lean 數學證明與主軸 3 的代理寫底層程式交會點上，提供「AI 生成系統碼＋機器形式驗證」的獨立選題線索。</li>
+      <li><strong><a href="https://github.com/google-ai-edge/mediapipe">google-ai-edge/mediapipe</a></strong>（★ 38,142，單日 +452）與 <strong><a href="https://github.com/erick-hj010/vpngate-auto-sub">erick-hj010/vpngate-auto-sub</a></strong>（Trendshift 訊號）：前者反映跨平台即時串流媒體 ML 框架老牌專案回溫，後者為將 VPN Gate 節點自動轉成 Mihomo 訂閱的網路自動化小工具。</li>
+    </ul>
+  </section>
+
+<section class="fixed">
+    <h2>🔭 新來源觀察 <span class="tag">new-term-radar · 4 路健康</span></h2>
+    <p class="summary">源自當日 raw md「<code>new-term-radar</code> 原工具觀察報告」（<code>first_run: False</code>、<code>reused: False</code>；<code>hf / github / sitemap / x</code> 四路均 <code>ok</code>）。以下按來源型態分層摘錄有原文依據的研究線索，說明相對既有主來源的增量；本段屬早期發現線索，不代替對工具品質的獨立判斷。</p>
+    <ul>
+      <li><strong>HF 新進榜／首次基準（今日無確認新進榜）</strong>：本次 HF Models Top 50 與 Spaces Top 50 幾乎全數標為 <code>retained</code>（「已在前次榜單」）；唯一標記「首次榜單觀察，未證新上榜」的條目為 <a href="https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook">HuggingFaceTB/smol-training-playbook</a>（Docker Space，♥3,365，建於 2025-09-12），屬基準首次納入而非新品發布，本段不額外補造候選。</li>
+      <li><strong>GitHub 高增速爆發線索（相對既有 Trending／Rising 的主要增量）</strong>：原工具標出三筆高日增星數新倉——<a href="https://github.com/ACE-Music/ACE-Music-V1-Flash">ACE-Music/ACE-Music-V1-Flash</a>（★1,896，單日 +728，支援 MLX／PyTorch／vLLM／C++ 的本機串流整曲生成模型）、<a href="https://github.com/petergpt/cpp-3d-styles">petergpt/cpp-3d-styles</a>（★1,165，單日 +634，收錄 630 種動畫風格與 15 部長片 C++ 原始碼，呼應主軸 1）與 <a href="https://github.com/LewisOrton/tailremote">LewisOrton/tailremote</a>（★1,301，單日 +605，基於 Tailscale 的 0.5 MB 原生低延遲遠端桌面，呼應主軸 3）。</li>
+      <li><strong>GitHub 早期新倉切片（補主榜尚未浮現的工程方向）</strong>：涵蓋無頭 3D 代理基礎設施（<a href="https://github.com/anomalyco/baku">anomalyco/baku</a>，★427，以 JS／CLI＋MCP 驅動無頭 Blender；<a href="https://github.com/wrong-nebula/sculta">wrong-nebula/sculta</a>，1.2 MB 純 Rust B-rep 3D 建模引擎＋MCP）、裸機推論與網頁模型橋接（<a href="https://github.com/sfumato-ai/seppia">sfumato-ai/seppia</a>，零 Python C++20／CUDA 引擎；<a href="https://github.com/ThinkOffApp/tensorfold-iphone">ThinkOffApp/tensorfold-iphone</a>，8 GB iPhone 離線跑 Qwen4-35B-A3B 預覽；<a href="https://github.com/mingzi206-gh/GemBridge">mingzi206-gh/GemBridge</a> 與 <a href="https://github.com/DicSeek/gemlatch">DicSeek/gemlatch</a>，將網頁版 Gemini／Claude 經 MCP 接回本機）、攻防與合規工具（<a href="https://github.com/Exploit-Garbage/Plumb">Exploit-Garbage/Plumb</a>，★329，閉源軟體自主 0-day 研究系統；<a href="https://github.com/NebuSec/ArtexPot">NebuSec/ArtexPot</a>，反駭攻擊代理蜜罐；<a href="https://github.com/DrCintas/quantum-safe">DrCintas/quantum-safe</a>，後量子密碼遷移 skill；<a href="https://github.com/warpdotdev/open-factory-spec">warpdotdev/open-factory-spec</a>，宣告式軟體工廠規格；<a href="https://github.com/leejy2006/plumb">leejy2006/plumb</a>，★373，零依賴機器人採集數據 15 項驗收檢查），以及開源多模態與比價資料（<a href="https://github.com/ideogram-oss/ideogram4.6">ideogram-oss/ideogram4.6</a> ★319、<a href="https://github.com/OpenSenseNova/SenseNova-Realita">OpenSenseNova/SenseNova-Realita</a> ★309、<a href="https://github.com/zhenbai123/GPT-code-video-skills">zhenbai123/GPT-code-video-skills</a> ★423、<a href="https://github.com/lmdk321321/AI-API-Gateway-Rankings">lmdk321321/AI-API-Gateway-Rankings</a> ★373）。</li>
+      <li><strong>目錄新收錄（<code>sitemap</code>，摘要不足）</strong>：列出 25 筆 MCP connectors 等命名空間詞條（另省略 1,572 筆未抓取正文的 URL-slug stubs）；此類僅代表站點地圖收錄變動、缺正文佐證，<em>不等同於新發布或經核實的可用工具</em>。</li>
+      <li><strong>共用 X 名稱線索（無額外增量）</strong>：9 條 X 詞項集中出自 6 則推文（同 URL 切出的多詞如 <code>december 11th</code>／<code>november 17th</code> 與 <code>basalt-ampere</code>／<code>rtx a6000</code>／<code>unsloth ud-iq3_xxs</code> 不當獨立佐證），均已由主 pipeline 收錄並併入主軸 1、主軸 5 或下方 🥔 段。</li>
+    </ul>
+  </section>
+
+<section class="fixed">
+    <h2>🎁 AI／開發工具羊毛 <span class="tag">固定段 · 嚴格篩選</span></h2>
+    <p class="summary">獨立掃描當日 raw md（含 <code>pre_flight.watch</code> 命中與 LINUX DO 全量分批摘要）之 AI／開發工具免費額度、黑客松獎金池、自籌新創補助與有截止日的贈金規則變動。已剔除純折扣、需預儲值或升級、單純抽獎與無關關鍵字誤中項目；本段僅供使用者自行評估，agent 不代為註冊、兌換或下單。</p>
+    <h3>✅ 有具體做法</h3>
+    <ul>
+      <li><strong>FrostByte（Devpost AI／ML 黑客松）</strong>：獎金池 <strong>US$73,343</strong>（15 項現金獎＋2 項其他獎項）；狀態 <code>upcoming</code>，活動期間 <strong>2027-01-02 至 2027-01-17</strong>，目前 47 人註冊，主題含 Machine Learning/AI、Health、Beginner Friendly。原文未提參賽即贈免費模型額度，屬可套用既有 agentic 工作流順手參賽爭取獎金池之標的；報名資格、KYC 與提交規則以官網規則頁為準。來源：<a href="https://frost-byte.devpost.com/">FrostByte Devpost</a>。</li>
+      <li><strong>NeuroAI Hackathon（Devpost AI／ML 黑客松）</strong>：獎金池 <strong>US$50</strong>（1 項現金獎＋2 項其他獎項）；狀態 <code>open</code>，活動期間 <strong>2026-12-13 至 2026-12-27</strong>（剩 14 天），目前 19 人註冊，主題含 Machine Learning/AI、Mobile、Web。原文未提免費模型額度且獎金規模小，僅列為開放中活動存查；規則與門檻見官網。來源：<a href="https://neuroai-hackathon.devpost.com/">NeuroAI Hackathon Devpost</a>。</li>
+    </ul>
+    <h3>⏳ 待確認</h3>
+    <ul>
+      <li><strong>OpenAI「Codex for Open Source」開源維護者補助方案</strong>：官方表單預覽稱開源維護者可申請包含 <strong>ChatGPT Pro</strong>、AI 程式碼審查與安全工具的支持（論壇標題另稱 GPT-6.3 Astra 免費申請六個月）；是否免費、能否抵既有訂閱費均待核對官方條款，首帖摘錄也未明載六個月期限、開源專案資格門檻（如星數、授權或維護者身分認證）與審核天數，需開啟表單核對完整條款。來源：<a href="https://openai.com/zh-Hans-CN/form/codex-for-oss/">OpenAI 官方申請表</a>（線索來源：<a href="https://linux.do/t/topic/3355944">LINUX DO 分享帖</a>）。</li>
+      <li><strong>華為雲開發者任務下線與積分規則變動（轉述預告）</strong>：論壇貼文稱既有開發者任務將於 <strong>2026-12-25 00:00</strong>（未標時區）下線，作者估算至 12/24 可累積 1,750 分並推測多餘積分可能無法重複兌換而清零。因原帖附圖通知未讀、缺少官方公告連結，且未確認是否要求中國實名認證或 <code>+86</code> 手機，僅歸入待確認供既有帳號者自行核實。來源：<a href="https://linux.do/t/topic/3355948">LINUX DO 貼文</a>。</li>
+    </ul>
+  </section>
+
+<section class="fixed repo">
+    <h2>🛠 GitHub 倉庫觀察 <span class="tag">固定段 · 54 筆探索倉</span></h2>
+    <p class="summary">涵蓋當日 raw md「GitHub Trending」（49 筆，含 3 筆 <code>github_search</code> 命中）與「GitHub Rising (Trendshift)」（5 筆）共 54 個探索倉庫，並套用 <code>cc-repo-reconcile.json</code> 本機對帳分流：主表展開 22 筆（含 11 筆曾標追蹤／試用提醒，保留原始對帳增量文字）、1 筆既評不採用倉收進下方獨立折疊區、其餘 31 筆非本機核心題材歸入次要折疊清單。星數與描述取自當日 raw md 快照與對帳切片（本環境無 shell／聯網，未另跑 <code>gh repo view</code> 現查，亦未本機實測）；帶 🔁 標記者為超逾重現天數後重新浮現之舊條目，Rising 榜 ▲ 為上升動能而非總星數。為維持鑑別度，主表嚴格篩選 <code>📥 試用</code> 2 筆、<code>⭐ star 追</code> 5 筆（合計 7 筆），其餘 15 筆標 <code>⏭ 跳過</code>。</p>
+    <div>
+      <table>
+        <thead><tr><th scope="col">Repo</th><th scope="col">★ stars</th><th scope="col">簡介</th><th scope="col">判斷</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://github.com/n8n-io/n8n">n8n-io/n8n</a></td><td>214,048</td><td>可視化與自訂程式碼並存的工作流自動化平台，支援自架與雲端並整合 400+ 服務與原生 AI 能力。<br><small>🔔 08/22 曾標追蹤・尚未入帳 · ★201,547→214,048 · 最近推送 2026-12-13 · 最新版 n8n@3.5.6 (2026-12-10)</small></td><td><span class="verdict-skip">⏭ 跳過</span>；通用節點拖拉式自動化平台，本機已採純 CLI 與 skill 管線，無自架視覺化編排需求。</td></tr>
+          <tr><td><a href="https://github.com/farion1231/cc-switch">farion1231/cc-switch</a> <small>🔁 重現</small></td><td>160,928</td><td>跨平台桌面整合助手，集中管理 Claude Code、Codex、OpenCode、openclaw 與 Gemini CLI 的設定與切換（<code>github_search</code> 亦命中）。<br><small>🔔 10/13 曾標追蹤・尚未入帳 · ★143,336→160,928 · 最近推送 2026-12-13 · 最新版 v4.0.54 (2026-12-13)</small></td><td><span class="verdict-skip">⏭ 跳過</span>；桌面端統一管理殼層，本機已直接透過設定檔與既有橋接腳本管理多供應商，不需再疊一層 GUI。</td></tr>
+          <tr><td><a href="https://github.com/openai/codex">openai/codex</a> <small>🔁 重現</small></td><td>138,248</td><td>OpenAI 官方開源終端機編碼代理，以 Rust 實作輕量 CLI 並持續高頻更新版本。<br><small>🔔 10/10 曾標追蹤・尚未入帳 · ★128,399→138,248 · 最近推送 2026-12-13 · 最新版 rust-v0.177.4 (2026-12-12)</small></td><td><span class="verdict-watch">⭐ star 追</span>；多 vendor 備援與交叉實測主力 CLI 之一，直接對應多供應商對沖架構，持續追蹤 Rust 版演進。</td></tr>
+          <tr><td><a href="https://github.com/KeygraphHQ/shannon">KeygraphHQ/shannon</a></td><td>53,303</td><td>面向 Web 應用與 API 的 AI 自動化滲透測試代理，能分析原始碼、辨識攻擊面並實際執行漏洞利用以驗證風險。</td><td><span class="verdict-skip">⏭ 跳過</span>；專攻自動化滲透測試與紅隊驗證，與本機日常開發及防護檢核需求不重疊。</td></tr>
+          <tr><td><a href="https://github.com/Crosstalk-Solutions/project-nomad">Crosstalk-Solutions/project-nomad</a></td><td>45,481</td><td>離線優先的個人知識與教育伺服器，於自有硬體無網環境打包維基百科、電子書、課程、地圖與可選本機 AI。</td><td><span class="verdict-skip">⏭ 跳過</span>；偏向離線百科與斷網知識庫自架，與日常開發工作流無直接接觸點。</td></tr>
+          <tr><td><a href="https://github.com/VectifyAI/PageIndex">VectifyAI/PageIndex</a></td><td>41,223</td><td>主打無向量資料庫、以推理驅動文件索引與檢索的 RAG 架構方案。<br><small>🔔 05/07 曾標試用・尚未入帳 · ★28,876→41,223 · 最近推送 2026-12-13 · 最新版 v0.8.11 (2026-12-11)</small></td><td><span class="verdict-watch">⭐ star 追</span>；無向量樹狀推理索引思路與本機 <code>llm-wiki</code> 結構化檢索脈絡高度相鄰，追蹤其 v0.8.x 改動。</td></tr>
+          <tr><td><a href="https://github.com/AlexsJones/llmfit">AlexsJones/llmfit</a> <small>🔁 重現</small></td><td>40,118</td><td>以 Rust 編寫的單一指令工具，依本機硬體規格自動篩選並匹配可運行的開源模型與供應商清單。<br><small>🔔 08/16 曾標追蹤・尚未入帳 · ★31,755→40,118 · 最近推送 2026-12-13 · 最新版 v1.1.24 (2026-12-13)</small></td><td><span class="verdict-skip">⏭ 跳過</span>；硬體適配查詢工具，本機僅需偶爾核對記憶體用量，不必為此常駐獨立 CLI。</td></tr>
+          <tr><td><a href="https://github.com/VoltAgent/claude-code-skills">VoltAgent/claude-code-skills</a></td><td>38,060</td><td>整合逾千筆官方與社群 Agent skills 的大型策展目錄，支援 Claude Code、Codex、Gemini CLI 與 Cursor（來源 <code>github_search</code>）。</td><td><span class="verdict-skip">⏭ 跳過</span>；千筆規模合輯缺單筆品質把關，僅作生態索引背景，不直接整包採用。</td></tr>
+          <tr><td><a href="https://github.com/openai/skills">openai/skills</a></td><td>29,577</td><td>OpenAI 官方維護的 Codex 技能目錄，提供可複用任務技能結構範本。<br><small>🔔 09/07 曾標追蹤・尚未入帳 · ★25,637→29,577 · 最近推送 2026-10-28</small></td><td><span class="verdict-skip">⏭ 跳過</span>；最近推送停在 2026-10-28 且本機已建立自訂 skill 固化體系，無近期導入需求。</td></tr>
+          <tr><td><a href="https://github.com/VoltAgent/awesome-claude-code-subagents">VoltAgent/awesome-claude-code-subagents</a></td><td>27,243</td><td>收錄逾百個專職 Claude Code 子代理定義檔的社群清單，涵蓋各類軟體開發情境（來源 <code>github_search</code>）。<br><small>🔔 09/02 曾標追蹤・尚未入帳 · ★24,790→27,243 · 最近推送 2026-12-13</small></td><td><span class="verdict-skip">⏭ 跳過</span>；百餘個角色型子代理大雜燴與本機精簡顯式分流紀律相左，不批量匯入。</td></tr>
+          <tr><td><a href="https://github.com/CoplayDev/unity-mcp">CoplayDev/unity-mcp</a></td><td>16,652</td><td>連接 AI 助手與 Unity Editor 的 MCP 橋接器，供 LLM 直接操作資產、控制場景與編輯腳本（來源 <code>github_search</code>）。</td><td><span class="verdict-skip">⏭ 跳過</span>；專供 Unity 遊戲開發自動化，不在本機日常技術棧範圍內。</td></tr>
+          <tr><td><a href="https://github.com/PurpleDoubleD/locally-uncensored">PurpleDoubleD/locally-uncensored</a> <small>🔁 重現</small></td><td>8,476</td><td>免 Docker、免雲端的單一安裝檔本機 AI 工作室，整合無審查 LLM、ComfyUI 生圖生影與編碼代理（亦登 Rising #13）。<br><small>🔔 09/01 曾標追蹤・尚未入帳 · ★1,335→8,476 · 最近推送 2026-12-13 · 最新版 v3.1.6 (2026-12-08)</small></td><td><span class="verdict-skip">⏭ 跳過</span>；主打無審查聊天與影像生成一站式封裝，非本機工程文字推論主力需求。</td></tr>
+          <tr><td><a href="https://github.com/Tencent/LoopForge">Tencent/LoopForge</a> <small>🔁 重現</small></td><td>6,681</td><td>騰訊開源的自架編碼代理交付工作流引擎，支援以腳本與人工審批閘門編排 CodeBuddy、Codex 與 Claude Code（亦登 Rising #4）。<br><small>🔔 11/12 曾標追蹤・尚未入帳 · ★331→6,681 · 最近推送 2026-12-13 · 最新版 v0.4.5 (2026-12-06)</small></td><td><span class="verdict-watch">⭐ star 追</span>；「腳本＋人工審批閘門」編排 Claude Code／Codex 的架構直接對位本機關鍵任務交付模式，值得借鑑其閘門設計。</td></tr>
+          <tr><td><a href="https://github.com/KnockOutEZ/wigolo">KnockOutEZ/wigolo</a></td><td>5,619</td><td>面向編碼代理的本機優先 MCP 網路工具，免 API Key、免雲端提供搜尋、抓頁、爬蟲與研究功能（公測版）。</td><td><span class="verdict">📥 試用</span>；無金鑰零成本的本機搜尋／抓頁 MCP 直接命中 <code>web-fetch-scraping-toolkit</code> 退路需求，值得實測穩定度。</td></tr>
+          <tr><td><a href="https://github.com/AgnesAI-Labs/agnes-harness">AgnesAI-Labs/agnes-harness</a></td><td>4,298</td><td>以 TypeScript 建構、面向前線部署工程（FDE）的可插拔 Agent harness 框架，強調實戰信任與可擴充性。</td><td><span class="verdict-skip">⏭ 跳過</span>；本機核心立場為將流程固化成 skill 而非另建獨立 harness，暫不切換。</td></tr>
+          <tr><td><a href="https://github.com/ikawrakow/ik_llama.cpp">ikawrakow/ik_llama.cpp</a></td><td>3,559</td><td>由量化專家維護的 <code>llama.cpp</code> 分支，提供額外前沿量化格式與底層推論效能優化。<br><small>🔔 09/22 曾標追蹤・尚未入帳 · ★3,251→3,559 · 最近推送 2026-12-13</small></td><td><span class="verdict-watch">⭐ star 追</span>；與 <code>apple-silicon-local-llm-serving</code> 本機推論研究脈絡直接相鄰，持續追蹤新量化方案與效能進展。</td></tr>
+          <tr><td><a href="https://github.com/aimod-cc/Agent2API">aimod-cc/Agent2API</a> <small>🔁 重現</small></td><td>2,252</td><td>Rust 撰寫的本機 AI 路由閘道，透過接管既有代理用戶端登入態，將 50+ 客戶端統一轉出為 OpenAI／Anthropic API。</td><td><span class="verdict-skip">⏭ 跳過</span>；曾試用，後因號池移交 Magpie 而退役；登入態轉接另有服務條款與封號風險，若要評估新版需先核對版本差異。</td></tr>
+          <tr><td><a href="https://github.com/MaryCache/imozuru">MaryCache/imozuru</a></td><td>2,009</td><td>針對陌生領域一路順藤摸瓜追查至第一手原文的 Claude Code 深度研究技能（Python）。</td><td><span class="verdict">📥 試用</span>；強制追查至第一手原文的步驟化 skill 設計直接對位本機查證紀律與 <code>user_core_mode_skill_crystallization</code>，值得拆讀實作。</td></tr>
+          <tr><td><a href="https://github.com/vshulcz/deja-vu">vshulcz/deja-vu</a></td><td>1,833</td><td>Go 實作的零雲端本機記憶工具，支援 53 種編碼代理的磁碟會話索引，提供 590-token 輕量 MCP schema 與毫秒級搜尋。<br><small>🔔 09/21 曾標追蹤・尚未入帳 · ★900→1,833 · 最近推送 2026-12-13 · 最新版 v0.25.6 (2026-12-12)</small></td><td><span class="verdict-watch">⭐ star 追</span>；極低 schema 開銷（590 token）的跨代理會話本地檢索，精準對位長週期多會話回溯痛點。</td></tr>
+          <tr><td><a href="https://github.com/freriadoc/Avalon">freriadoc/Avalon</a></td><td>612</td><td>針對單張消費級獨顯（專家置於系統 RAM）優化的 <code>llama.cpp</code> MoE 分支，作者宣稱 Qwen4-35B-A3B 於 RX 7900 XT 達 151 t/s、12 GB RTX 4070 達 120 t/s。</td><td><span class="verdict-skip">⏭ 跳過</span>；優化目標為獨顯配系統記憶體搬運架構，M5 Apple Silicon 不適用；Windows／雲端 GPU 是否適用尚待查證。</td></tr>
+          <tr><td><a href="https://github.com/mikutyan4/P-Accept">mikutyan4/P-Accept</a></td><td>601 <small>(Rising #18 · ▲3,870)</small></td><td>針對 ICLR／NeurIPS／ICML 等 AI 頂會提供論文錄取機率校準與定位分析，附本機 Web GUI 及 Codex／Claude／Gemini 技能。</td><td><span class="verdict-skip">⏭ 跳過</span>；面向學術論文投稿錄取率預測，非目前工程實務痛點。</td></tr>
+          <tr><td><a href="https://github.com/rokartur/rscode">rokartur/rscode</a></td><td>— <small>(Rising #2 · ▲17,822)</small></td><td>登上 Trendshift Rising 第 2 名的高動能上升倉；當日 raw md 未附倉庫描述與總星數。</td><td><span class="verdict-skip">⏭ 跳過</span>；當日素材缺倉庫定位說明與基本規格，資訊不足暫不投入評估。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <details class="repo-reconciled">
+      <summary>已評估重現（1）：router-for-me/CLIProxyAPI（既評不採用）</summary>
+      <ul>
+        <li><a href="https://github.com/router-for-me/CLIProxyAPI">router-for-me/CLIProxyAPI</a> — ⏭ 既評不採用 · ★58,421→60,600 · 最近推送 2026-12-13 · 最新版 v8.1.25 (2026-12-13)</li>
+      </ul>
+    </details>
+    <details>
+      <summary>其他次要 trending（不展開判斷，共 31 筆；🔁 標記為重現舊條目）</summary>
+      <ul>
+        <li><strong>Repo：</strong><a href="https://github.com/NationalSecurityAgency/ghidra">NationalSecurityAgency/ghidra</a>；<strong>★ stars：</strong>70,761；<strong>簡介：</strong>美國國安局開源軟體逆向工程框架 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/termux/termux-app">termux/termux-app</a>；<strong>★ stars：</strong>57,548；<strong>簡介：</strong>Android 終端機模擬器與套件生態環境 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/ggml-org/whisper.cpp">ggml-org/whisper.cpp</a>；<strong>★ stars：</strong>55,163；<strong>簡介：</strong>OpenAI Whisper 語音辨識模型 C/C++ 移植版 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/YunaiV/ruoyi-vue-pro">YunaiV/ruoyi-vue-pro</a>；<strong>★ stars：</strong>40,404；<strong>簡介：</strong>基於 Spring Boot＋Vue 的企業級多租戶後台管理系統 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/google-research/timesfm">google-research/timesfm</a>；<strong>★ stars：</strong>36,305；<strong>簡介：</strong>Google Research 預訓練時間序列基礎模型 TimesFM</li>
+        <li><strong>Repo：</strong><a href="https://github.com/keycloak/keycloak">keycloak/keycloak</a>；<strong>★ stars：</strong>35,578；<strong>簡介：</strong>開源企業級身分驗證與存取管理（IAM）平台 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/Anuken/Mindustry">Anuken/Mindustry</a>；<strong>★ stars：</strong>28,198；<strong>簡介：</strong>開源自動化塔防即時戰略遊戲 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/Anjok07/ultimatevocalremovergui">Anjok07/ultimatevocalremovergui</a>；<strong>★ stars：</strong>27,746；<strong>簡介：</strong>以深度神經網路分離人聲與伴奏的圖形介面工具</li>
+        <li><strong>Repo：</strong><a href="https://github.com/OpenListTeam/OpenList">OpenListTeam/OpenList</a>；<strong>★ stars：</strong>26,186；<strong>簡介：</strong>社群維護的 AList 分支網盤掛載與列表服務</li>
+        <li><strong>Repo：</strong><a href="https://github.com/huggingface/trl">huggingface/trl</a>；<strong>★ stars：</strong>19,994；<strong>簡介：</strong>Hugging Face 強化學習訓練 Transformer 語言模型函式庫</li>
+        <li><strong>Repo：</strong><a href="https://github.com/duixcom/Duix-Avatar">duixcom/Duix-Avatar</a>；<strong>★ stars：</strong>16,333；<strong>簡介：</strong>支援離線影片生成與複製的開源數位人工具包 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/moonD4rk/HackBrowserData">moonD4rk/HackBrowserData</a>；<strong>★ stars：</strong>15,012；<strong>簡介：</strong>面向授權資安研究與鑑識的跨平台瀏覽器密碼／Cookie 匯出工具</li>
+        <li><strong>Repo：</strong><a href="https://github.com/FreeRDP/FreeRDP">FreeRDP/FreeRDP</a>；<strong>★ stars：</strong>14,168；<strong>簡介：</strong>開源遠端桌面協定（RDP）函式庫與客戶端</li>
+        <li><strong>Repo：</strong><a href="https://github.com/microg/GmsCore">microg/GmsCore</a>；<strong>★ stars：</strong>13,859；<strong>簡介：</strong>Google Play Services 的開源相容實作 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/HMCL-dev/HMCL">HMCL-dev/HMCL</a>；<strong>★ stars：</strong>11,195；<strong>簡介：</strong>跨平台多功能 Minecraft 啟動器</li>
+        <li><strong>Repo：</strong><a href="https://github.com/antoniaci/blackbird">antoniaci/blackbird</a>；<strong>★ stars：</strong>10,758；<strong>簡介：</strong>依使用者名稱與電子郵件跨社群檢索帳號的 OSINT 工具</li>
+        <li><strong>Repo：</strong><a href="https://github.com/DouyinFE/semi-design">DouyinFE/semi-design</a>；<strong>★ stars：</strong>10,727；<strong>簡介：</strong>內建 3,000+ Design Tokens 的 React 設計系統與元件庫</li>
+        <li><strong>Repo：</strong><a href="https://github.com/evcc-io/evcc">evcc-io/evcc</a>；<strong>★ stars：</strong>7,726；<strong>簡介：</strong>太陽能與電動車智慧充電管理系統</li>
+        <li><strong>Repo：</strong><a href="https://github.com/AlexandreRouma/SDRPlusPlus">AlexandreRouma/SDRPlusPlus</a>；<strong>★ stars：</strong>6,712；<strong>簡介：</strong>跨平台軟體定義無線電（SDR）接收軟體</li>
+        <li><strong>Repo：</strong><a href="https://github.com/xtool-org/xtool">xtool-org/xtool</a>；<strong>★ stars：</strong>5,198；<strong>簡介：</strong>跨平台 Xcode 替代工具，支援於 Linux／Windows／macOS 以 SwiftPM 建置部署 iOS App 🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/simonlin1212/Vibe-Research">simonlin1212/Vibe-Research</a>；<strong>★ stars：</strong>4,285；<strong>簡介：</strong>整合 168 個數據端點的 A 股／美股／港股 AI 投研工作台</li>
+        <li><strong>Repo：</strong><a href="https://github.com/ndeadly/MissionControl">ndeadly/MissionControl</a>；<strong>★ stars：</strong>3,678；<strong>簡介：</strong>免接收器於 Nintendo Switch 藍牙原生連線他廠手把模組</li>
+        <li><strong>Repo：</strong><a href="https://github.com/espressif/esp-drone">espressif/esp-drone</a>；<strong>★ stars：</strong>2,534；<strong>簡介：</strong>ESP32／ESP32-S 系列晶片迷你四軸無人機韌體</li>
+        <li><strong>Repo：</strong><a href="https://github.com/Mak5er/AirCard-iOS">Mak5er/AirCard-iOS</a>；<strong>★ stars：</strong>2,179；<strong>簡介：</strong>iOS 27 Apple Wallet 卡片外觀與鎖屏密碼主題自訂工具</li>
+        <li><strong>Repo：</strong><a href="https://github.com/GoogleChrome/modern-web-guidance-src">GoogleChrome/modern-web-guidance-src</a>；<strong>★ stars：</strong>1,639；<strong>簡介：</strong>Google Chrome 現代網頁開發指南原始碼（Rising #12）🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/Likely7/Veyra-NRVideo">Likely7/Veyra-NRVideo</a>；<strong>★ stars：</strong>1,561；<strong>簡介：</strong>結合 AI 超解析與即時預覽的 Windows 影片與擷取卡增強播放器（Rising #14）🔁</li>
+        <li><strong>Repo：</strong><a href="https://github.com/CNCKitchen/ScanRuler">CNCKitchen/ScanRuler</a>；<strong>★ stars：</strong>1,375；<strong>簡介：</strong>CNCKitchen 推出的量測輔助工具（raw md 未提供描述）</li>
+        <li><strong>Repo：</strong><a href="https://github.com/xwtk/hmg_nemesis">xwtk/hmg_nemesis</a>；<strong>★ stars：</strong>889；<strong>簡介：</strong>現代汽車集團 Gen5W 車機系統取得 root 執行權限工具</li>
+        <li><strong>Repo：</strong><a href="https://github.com/Aminark/legado-ios">Aminark/legado-ios</a>；<strong>★ stars：</strong>414；<strong>簡介：</strong>相容閱讀書源的開源 iOS／iPadOS 小說與電子書閱讀器</li>
+        <li><strong>Repo：</strong><a href="https://github.com/huami1314/Facet">huami1314/Facet</a>；<strong>★ stars：</strong>660；<strong>簡介：</strong>iOS 16.0–27.3 RC 錢包卡面、狀態列與系統外觀客製工具（Rising #21 · ▲3,073）</li>
+        <li><strong>Repo：</strong><a href="https://github.com/lovisdotio/cloud-lab">lovisdotio/cloud-lab</a>；<strong>★ stars：</strong>456；<strong>簡介：</strong>WebGL 2 即時體積雲、氣流模擬與光照管線展示（Rising #24 · ▲2,896）</li>
+      </ul>
+    </details>
+  </section>
+
+<section class="fixed repo">
+    <h2>🧩 Agent Skills (skills.sh) <span class="tag">25 skills</span></h2>
+    <p class="summary">素材全部來自當日 raw md 的 <code>Agent Skills (skills.sh)</code> 區段（25 筆：trending 榜 14 筆、hot 榜 11 筆），完全保留原始榜單順序不重排。榜單僅屬可安裝單元的發現訊號，<em>不等同品質背書或社群共識</em>；trending 與 hot 兩榜的 installs 數量級本質不同，不作跨榜比較。當日 trending 14 筆清一色由 <code>*.surge.sh</code> 第三方站點發布；主表篩選 10 筆（涵蓋榜前段、MCP／安全與 Matt Pocock／Anthropic 上游來源），其餘 15 筆折疊存查。</p>
+    <div>
+      <table>
+        <thead><tr><th scope="col">Skill</th><th scope="col">榜別·rank</th><th scope="col">Installs</th><th scope="col">Publisher</th><th scope="col">判斷</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://skills.sh/site/vercel-react-kit.surge.sh/react-best-practices">react-best-practices</a></td><td>trending · #5</td><td>18,900</td><td><code>vercel-react-kit.surge.sh</code></td><td><span class="verdict-skip">⏭ 跳過</span>；第三方 surge.sh 發布者，來源尚待核實、缺官方背書。</td></tr>
+          <tr><td><a href="https://skills.sh/site/cursor-rules-hub.surge.sh/cursor-best-practices">cursor-best-practices</a></td><td>trending · #8</td><td>18,800</td><td><code>cursor-rules-hub.surge.sh</code></td><td><span class="verdict-skip">⏭ 跳過</span>；面向 Cursor 規則集之第三方站點套件，本機已維持既有工作鏈規範。</td></tr>
+          <tr><td><a href="https://skills.sh/site/mcp-server-pro.surge.sh/mcp-builder">mcp-builder</a></td><td>trending · #10</td><td>18,700</td><td><code>mcp-server-pro.surge.sh</code></td><td><span class="verdict-watch">⭐ star 追</span>；與本機維護多個 MCP server 題材相鄰，但屬第三方 surge.sh 發布者，僅記觀察不直接安裝。</td></tr>
+          <tr><td><a href="https://skills.sh/site/claude-agent-kit.surge.sh/claude-api">claude-api</a></td><td>trending · #14</td><td>18,500</td><td><code>claude-agent-kit.surge.sh</code></td><td><span class="verdict-skip">⏭ 跳過</span>；第三方 surge.sh 版本，Claude Code 已有官方內建 <code>claude-api</code> 技能，無須重複導入。</td></tr>
+          <tr><td><a href="https://skills.sh/site/security-owasp-kit.surge.sh/security-audit">security-audit</a></td><td>trending · #24</td><td>18,300</td><td><code>security-owasp-kit.surge.sh</code></td><td><span class="verdict-skip">⏭ 跳過</span>；第三方通用 OWASP 檢核包，本機已維持既有安全審查與供應鏈掃描紀律。</td></tr>
+          <tr><td><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/slides">slides</a></td><td>hot · #17</td><td>24</td><td><code>nextlevelbuilder/ui-ux-pro-max-skill</code></td><td><span class="verdict-skip">⏭ 跳過</span>；簡報版面生成技能，與日常工程與分析工作鏈無直接交集。</td></tr>
+          <tr><td><a href="https://skills.sh/mattpocock/skills/wayfinder">wayfinder</a></td><td>hot · #19</td><td>23</td><td><code>mattpocock/skills</code></td><td><span class="verdict-watch">⭐ star 追</span>；本機工作鏈上游作者 Matt Pocock 維護之技能，可持續追蹤其導覽設計演進。</td></tr>
+          <tr><td><a href="https://skills.sh/mattpocock/skills/triage">triage</a></td><td>hot · #20</td><td>23</td><td><code>mattpocock/skills</code></td><td><span class="verdict">📥 試用</span>；Matt Pocock 問題分流技能，直接相鄰本機 <code>to-spec</code> 前置收斂流程，值得拆看分流步驟。</td></tr>
+          <tr><td><a href="https://skills.sh/mattpocock/skills/setup-matt-pocock-skills">setup-matt-pocock-skills</a></td><td>hot · #38</td><td>20</td><td><code>mattpocock/skills</code></td><td><span class="verdict-skip">⏭ 跳過</span>；整包安裝器，本機採精選單支改編模式，不整包覆寫既有技能。</td></tr>
+          <tr><td><a href="https://skills.sh/anthropics/skills/webapp-testing">webapp-testing</a> <small>🔁 重現</small></td><td>hot · #89</td><td>11</td><td><code>anthropics/skills</code></td><td><span class="verdict-watch">⭐ star 追</span>；Anthropic 官方網頁測試技能重現，值得對照本機瀏覽器驗證流程之寫法。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <details>
+      <summary>其他 skills（不展開判斷，共 15 筆，依 raw md 原序排列）</summary>
+      <ul>
+        <li><a href="https://skills.sh/site/shadcn-tokens-ui.surge.sh/shadcn-ui">shadcn-ui</a> · trending · #6 · 18,900 installs</li>
+        <li><a href="https://skills.sh/site/fastapi-pydantic-kit.surge.sh/fastapi-best-practices">fastapi-best-practices</a> · trending · #15 · 18,500 installs</li>
+        <li><a href="https://skills.sh/site/stripe-webhook-pro.surge.sh/stripe-best-practices">stripe-best-practices</a> · trending · #16 · 18,400 installs</li>
+        <li><a href="https://skills.sh/site/langchain-rag-kit.surge.sh/langchain-rag">langchain-rag</a> · trending · #17 · 18,400 installs</li>
+        <li><a href="https://skills.sh/site/drizzle-sql-pro.surge.sh/drizzle-orm">drizzle-orm</a> · trending · #18 · 18,400 installs</li>
+        <li><a href="https://skills.sh/site/telegram-bot-pro.surge.sh/telegram-bot-builder">telegram-bot-builder</a> · trending · #19 · 18,400 installs</li>
+        <li><a href="https://skills.sh/site/cloudflare-edge-kit.surge.sh/cloudflare-workers">cloudflare-workers</a> · trending · #22 · 18,300 installs</li>
+        <li><a href="https://skills.sh/site/solidity-foundry-kit.surge.sh/solidity-security">solidity-security</a> · trending · #23 · 18,300 installs</li>
+        <li><a href="https://skills.sh/site/shadcn-tokens-ui.surge.sh/tailwind-design-system">tailwind-design-system</a> · trending · #27 · 16,200 installs</li>
+        <li><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/brand">brand</a> · hot · #22 · 23 installs</li>
+        <li><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/banner-design">banner-design</a> · hot · #23 · 23 installs</li>
+        <li><a href="https://skills.sh/cloudai-x/threejs-skills/threejs-lighting">threejs-lighting</a> · hot · #25 · 22 installs</li>
+        <li><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/design">design</a> · hot · #30 · 22 installs</li>
+        <li><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/ui-styling">ui-styling</a> · hot · #31 · 22 installs</li>
+        <li><a href="https://skills.sh/nextlevelbuilder/ui-ux-pro-max-skill/design-system">design-system</a> 🔁 · hot · #59 · 14 installs</li>
+      </ul>
+    </details>
+  </section>
+
+<section class="fixed matt">
+    <h2>🎓 Matt Pocock 動態 <span class="tag">固定段 · 本機工作鏈上游</span></h2>
+    <p class="summary">（今日無新訊號）YouTube 與 X 兩路今日皆無新條目；其中 YouTube 屬正常無新片（stale），X 端則出現 <code>twitter_matt</code> 靜默空抓（empty），兩者狀態不同，需分開看待。</p>
+<h3>🎬 影片</h3>
+      <p class="empty">（今日無新訊號；<code>youtube_matt</code> 今日 fetched=15、net_new=0，feed 讀到的皆為舊片，raw md 正文無 <code>rss:youtube_matt</code> 條目，故極簡版未派發影片抓取任務；<code>matt_videos.fetch_failures</code> 為空，非抓取失敗。）</p>
+<h3>𝕏 推文</h3>
+      <p class="empty">（今日無新訊號；⚠️ 注意 raw md 標頭記錄 <code>twitter_matt: fetched=0</code> 屬 <code>empty</code> 狀態——HTTP 回應正常但解析出 0 筆，可能為來源靜默失效而非作者當日未發文，詳見下方「📦 系統當天動態」。）</p>
+</section>
+
+<section class="fixed poteto">
+    <h2>🥔 poteto / pstack 動態 <span class="tag">固定段 · sharpen / reframe 上游</span></h2>
+    <p class="summary">Lauren Tan（@poteto）今日於 GitHub <code>pstack</code> 無新 commit（<code>github_pstack</code> fetched=15、net_new=0）；X 端共收錄 17 則推文（2026-12-12 16:08–22:51 UTC），經嚴格過濾純社交與單字回覆後，保留 5 則具產品與工程判斷之推文展開，核心觀點聚焦「產品品味向消費者端壓縮、工程品味下沉至框架／編譯器／執行期底層」。</p>
+<h3>📦 pstack GitHub 更新</h3>
+      <p class="empty">今日無新 commit（<code>github_pstack</code> 今日 fetched=15、net_new=0）。</p>
+<h3>𝕏 推文</h3>
+      <ul>
+        <li><strong>工程品味下沉至底層基礎設施（回覆 @josevalim）</strong>：<a href="https://x.com/poteto/status/2131840674303738211">「product taste will compress for consumers. engineering taste will move into frameworks, libraries, databases, compilers, runtimes, languages, etc.」</a>（♥98 · 💬5）——回應 Elixir 創辦人關於使用者直接向模型提性能與併發需求的討論，主張高品味消費者只需描述目標就能由模型完成表層產品，真正的工程護城河與價值正移向底層框架、資料庫、編譯器與執行期設計。</li>
+        <li><strong>大規模並行代理與壓力測試想像（原創）</strong>：<a href="https://x.com/poteto/status/2131783153215766591">「rageprompt like a super overlord • spawn a fuckton of agents to megacook 5 different versions of the game in parallel. keep the best and delete the others • mass swarm 10,000 headless bots…」</a>（♥12,331 · 💬573）——以誇張口吻描繪平行試作多版擇優與萬級無頭機器人壓測的「暴力生成＋淘汰」工作流。</li>
+        <li><strong>回應社群對團隊迭代進度的期待（回覆 @Elshayib）</strong>：<a href="https://x.com/poteto/status/2131846649836347745">「good things come to those who wait. things change so quickly, look at how much of a comeback the Gemini team made…」</a>（♥6,015 · 💬212）——以 Gemini 團隊逆轉為例呼籲給開發團隊迭代時間。</li>
+        <li><strong>看好 AI 時代 UGC 平台爆發（回覆 @clipsbyaditi）</strong>：<a href="https://x.com/poteto/status/2131814703123095655">「exactly. i think ugc platforms are gonna be huge, and my prediction from a few months ago looks like it was directionally right」</a>（♥178 · 💬7）——重申個人對使用者生成內容平台受惠於低門檻 AI 創作的方向判斷。</li>
+        <li><strong>點評企業內部 Vibe 平台（回覆 @rae1101x）</strong>：<a href="https://x.com/poteto/status/2131818672524329410">「what else are u seeing? Uber’s Vibe platform looks cool and directionally right imo」</a>（♥17 · 💬2）——點名 Uber 的 Vibe 平台方向正確，並向社群徵詢同類企業實踐。</li>
+      </ul>
+      <p>另有 12 則純轉推或低資訊回覆已過濾。</p>
+</section>
+
+<section class="fixed system">
+    <h2>📦 系統當天動態 <span class="tag">workflow + 自家</span></h2>
+    <ul>
+      <li><strong>Pipeline 狀態：</strong>raw md 1,565,756 bytes、20 個 section、1,227 items、111 active sources、0 failures、<strong>1 empty</strong>（<code>twitter_matt: fetched=0</code>，HTTP ok 但解析出 0 筆，可能屬靜默抓取失效，導致上方 🎓 Matt Pocock X 推文缺口）與 <strong>16 stale sources</strong>（fetched ok 但 dedup 後 net-new=0：<code>clawhub</code> 50、<code>mlh_prizes</code> 18、<code>huggingface_models</code> 10、<code>huggingface_spaces</code> 10、<code>anthropic_blog</code> 30、<code>anthropic_engineering</code> 30、<code>claude_blog</code> 30、<code>openai_blog</code> 30、<code>google_ai_blog</code> 20、<code>mistral_blog</code> 30、<code>theregister_security</code> 15、<code>krebs_security</code> 10、<code>arstechnica_security</code> 15、<code>youtube_matt</code> 15、<code>github_pstack</code> 15、<code>v2ex_jobs</code> 8）。</li>
+      <li><strong>KNOWN_ISSUES gate：</strong><code>before_retryable=0</code>、<code>after_retryable=0</code>、<code>attempts=0</code>，<code>KNOWN_ISSUES.md</code> 無警示條目，未執行重試。</li>
+      <li><strong>LINUX DO 全量分批閱讀：</strong><code>entry_count=816</code>（<code>fragment_count=822</code>）、<code>read_batches=41 / batch_count=41</code>（<code>reviewed_fragments=822</code>）；<code>content_limits</code>：（1）latest RSS 首帖，不宣稱完整討論串；（2）圖片／附件只保留連結，未讀圖或附件正文。提醒：fragment coverage 回報僅代表批次讀畢，不是閱讀品質或獨立查證保證。</li>
+      <li><strong>覆蓋缺口：</strong>本次走極簡版：未跑 URL fact-check 與 Verify；digest 二審只跑 A（來源限定詞）/ D（紀律對位）兩軸，未跑 F 機械對位、E 跨天沿用重估、B 焊接與內部一致、C 基準宣稱。</li>
+      <li><strong>PROBES：</strong>今日 <code>new_signals=0</code>、<code>failed=0</code>、<code>probe_review.attempted=0</code>；2 項 watcher 均為 <code>no_change</code>——<code>anthropics/claude-code release watcher</code> 維持 <code>v2.1.346</code>（2026-12-11T19:54:56Z），<code>ruanyf/weekly 新一期 watcher</code> 維持第 423 期。<code>probes_writeback</code> 狀態為 <code>deferred_to_main</code>（<code>expected_target_count=0</code>）。</li>
+      <li><strong>WATCH：</strong>命中 1 筆 watched topic「AI 工具限時優惠／名額」（<code>added_date=2026-08-17</code>），經嚴格篩選後符合標準之活動已整理於上方「🎁 AI／開發工具羊毛」段；<code>new_watch_sources</code> 為空陣列，今日無「新來源待驗」標記。</li>
+      <li><strong>Matt 影片：</strong><code>matt_videos.skipped=true</code>、<code>fetch_failures=[]</code>（raw md 無 <code>rss:youtube_matt</code> 新條目，屬正常無新片而非抓取失敗）。</li>
+      <li><strong>撰寫者標示：</strong>本日主軸抽取：本機 agy Gemini 4 Neon；日報撰寫：本機 agy Gemini 4 Neon。</li>
+    </ul>
+  </section>
+
+<footer class="page">
+  每日話題分析 · 2026-12-14 · raw data：reports/2026-12-14.md · 主軸 8 · URL fact-check：未執行（極簡版）
+</footer>
+
+</div>
+
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  const root = document.documentElement;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const readVar = (name, fallback) => {
+    const val = getComputedStyle(root).getPropertyValue(name).trim();
+    return (val !== '' ? val : null) ?? fallback;
+  };
+  const makeBarOpts = () => ({
+    indexAxis: 'y',
+    animation: reducedMotion ? false : undefined,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { ticks: { color: readVar('--fg-muted', '#9aa0b4') }, grid: { color: readVar('--border', '#2a2f43') }, beginAtZero: true },
+      y: { ticks: { color: readVar('--fg', '#e6e8ef') }, grid: { color: readVar('--border', '#2a2f43') } }
+    },
+    maintainAspectRatio: false
+  });
+
+  const charts = [];
+  if (typeof window.Chart !== 'undefined') {
+    const sourceEl = document.getElementById('sourceChart');
+    if (sourceEl) {
+      charts.push(new Chart(sourceEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ['LINUX DO', 'X', '中文／中國', 'GH Trending', 'Reddit', '華人獨立開發者', 'Agent Skills (skills.sh)', 'V2EX', '新來源觀察', '中文／台灣', 'HN', 'EN Media', 'GH Rising', 'AI Hackathons', '單筆來源合計'],
+          datasets: [{
+            label: 'items',
+            data: [816, 138, 64, 49, 35, 29, 25, 18, 18, 11, 7, 6, 5, 2, 4],
+            backgroundColor: ['#b591ff', '#7aa8ff', '#ffb46b', '#7aa8ff', '#6ed79c', '#ffb46b', '#b591ff', '#9aa0b4', '#6ed79c', '#ffb46b', '#9aa0b4', '#9aa0b4', '#7aa8ff', '#ff8585', '#9aa0b4']
+          }]
+        },
+        options: makeBarOpts()
+      }));
+    }
+    const themeEl = document.getElementById('themeHeatChart');
+    if (themeEl) {
+      charts.push(new Chart(themeEl.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: ['Coding Agent 編排與成本路由', '消費級硬體與本機 MoE 推論', 'Agent Skills、MCP 與開源生態', 'GPT-6.3 Astra 多模態與長時反例', 'OpenAI 數學手稿與科研審計', '密碼學限制、AI 攻防與安全治理', '算力擴張外溢與實體機器人', 'AI 內容氾濫、出版倫理與應用變局'],
+          datasets: [{
+            label: 'key_urls_count',
+            data: [29, 27, 24, 21, 19, 18, 12, 12],
+            backgroundColor: ['#b591ff', '#ffb46b', '#6ed79c', '#7aa8ff', '#7aa8ff', '#ff8585', '#ffb46b', '#9aa0b4']
+          }]
+        },
+        options: makeBarOpts()
+      }));
+    }
+  } else {
+    for (const box of document.querySelectorAll('.chart-box')) {
+      box.style.display = 'none';
+    }
+  }
+
+  const syncCharts = () => {
+    const fg = readVar('--fg', '#e6e8ef');
+    const muted = readVar('--fg-muted', '#9aa0b4');
+    const border = readVar('--border', '#2a2f43');
+    for (const ch of charts) {
+      ch.options.scales.x.ticks.color = muted;
+      ch.options.scales.x.grid.color = border;
+      ch.options.scales.y.ticks.color = fg;
+      ch.options.scales.y.grid.color = border;
+      ch.update('none');
+    }
+  };
+
+  const pageHeader = document.querySelector('header.page');
+  const h1 = pageHeader?.querySelector('h1');
+  let headerActions = null;
+  if (pageHeader && h1 && !pageHeader.querySelector('.header-top')) {
+    const topRow = document.createElement('div');
+    topRow.className = 'header-top';
+    pageHeader.insertBefore(topRow, h1);
+    topRow.appendChild(h1);
+    headerActions = document.createElement('div');
+    headerActions.className = 'header-actions';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'util-btn';
+    toggleBtn.id = 'themeToggle';
+    toggleBtn.textContent = '🌓 切換主題';
+    toggleBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-mode') === 'light' ? 'dark' : 'light';
+      root.setAttribute('data-mode', next);
+      try { localStorage.setItem('social-info-theme', next); } catch (e) {}
+      syncCharts();
+    });
+    headerActions.appendChild(toggleBtn);
+    topRow.appendChild(headerActions);
+  }
+
+  const sections = Array.from(document.querySelectorAll('section.fixed, section.theme'));
+  if (sections.length > 0 && pageHeader) {
+    const progress = document.createElement('div');
+    progress.className = 'digest-progress';
+    document.body.prepend(progress);
+
+    const nav = document.createElement('nav');
+    nav.className = 'digest-nav';
+    nav.setAttribute('aria-label', '章節快速跳轉');
+    const navBtns = [];
+    sections.forEach((sec, idx) => {
+      if (!sec.id) sec.id = `sec-${idx + 1}`;
+      const h2 = sec.querySelector('h2');
+      if (!h2) return;
+      const clone = h2.cloneNode(true);
+      clone.querySelectorAll('.tag').forEach((t) => t.remove());
+      const rawLabel = (clone.textContent ?? '').trim();
+      const shortLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15)}…` : rawLabel;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'digest-nav-btn';
+      btn.textContent = shortLabel;
+      btn.title = rawLabel;
+      btn.addEventListener('click', () => {
+        sec.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+      });
+      nav.appendChild(btn);
+      navBtns.push({ sec, btn });
+    });
+    pageHeader.insertAdjacentElement('afterend', nav);
+
+    const updateScrollState = () => {
+      const docH = document.documentElement.scrollHeight - window.innerHeight;
+      progress.style.width = docH > 0 ? `${Math.min(100, Math.max(0, (window.scrollY / docH) * 100))}%` : '0%';
+      let activeIdx = 0;
+      for (let i = 0; i < navBtns.length; i++) {
+        if (navBtns[i].sec.getBoundingClientRect().top <= 110) activeIdx = i;
+      }
+      navBtns.forEach((item, i) => {
+        if (i === activeIdx) item.btn.setAttribute('aria-current', 'true');
+        else item.btn.removeAttribute('aria-current');
+      });
+    };
+    window.addEventListener('scroll', updateScrollState, { passive: true });
+    updateScrollState();
+
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName ?? '';
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'j' || e.key === 'k') {
+        const cur = navBtns.findIndex((item) => item.btn.getAttribute('aria-current') === 'true');
+        const next = e.key === 'j'
+          ? Math.min(navBtns.length - 1, cur + 1)
+          : Math.max(0, cur - 1);
+        if (navBtns[next]) {
+          navBtns[next].sec.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+        }
+      }
+    });
+  }
+
+  let firstSearchInput = null;
+  document.querySelectorAll('section.fixed.repo table').forEach((table, tableIdx) => {
+    const tbody = table.querySelector('tbody');
+    const rows = Array.from((tbody ?? table).querySelectorAll('tr')).filter((r) => r.querySelector('td'));
+    if (rows.length < 4) return;
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'repo-toolbar';
+    const filters = [
+      { key: 'all', label: '全部' },
+      { key: 'trial', label: '📥 試用' },
+      { key: 'star', label: '⭐ star 追' },
+      { key: 'fresh', label: '隱藏 🔁 重現' },
+    ];
+    let activeKey = 'all';
+    const buttons = filters.map((f) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'repo-filter-btn';
+      b.textContent = f.label;
+      b.setAttribute('aria-pressed', String(f.key === 'all'));
+      toolbar.appendChild(b);
+      return { ...f, btn: b };
+    });
+
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.name = `repo-filter-${tableIdx + 1}`;
+    input.className = 'repo-search';
+    input.placeholder = '篩選表格（按 / 聚焦）…';
+    input.setAttribute('aria-label', '篩選表格列');
+    toolbar.appendChild(input);
+    if (!firstSearchInput) firstSearchInput = input;
+
+    const countEl = document.createElement('span');
+    countEl.className = 'repo-count';
+    countEl.setAttribute('aria-live', 'polite');
+    toolbar.appendChild(countEl);
+
+    const applyFilter = () => {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      for (const row of rows) {
+        const txt = (row.textContent ?? '').toLowerCase();
+        const hasExplicit = Boolean(row.querySelector('.verdict, .verdict-watch, .verdict-skip'));
+        let ok = true;
+        if (activeKey === 'trial') {
+          ok = Boolean(row.querySelector('.verdict')) || (!hasExplicit && (txt.includes('📥') || txt.includes('已在用')));
+        } else if (activeKey === 'star') {
+          ok = Boolean(row.querySelector('.verdict-watch')) || (!hasExplicit && (txt.includes('star 追') || txt.includes('可追蹤')));
+        } else if (activeKey === 'fresh') {
+          ok = !txt.includes('🔁') && !txt.includes('resurface');
+        }
+        if (ok && q) ok = txt.includes(q);
+        row.hidden = !ok;
+        if (ok) shown += 1;
+      }
+      countEl.textContent = `${shown} / ${rows.length} 筆`;
+    };
+
+    for (const item of buttons) {
+      item.btn.addEventListener('click', () => {
+        activeKey = item.key;
+        for (const other of buttons) {
+          other.btn.setAttribute('aria-pressed', String(other.key === activeKey));
+        }
+        applyFilter();
+      });
+    }
+    input.addEventListener('input', applyFilter);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        input.value = '';
+        applyFilter();
+        input.blur();
+      }
+    });
+
+    const container = table.parentElement?.tagName === 'DIV' && !table.parentElement.classList.contains('wrap')
+      ? table.parentElement
+      : table;
+    container.insertAdjacentElement('beforebegin', toolbar);
+    applyFilter();
+  });
+
+  if (firstSearchInput) {
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName ?? '';
+      if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+        e.preventDefault();
+        firstSearchInput.focus();
+      }
+    });
+  }
+
+  const footer = document.querySelector('footer.page');
+  const dateMatch = (document.title ?? '').match(/(\d{4}-\d{2}-\d{2})/);
+  const inReportsDir = location.pathname.includes('/reports/');
+  let footerNavRow = null;
+  if (footer && dateMatch && inReportsDir) {
+    const curDate = dateMatch[1];
+    const shiftDay = (iso, delta) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d + delta));
+      return dt.toISOString().slice(0, 10);
+    };
+    footerNavRow = document.createElement('div');
+    footerNavRow.className = 'footer-nav';
+    const rawLink = document.createElement('a');
+    rawLink.href = `${curDate}.md`;
+    rawLink.textContent = `📄 原始 ${curDate}.md`;
+    footerNavRow.appendChild(rawLink);
+    footer.appendChild(footerNavRow);
+
+    if (location.protocol.startsWith('http')) {
+      for (const [delta, label] of [[-1, '← 前一日'], [1, '後一日 →']]) {
+        const target = `digest-${shiftDay(curDate, delta)}.html`;
+        fetch(target, { method: 'HEAD' })
+          .then((res) => {
+            if (res.ok) {
+              const a = document.createElement('a');
+              a.href = target;
+              a.textContent = `${label} (${shiftDay(curDate, delta)})`;
+              footerNavRow.appendChild(a);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+});
+</script>
+
+</body>
+</html>
