@@ -1,5 +1,4 @@
 import re
-import time
 from datetime import datetime
 
 import httpx
@@ -18,7 +17,6 @@ def _no_throttle(monkeypatch):
     monkeypatch.setattr(reddit, "THROTTLED_RETRY_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(reddit, "_last_request_finished_at", None)
     monkeypatch.setattr(reddit, "_first_request_started_at", None)
-    monkeypatch.setattr(reddit, "_shrunk_page_limits", {})
 
 
 def _cfg(limit: int = 10, **extra) -> SourceConfig:
@@ -230,7 +228,7 @@ async def test_non_json_error_page_yields_no_items(httpx_mock):
 
 
 @pytest.mark.asyncio
-async def test_retries_after_422_halving_limit_and_carries_reduced_limit_to_next_page(
+async def test_retries_422_at_same_limit_and_continues_to_next_page(
     httpx_mock, monkeypatch
 ):
     now_ts = int(datetime(2026, 11, 27, 4, 0, 0).timestamp())
@@ -245,7 +243,7 @@ async def test_retries_after_422_halving_limit_and_carries_reduced_limit_to_next
             "score": 10 + i,
             "num_comments": 1,
         }
-        for i in range(50)
+        for i in range(100)
     ]
     page2 = [
         {
@@ -269,7 +267,7 @@ async def test_retries_after_422_halving_limit_and_carries_reduced_limit_to_next
         items = await fetch(_cfg(limit=2, max_pages=5), client)
 
     reqs = httpx_mock.get_requests()
-    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "50"]
+    assert [r.url.params["limit"] for r in reqs] == ["100", "100", "100"]
     assert "before" not in reqs[1].url.params
     assert "before" in reqs[2].url.params
     assert items[0].title == "Earlier top post"
@@ -289,45 +287,41 @@ async def test_persistent_422_raises_transient_overload_error_with_body_preview(
             await fetch(_cfg(), client)
 
     reqs = httpx_mock.get_requests()
-    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "25"]
+    assert [r.url.params["limit"] for r in reqs] == ["100", "100", "100"]
     assert "HTTP 422" in str(exc.value)
     assert "Timeout. Maybe slow down a bit" in str(exc.value)
     assert classify_error(exc.value) == "transient"
 
 
-_OVERLOAD_BODY = '{"data":null,"error":"Timeout. Maybe slow down a bit"}'
-
 
 @pytest.mark.asyncio
-async def test_422_still_halves_limit_after_total_budget_is_spent(httpx_mock, monkeypatch):
-    # Pipeline-level retries reach the fetcher after the shared budget is gone;
-    # 2026-12-10..13 failures all gave up at limit=100 without shrinking.
-    monkeypatch.setattr(
-        reddit,
-        "_first_request_started_at",
-        time.monotonic() - reddit.TOTAL_BUDGET_SECONDS - 60,
+async def test_422_on_later_page_keeps_items_from_earlier_pages(httpx_mock, monkeypatch):
+    # 2026-12-13 reddit_localllama failed on a `before=` page and the whole
+    # source rendered empty although page 1 had already arrived.
+    now_ts = int(datetime(2026, 12, 13, 4, 0, 0).timestamp())
+    monkeypatch.setattr(reddit, "utcnow", lambda: datetime(2026, 12, 13, 4, 0, 0))
+    page1 = [
+        {
+            "id": f"p1_{i}",
+            "title": f"Page 1 post {i}",
+            "permalink": f"/r/LocalLLaMA/comments/p1_{i}/a/",
+            "created_utc": now_ts - 600 - i * 60,
+            "score": i,
+            "num_comments": 1,
+        }
+        for i in range(100)
+    ]
+    _add_search(httpx_mock, json={"data": page1})
+    _add_search(
+        httpx_mock,
+        status_code=422,
+        text='{"data":null,"error":"Timeout. Maybe slow down a bit"}',
+        is_reusable=True,
     )
-    _add_search(httpx_mock, status_code=422, text=_OVERLOAD_BODY, is_reusable=True)
 
     async with httpx.AsyncClient() as client:
-        with pytest.raises(ArcticShiftOverloadError):
-            await fetch(_cfg(), client)
+        with pytest.raises(ArcticShiftOverloadError) as exc:
+            await fetch(_cfg(limit=2), client)
 
-    reqs = httpx_mock.get_requests()
-    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "25"]
-
-
-@pytest.mark.asyncio
-async def test_shrunk_limit_carries_into_next_fetch_of_same_subreddit(httpx_mock):
-    for _ in range(3):
-        _add_search(httpx_mock, status_code=422, text=_OVERLOAD_BODY)
-    _add_search(httpx_mock, json={"data": _sample_posts()})
-
-    async with httpx.AsyncClient() as client:
-        with pytest.raises(ArcticShiftOverloadError):
-            await fetch(_cfg(), client)
-        items = await fetch(_cfg(), client)
-
-    reqs = httpx_mock.get_requests()
-    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "25", "25"]
-    assert items
+    assert [item.title for item in exc.value.kept] == ["Page 1 post 99", "Page 1 post 98"]
+    assert "before" in httpx_mock.get_requests()[-1].url.params

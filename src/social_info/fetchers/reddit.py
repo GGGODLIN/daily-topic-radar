@@ -20,7 +20,7 @@ import asyncio
 import html
 import re
 import time
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -34,7 +34,6 @@ ARCTIC_SHIFT_SEARCH_URL = "https://arctic-shift.photon-reddit.com/api/posts/sear
 USER_AGENT = "social-info/0.1 (daily AI raw aggregator; personal use)"
 
 PAGE_LIMIT = 100
-MIN_PAGE_LIMIT = 25
 MAX_PAGES_PER_SUBREDDIT = 5
 DEFAULT_DAY_LOOKBACK_HOURS = 30
 _TIME_WINDOW_HOURS: dict[str, int] = {
@@ -57,8 +56,14 @@ class ArcticShiftOverloadError(TimeoutError):
     """Arctic Shift returns HTTP 422 for query timeouts and server overload
     (ArthurHeitmann/arctic_shift#66). Subclassing TimeoutError lets pipeline
     classify_error treat exhausted 422s as transient without relaxing 422 for
-    other fetchers.
+    other fetchers. `kept` carries items built from pages fetched before the
+    failure, matching the pipeline's partial-failure convention.
     """
+
+    def __init__(self, message: str, *, kept: list[Item] | None = None) -> None:
+        super().__init__(message)
+        self.kept = list(kept or [])
+
 
 _REDDIT_INTERNAL_PREFIXES = (
     "https://www.reddit.com",
@@ -75,9 +80,6 @@ _REMOVED_MARKERS = frozenset({"[removed]", "[deleted]"})
 _request_lock = asyncio.Lock()
 _last_request_finished_at: float | None = None
 _first_request_started_at: float | None = None
-# Pipeline retries call fetch() again in the same process; without this they
-# restart at PAGE_LIMIT and repeat the query that just timed out.
-_shrunk_page_limits: dict[str, int] = {}
 
 
 def _clean_text(text: str) -> str:
@@ -192,12 +194,11 @@ def _error_body_preview(resp: httpx.Response) -> str:
 async def _fetch_search_page(
     http: httpx.AsyncClient,
     params: dict[str, Any],
-) -> tuple[list[dict[str, Any]], int]:
-    req_params = dict(params)
-    current_limit = _safe_int(req_params.get("limit")) or PAGE_LIMIT
-    req_params["limit"] = current_limit
-
-    resp = await _get_serialised(http, ARCTIC_SHIFT_SEARCH_URL, req_params)
+) -> list[dict[str, Any]]:
+    # 422 is retried at the same page size: 2026-12-13 probes got 422 and 200
+    # for identical queries minutes apart, and limit=25 failed as often as 100,
+    # so shrinking the page only added requests.
+    resp = await _get_serialised(http, ARCTIC_SHIFT_SEARCH_URL, params)
     for _ in range(MAX_THROTTLED_RETRIES):
         if resp.status_code not in (
             httpx.codes.TOO_MANY_REQUESTS,
@@ -205,23 +206,11 @@ async def _fetch_search_page(
         ):
             break
         wait = _retry_delay(resp)
-        out_of_budget = _budget_left() < wait
-        if resp.status_code == httpx.codes.UNPROCESSABLE_ENTITY:
-            next_limit = max(min(current_limit, MIN_PAGE_LIMIT), current_limit // 2)
-            # A smaller page is the actual 422 remedy, so it is still tried once
-            # the budget is spent; only the backoff sleep is dropped.
-            if out_of_budget and next_limit == current_limit:
-                break
-            current_limit = next_limit
-            req_params["limit"] = current_limit
-            _shrunk_page_limits[str(req_params.get("subreddit", ""))] = current_limit
-            if out_of_budget:
-                wait = 0.0
-        elif out_of_budget:
+        if _budget_left() < wait:
             break
         if wait > 0:
             await asyncio.sleep(wait)
-        resp = await _get_serialised(http, ARCTIC_SHIFT_SEARCH_URL, req_params)
+        resp = await _get_serialised(http, ARCTIC_SHIFT_SEARCH_URL, params)
 
     if resp.status_code == httpx.codes.UNPROCESSABLE_ENTITY:
         preview = _error_body_preview(resp)
@@ -233,13 +222,13 @@ async def _fetch_search_page(
     try:
         payload = resp.json()
     except ValueError:
-        return [], current_limit
+        return []
     if not isinstance(payload, dict):
-        return [], current_limit
+        return []
     data = payload.get("data")
     if not isinstance(data, list):
-        return [], current_limit
-    return [row for row in data if isinstance(row, dict)], current_limit
+        return []
+    return [row for row in data if isinstance(row, dict)]
 
 
 async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
@@ -256,19 +245,22 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
     before_ts: int | None = None
-    page_limit = _shrunk_page_limits.get(subreddit, PAGE_LIMIT)
 
     for _ in range(max(1, max_pages)):
         params: dict[str, Any] = {
             "subreddit": subreddit,
             "after": after_ts,
-            "limit": page_limit,
+            "limit": PAGE_LIMIT,
             "sort": "desc",
         }
         if before_ts is not None:
             params["before"] = before_ts
 
-        batch, page_limit = await _fetch_search_page(http, params)
+        try:
+            batch = await _fetch_search_page(http, params)
+        except ArcticShiftOverloadError as exc:
+            exc.kept = _build_items(candidates, subreddit, limit, source.tier, now)
+            raise
         if not batch:
             break
 
@@ -284,13 +276,23 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
                 seen_ids.add(post_id)
             candidates.append(post)
 
-        if len(batch) < page_limit or oldest_ts is None:
+        if len(batch) < PAGE_LIMIT or oldest_ts is None:
             break
         next_before = oldest_ts - 1
         if next_before <= after_ts or (before_ts is not None and next_before >= before_ts):
             break
         before_ts = next_before
 
+    return _build_items(candidates, subreddit, limit, source.tier, now)
+
+
+def _build_items(
+    candidates: list[dict[str, Any]],
+    subreddit: str,
+    limit: int,
+    tier: int,
+    now: datetime,
+) -> list[Item]:
     usable = [p for p in candidates if not _is_removed_post(p) and _post_url(p, subreddit)]
     usable.sort(
         key=lambda p: (
@@ -317,7 +319,7 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
             canonical_url=canonical_url(link),
             source="reddit",
             source_handle=f"r/{subreddit}",
-            source_tier=source.tier,
+            source_tier=tier,
             posted_at=_post_posted_at(post, now),
             fetched_at=now,
             author=_strip_user_prefix(str(post.get("author") or "").strip()),

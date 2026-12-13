@@ -20,6 +20,7 @@ from social_info.db import Database
 from social_info.dedup import Deduper, compute_item_id, compute_title_hash
 from social_info.fetchers.base import FetchResult, Item
 from social_info.fetchers.linuxdo import LinuxDoFetchError
+from social_info.fetchers.reddit import ArcticShiftOverloadError
 from social_info.observation_pool import ObservationPool
 from social_info.topic_radar import (
     RadarHistory,
@@ -455,6 +456,43 @@ async def test_run_pipeline_b16_non_default_linuxdo_id_keeps_partial_items(
     finally:
         db.close()
         pool.close()
+
+
+async def test_run_pipeline_reddit_overload_keeps_earlier_page_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "state.db")
+    db.init_schema()
+
+    kept_items = [
+        _make_item(
+            url="https://www.reddit.com/r/LocalLLaMA/comments/abc/kept/",
+            title="Reddit Kept One",
+            source="reddit",
+            handle="r/LocalLLaMA",
+            tier=1,
+        ),
+    ]
+
+    async def failing_reddit(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
+        raise ArcticShiftOverloadError("HTTP 422 from Arctic Shift", kept=kept_items)
+
+    monkeypatch.setitem(pipeline.FETCHER_REGISTRY, "reddit", failing_reddit)
+    monkeypatch.setattr(pipeline, "TRANSIENT_RETRY_DELAYS", ())
+
+    config = Config(
+        defaults={},
+        sources=[SourceConfig(id="reddit_localllama", type="reddit", enabled=True, tier=1)],
+    )
+
+    try:
+        new_items, results, _ = await pipeline.run_pipeline(config, db)
+        assert results[0].ok is False
+        assert results[0].error_class == "transient"
+        assert [it.title for it in new_items] == ["Reddit Kept One"]
+        assert results[0].net_new == 1
+    finally:
+        db.close()
 
 
 # 5. known_issues.py

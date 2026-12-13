@@ -257,12 +257,15 @@ async def run_pipeline(
             if pool is not None and not dry_run:
                 pool.record_result(source, result)
 
-    partial_capable_ids = {s.id for s in enabled if s.type in {"linuxdo", "twitter"}}
+    partial_capable_ids = {
+        s.id for s in enabled if s.type in {"linuxdo", "twitter", "reddit"}
+    }
     all_items: list[Item] = []
     for r in results:
-        # A failed source is normally dropped whole. LinuxDO (incomplete window)
-        # and Twitter (partial handle failure) carry already-validated items so
-        # one bad page/handle does not discard paid/collected items, while ok
+        # A failed source is normally dropped whole. LinuxDO (incomplete window),
+        # Twitter (partial handle failure) and Reddit (later Arctic Shift page
+        # overloaded) carry already-validated items so one bad page/handle does
+        # not discard paid/collected items, while ok
         # stays false so failures and KNOWN_ISSUES still surface the gap.
         if not r.ok and not (r.source_id in partial_capable_ids and r.items):
             continue
