@@ -75,6 +75,9 @@ _REMOVED_MARKERS = frozenset({"[removed]", "[deleted]"})
 _request_lock = asyncio.Lock()
 _last_request_finished_at: float | None = None
 _first_request_started_at: float | None = None
+# Pipeline retries call fetch() again in the same process; without this they
+# restart at PAGE_LIMIT and repeat the query that just timed out.
+_shrunk_page_limits: dict[str, int] = {}
 
 
 def _clean_text(text: str) -> str:
@@ -100,9 +103,7 @@ def _is_removed_post(post: dict[str, Any]) -> bool:
     selftext = (post.get("selftext") or "").strip().lower()
     if selftext in _REMOVED_MARKERS:
         return True
-    if not (post.get("title") or "").strip():
-        return True
-    return False
+    return not (post.get("title") or "").strip()
 
 
 def _post_url(post: dict[str, Any], subreddit: str) -> str:
@@ -204,12 +205,20 @@ async def _fetch_search_page(
         ):
             break
         wait = _retry_delay(resp)
-        if _budget_left() < wait:
-            break
+        out_of_budget = _budget_left() < wait
         if resp.status_code == httpx.codes.UNPROCESSABLE_ENTITY:
-            floor = min(current_limit, MIN_PAGE_LIMIT)
-            current_limit = max(floor, current_limit // 2)
+            next_limit = max(min(current_limit, MIN_PAGE_LIMIT), current_limit // 2)
+            # A smaller page is the actual 422 remedy, so it is still tried once
+            # the budget is spent; only the backoff sleep is dropped.
+            if out_of_budget and next_limit == current_limit:
+                break
+            current_limit = next_limit
             req_params["limit"] = current_limit
+            _shrunk_page_limits[str(req_params.get("subreddit", ""))] = current_limit
+            if out_of_budget:
+                wait = 0.0
+        elif out_of_budget:
+            break
         if wait > 0:
             await asyncio.sleep(wait)
         resp = await _get_serialised(http, ARCTIC_SHIFT_SEARCH_URL, req_params)
@@ -247,7 +256,7 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
     before_ts: int | None = None
-    page_limit = PAGE_LIMIT
+    page_limit = _shrunk_page_limits.get(subreddit, PAGE_LIMIT)
 
     for _ in range(max(1, max_pages)):
         params: dict[str, Any] = {

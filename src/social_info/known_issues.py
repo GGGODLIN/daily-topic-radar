@@ -17,7 +17,7 @@ TAIPEI = timezone(timedelta(hours=8))
 
 _REDDIT_HINT = (
     "fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、"
-    "官方公開 API 亦已關申請）。若回 422（ArcticShiftOverloadError，fetcher 已自動縮半單頁 limit 重試最多 2 次仍過載）"
+    "官方公開 API 亦已關申請）。若回 422（ArcticShiftOverloadError，fetcher 已自動縮半單頁 limit（下限 25）重試最多 2 次仍過載，同一 process 內的後續重試沿用縮後 limit）"
     "或 429/5xx，多半是 Arctic Shift 上游限流、過載或維護，稍後跑 "
     "`uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。"
 )

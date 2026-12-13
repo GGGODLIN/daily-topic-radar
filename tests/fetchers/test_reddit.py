@@ -1,4 +1,5 @@
 import re
+import time
 from datetime import datetime
 
 import httpx
@@ -17,6 +18,7 @@ def _no_throttle(monkeypatch):
     monkeypatch.setattr(reddit, "THROTTLED_RETRY_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(reddit, "_last_request_finished_at", None)
     monkeypatch.setattr(reddit, "_first_request_started_at", None)
+    monkeypatch.setattr(reddit, "_shrunk_page_limits", {})
 
 
 def _cfg(limit: int = 10, **extra) -> SourceConfig:
@@ -291,3 +293,41 @@ async def test_persistent_422_raises_transient_overload_error_with_body_preview(
     assert "HTTP 422" in str(exc.value)
     assert "Timeout. Maybe slow down a bit" in str(exc.value)
     assert classify_error(exc.value) == "transient"
+
+
+_OVERLOAD_BODY = '{"data":null,"error":"Timeout. Maybe slow down a bit"}'
+
+
+@pytest.mark.asyncio
+async def test_422_still_halves_limit_after_total_budget_is_spent(httpx_mock, monkeypatch):
+    # Pipeline-level retries reach the fetcher after the shared budget is gone;
+    # 2026-12-10..13 failures all gave up at limit=100 without shrinking.
+    monkeypatch.setattr(
+        reddit,
+        "_first_request_started_at",
+        time.monotonic() - reddit.TOTAL_BUDGET_SECONDS - 60,
+    )
+    _add_search(httpx_mock, status_code=422, text=_OVERLOAD_BODY, is_reusable=True)
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ArcticShiftOverloadError):
+            await fetch(_cfg(), client)
+
+    reqs = httpx_mock.get_requests()
+    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "25"]
+
+
+@pytest.mark.asyncio
+async def test_shrunk_limit_carries_into_next_fetch_of_same_subreddit(httpx_mock):
+    for _ in range(3):
+        _add_search(httpx_mock, status_code=422, text=_OVERLOAD_BODY)
+    _add_search(httpx_mock, json={"data": _sample_posts()})
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ArcticShiftOverloadError):
+            await fetch(_cfg(), client)
+        items = await fetch(_cfg(), client)
+
+    reqs = httpx_mock.get_requests()
+    assert [r.url.params["limit"] for r in reqs] == ["100", "50", "25", "25"]
+    assert items
