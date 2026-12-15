@@ -249,6 +249,9 @@ def check_credit_drain(quota_now, quota_hist, watched_pids: set[str], end_dt: da
       if not isinstance(w, dict):
         continue
       limit = w.get("limit")
+      # 請求次數窗（如 OpenRouter「Free models」每日 1,000 次）只是用量配額，耗用不代表扣點。
+      if w.get("unit") == "requests":
+        continue
       if w.get("unit") and isinstance(limit, (int, float)) and limit > 0:
         limits[(entry["provider"], user, w.get("name"))] = float(limit)
 

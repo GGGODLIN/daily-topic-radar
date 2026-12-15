@@ -415,6 +415,23 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.assertNotIn("免費點數被扣", res.stdout)
     self.assertIn("點數監看 2 個帳號", res.stdout)
 
+  def test_credit_watch_ignores_request_count_windows(self):
+    # OpenRouter's "Free models" window counts daily requests (unit=requests); using it is not a credit charge.
+    self.write_credit_fixture(
+      wb_credits_points=[("2026-12-02T10:00:00Z", 100), ("2026-12-03T10:00:00Z", 100)],
+      wb_total_points=[],
+    )
+    quota = json.loads(self.quota_file.read_text())
+    quota[0]["windows"].append({"name": "Free models", "used": 56, "remaining": 44, "limit": 1000, "unit": "requests"})
+    self.quota_file.write_text(json.dumps(quota))
+    hist = json.loads(self.quota_hist_file.read_text())
+    hist[0]["lines"].append({"name": "Free models", "points": [
+      {"at": "2026-12-02T20:00:00Z", "left": 100}, {"at": "2026-12-03T10:00:00Z", "left": 44}]})
+    self.quota_hist_file.write_text(json.dumps(hist))
+    res = self.run_audit()
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertNotIn("免費點數被扣", res.stdout)
+
   def test_credit_watch_known_bad_flags_drain_without_double_counting(self):
     unsafe_out = self.root / "unsafe.txt"
     self.write_credit_fixture(
