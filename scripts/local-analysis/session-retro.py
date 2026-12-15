@@ -1115,6 +1115,10 @@ def stage_args(args):
                       for unit in previous["units"] if not unit["pass"])
       failures.extend(parts_failed)
       items = [item for item in items if item["unit"] not in reused]
+      report_paths = {item["unit"]: Path(item["report_path"]) for item in items}
+      for failure in failures:
+        if failure["unit"] in report_paths:
+          failure["report_exists"] = report_paths[failure["unit"]].exists()
   payload = {"stage": args.stage, "plan_path": str(Path(args.plan).resolve()), "models": plan["models"],
              "effort": plan.get("efforts", {}).get("read" if args.stage == "reading" else "verify" if args.stage == "verify" else "merge", plan["effort"]), "concurrency": plan["concurrency"], "items": items, "confirmed": False,
              "run_id": plan["run_id"], "focus": plan["focus"], "depth": plan["depth"],

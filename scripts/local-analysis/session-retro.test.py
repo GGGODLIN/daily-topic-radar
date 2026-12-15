@@ -459,6 +459,23 @@ class RetroCLI(unittest.TestCase):
     self.validate(path, "reading", [good])
     self.assertEqual(self.stage(path, "reading")["items"], [])
 
+  def test_reading_retry_reports_whether_the_assigned_report_exists_now(self):
+    path, _ = self.prepare([user()])
+    item = self.stage(path, "reading")["items"][0]
+    report_path = Path(item["report_path"])
+    transcript = self.transcript(item, self.report(item, status="partial"))
+    self.validate(path, "reading", [transcript], code=2)
+
+    for exists in (True, False):
+      with self.subTest(report_exists=exists):
+        if not exists:
+          report_path.unlink()
+        retry = self.stage(path, "reading")
+        self.assertEqual(retry["items"][0]["report_path"], str(report_path))
+        failure = retry["failures"][0]
+        self.assertEqual(failure["unit"], item["unit"])
+        self.assertIs(failure.get("report_exists"), exists)
+
   def test_read_receipts_unicode_history_and_quote_normalization(self):
     text = 'Unicode 合法  Output too large history "quoted"'
     path, plan = self.prepare([user(text)])
