@@ -508,11 +508,18 @@ def excerpt(events, write_line, mode, user_cap=12000, near_cap=12000, near_turns
 RELAY = 'http://127.0.0.1:8317/v1'
 KEYS_ENV = Path.home() / '.cli-proxy-api' / 'keys.env'
 CLAUDE_BIN = Path.home() / '.local' / 'bin' / 'claude'
-NATIVE_CONFIG_DIRS = (
-    Path.home() / '.claude',
-    Path.home() / '.claude-team-s',
-    Path.home() / '.claude-team-p',
-)
+def _discover_native_config_dirs():
+    home = Path.home()
+    dirs = [home / '.claude']
+    team_dirs = sorted(p for p in home.glob('.claude-team-*') if p.is_dir())
+    if team_dirs:
+        dirs.extend(team_dirs)
+    else:
+        dirs.extend([home / '.claude-team-s', home / '.claude-team-p'])
+    return tuple(dirs)
+
+
+NATIVE_CONFIG_DIRS = _discover_native_config_dirs()
 QUOTA_CACHE_DIR = Path.home() / '.claude' / 'cache'
 NATIVE_STRIP_PREFIXES = (
     'ANTHROPIC_', 'CLAUDE_CODE_', 'CLAUDECODE', 'CLAUDE_PID',

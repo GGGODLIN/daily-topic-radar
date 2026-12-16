@@ -16,7 +16,15 @@ mkdir -p "$OUT_DIR" "$LOG_DIR"
 log() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
 
 CLAUDE_ROOT="$HOME/.claude"
-LOCK_DIRS=("$HOME/.claude-team-s" "$HOME/.claude-team-p")
+LOCK_DIRS=()
+shopt -s nullglob
+for _team_dir in "$HOME"/.claude-team-*; do
+  [[ -d "$_team_dir" && ! -L "$_team_dir" ]] && LOCK_DIRS+=("$_team_dir")
+done
+shopt -u nullglob
+if (( ${#LOCK_DIRS[@]} == 0 )); then
+  LOCK_DIRS=("$HOME/.claude-team-s" "$HOME/.claude-team-p")
+fi
 # 必備共享項目（只要 ~/.claude 底下存在，雙 Team 目錄就必須有 symlink；缺席會讓 CC 或驗證器靜默找不到檔）
 REQUIRED_SHARED=(
   CLAUDE.md
@@ -154,7 +162,7 @@ done
 {
   echo "# Claude symlink drift report ($DATE)"
   echo ""
-  echo "**目標**：偵測 \`~/.claude-team-s\` / \`~/.claude-team-p\` 內被 claude binary atomic write 拆 symlink 變 real file/dir 的 entries，以及必備或跨帳號不對稱的缺失共享 symlink。"
+  echo "**目標**：偵測 \`~/.claude-team-*\` 內被 claude binary atomic write 拆 symlink 變 real file/dir 的 entries，以及必備或跨帳號不對稱的缺失共享 symlink。"
   echo ""
   echo "**Whitelist（不算 drift）**："
   echo "- **updater / OS ephemeral state**（atomic write 必拆 symlink，2026-07-31 拍板）：\`.claude.json\` / \`.claude.json.backup.*\` / \`backups/\` / \`.DS_Store\` / \`.last-update-result.json\`"
@@ -179,7 +187,8 @@ done
     echo "## 修復指令"
     echo ""
     echo '```bash'
-    echo 'for lock in $HOME/.claude-team-s $HOME/.claude-team-p; do'
+    echo 'for lock in "$HOME"/.claude-team-*; do'
+    echo '  [[ -d "$lock" && ! -L "$lock" ]] || continue'
     echo '  cd "$lock"'
     echo '  shopt -s nullglob dotglob 2>/dev/null'
     echo '  for name in *; do'

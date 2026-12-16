@@ -121,6 +121,30 @@ class RepairTemplateTest(unittest.TestCase):
       self.assertIn("Missing shared symlink count: **0**", report2)
       self.assertIn("✅ 無 drift 且無缺漏", report2)
 
+  def test_discovers_third_team_dir_dynamically(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      home = Path(temporary)
+      default = home / ".claude"
+      team_p = home / ".claude-team-p"
+      team_s = home / ".claude-team-s"
+      team_s4 = home / ".claude-team-s4"
+      for d in (default, team_p, team_s, team_s4):
+        d.mkdir()
+      (default / "workflows").mkdir()
+      (team_p / "workflows").symlink_to(default / "workflows")
+      (team_s / "workflows").symlink_to(default / "workflows")
+      # team_s4 is missing workflows symlink -> must be detected dynamically
+      script = home / "scan.sh"
+      source = SCRIPT.read_text()
+      setting = 'REPO_DIR="/Users/linhancheng/code/social-info"'
+      script.write_text(source.replace(setting, f'REPO_DIR="{home}"'))
+      env = {**os.environ, "HOME": str(home), "LOCAL_ANALYSIS_DATE": "fixture-3rd"}
+      result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+      self.assertEqual(result.returncode, 0, result.stderr)
+      report = (home / "reports/local-analysis/fixture-3rd-symlink-drift.md").read_text()
+      self.assertIn("Missing shared symlink count: **1**", report)
+      self.assertIn(f"`{team_s4 / 'workflows'}`", report)
+
 
 if __name__ == "__main__":
   unittest.main()
