@@ -15,7 +15,7 @@ class RepairTemplateTest(unittest.TestCase):
       home = Path(temporary)
       default = home / ".claude"
       default.mkdir()
-      protected = [".claude.json", ".claude.json.backup.fixture", "backups", "policy-limits.json", ".DS_Store", ".last-update-result.json", "mcp-needs-auth-cache.json", "remote-settings.json", "state", "dev-mods", "policy-limits.json.stamp.json", "stats-cache.json"]
+      protected = [".claude.json", ".claude.json.backup.fixture", "backups", "policy-limits.json", ".DS_Store", ".last-update-result.json", "mcp-needs-auth-cache.json", "remote-settings.json", "state", "dev-mods", "policy-limits.json.stamp.json", "stats-cache.json", "rm-guard"]
       signatures = [
         "policy-limits.json.signature-iat.json",
         "policy-limits.json.signature.json",
@@ -34,7 +34,7 @@ class RepairTemplateTest(unittest.TestCase):
         "remote-settings.json.signature-iat.json.backup",
         "remote-settings.json.signature.json.backup",
       ]
-      directories = {"backups", "state", "dev-mods"}
+      directories = {"backups", "state", "dev-mods", "rm-guard"}
       for root in (default, home / ".claude-team-s", home / ".claude-team-p"):
         root.mkdir(exist_ok=True)
         for name in protected + repairable:
