@@ -114,6 +114,8 @@ def parse_report(path):
     lines = path.read_text().splitlines()
   except OSError as error:
     raise ValueError(f"cannot read {path}: {error}") from error
+  if len(lines) == 1 and (lines[0] == "SD 卡不在，本週跳過" or lines[0].startswith("SD 卡不在，本週跳過：")):
+    return []
   candidates = []
   current = None
   section_count = 0

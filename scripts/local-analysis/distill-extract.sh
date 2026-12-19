@@ -9,6 +9,9 @@
 # Ledger 是 derived cache——cleanupPeriodDays=3650，任何時候都能從 jsonl 全量重建。
 set -euo pipefail
 
+# shellcheck source=scripts/local-analysis/ccsi-skip-notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ccsi-skip-notice.sh"
+
 OUT_DIR="${DISTILL_OUT_DIR:-$HOME/code/social-info/reports/local-analysis}"
 LEDGER="$OUT_DIR/distill-candidates.jsonl"
 CHECKPOINT="$OUT_DIR/distill-extract.checkpoint"
@@ -24,7 +27,8 @@ else
 fi
 
 if [[ "$WINDOW_START" == ????-??-??' '??:??:?? ]]; then
-  SINCE=$(date -j -f '%Y-%m-%d %H:%M:%S' "$WINDOW_START" '+%Y-%m-%dT%H:%M:%S%z')
+  since_compact=$(date -j -f '%Y-%m-%d %H:%M:%S' "$WINDOW_START" '+%Y-%m-%dT%H:%M:%S%z')
+  SINCE="${since_compact%??}:${since_compact: -2}"
 else
   SINCE="$WINDOW_START"
 fi
@@ -35,7 +39,7 @@ handle_ccsi_failure() {
   local status="$1" diagnostic
   diagnostic=$(cat "$TMP_NEW.err")
   if [ "$status" -eq 3 ]; then
-    printf 'SD 卡不在，本週跳過 %s\n' "${diagnostic//$'\n'/ }"
+    ccsi_skip_notice "$diagnostic"
     exit 0
   fi
   printf '%s\n' "$diagnostic" >&2

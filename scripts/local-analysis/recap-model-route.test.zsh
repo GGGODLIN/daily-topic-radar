@@ -20,9 +20,12 @@ cat > "$fixture/bin/ccsi" <<'SH'
 #!/bin/bash
 set -euo pipefail
 [[ "$1" == ls ]] || exit 2
-if [[ "$2" == --refresh ]]; then
-  printf '%s\n' "$RECAP_PROJECTS_ROOT/session.jsonl"
-fi
+for arg in "$@"; do
+  if [[ "$arg" == --refresh ]]; then
+    printf '%s\n' "$RECAP_PROJECTS_ROOT/session.jsonl"
+    break
+  fi
+done
 SH
 chmod +x "$fixture/bin/ccsi"
 printf '%s\n' '{"type":"user","timestamp":"2026-10-21T01:00:00Z","message":{"content":"沒看到workflow啊"}}' > "$projects/session.jsonl"

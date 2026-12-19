@@ -20,7 +20,7 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
-if sys.flags.safe_path:
+if getattr(sys.flags, "safe_path", False) or sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / '.claude' / 'scripts' / 'lib'))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
@@ -1331,6 +1331,10 @@ def cmd_report(args):
     if notice := meta.get('transcript_skip'):
         _atomic_write_text(out, notice)
         return
+    if 'transcript_since' in meta and not meta.get('transcript_pending'):
+        # A previous publication must not authorize a cursor commit for this attempt.
+        meta['transcript_pending'] = True
+        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False))
     labels, notes = load_scan(run_dir)
     flagged, failed = [], []
     for rel, recs in sorted(notes.items()):

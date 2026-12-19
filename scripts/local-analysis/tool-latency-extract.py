@@ -34,12 +34,12 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-if sys.flags.safe_path:
+if getattr(sys.flags, "safe_path", False) or sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
-from session_jsonl import transcript_skip_notice
+from session_jsonl import transcript_skip_notice, transcripts_under_root
 
 WINDOW_DAYS = 7
 CAP_SECONDS = 15 * 60
@@ -603,8 +603,7 @@ def main():
   try:
     files = sorted(map(Path, list_transcripts(**query)), key=lambda path: (path.parent, path.name))
     if root_override := os.environ.get("TOOL_LATENCY_PROJECTS"):
-      root = Path(root_override).expanduser().absolute()
-      files = [path for path in files if path.is_relative_to(root)]
+      files = list(transcripts_under_root(files, Path(root_override).expanduser()))
     report = render(collect(files, bounds), bounds)
     check_transcript_sources(**query)
   except TranscriptSourcesUnavailable as error:

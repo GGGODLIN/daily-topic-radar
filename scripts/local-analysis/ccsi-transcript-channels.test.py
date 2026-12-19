@@ -1,10 +1,12 @@
 import base64
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -17,21 +19,31 @@ SCRIPTS = {
 }
 DATE = '2026-08-14'
 WINDOW_START = '2026-08-13T12:00:00Z'
-MISSING = 'cc: /Volumes/Test Archive/claude-projects'
-SKIP = f'SD 卡不在，本週跳過 {MISSING}\n'
+SOURCES = ('/Volumes/Test Archive/claude-projects', '/Volumes/Other Archive/codex')
+MISSING = '\n'.join(f'ccsi: source unavailable: {source}' for source in SOURCES)
+SKIP = 'SD 卡不在，本週跳過：' + '、'.join(SOURCES) + '\n'
+SKIP_NO_SOURCE = 'SD 卡不在，本週跳過：ccsi 未列出不在的來源\n'
 NORMAL_REPORT = '# Daily Recap fixture\n\n## 2026-08-14\n\n正文。'
 FAKE_CCSI = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 argv = sys.argv[1:]
 assert argv[0] == 'ls', argv
-with open(os.environ['CALLS'], 'a') as log:
+calls = Path(os.environ['CALLS'])
+previous = [json.loads(line) for line in calls.read_text().splitlines()]
+with calls.open('a') as log:
     log.write(json.dumps(argv) + '\\n')
 refresh = '--refresh' in argv
-python_check = not refresh and argv.index('--since') < argv.index('--subagents')
-code = int(os.environ['REFRESH_STATUS' if refresh else 'PYTHON_CHECK_STATUS' if python_check else 'CHECK_STATUS'])
-if code:
-    print((os.environ['PYTHON_MISSING'] if python_check else os.environ['MISSING']) if code == 3 else 'fixture: index unavailable', file=sys.stderr)
+first_recap_check = (os.environ['ITEM'] == 'M9' and not refresh
+                     and not any('--refresh' not in call for call in previous))
+code = int(os.environ['REFRESH_STATUS' if refresh else 'PYTHON_CHECK_STATUS' if first_recap_check else 'CHECK_STATUS'])
+if code == 3:
+    print('scanned=12 updated=1 failed=1 rows=111 took=2.3s', file=sys.stderr)
+    if os.environ['MISSING']:
+        print(os.environ['MISSING'], file=sys.stderr)
+    print('fixture: unrelated diagnostic', file=sys.stderr)
+elif code:
+    print('fixture: index unavailable', file=sys.stderr)
 if refresh:
     # Even a faulty producer that emitted a partial list must not advance state on failure.
     vendors = {argv[i + 1] for i, arg in enumerate(argv) if arg == '--vendor'}
@@ -89,6 +101,8 @@ class Channels(unittest.TestCase):
                         "prompt = sys.argv[-1]\n"
                         "files = next((line.split('=', 1)[1] for line in prompt.splitlines() if line.startswith('SESSION_PATHS_FILE=')), None)\n"
                         "Path(os.environ['PROMPT_CAPTURE']).write_text(prompt + (Path(files).read_text() if files else ''))\n"
+                        "session_paths = os.environ.get('SESSION_PATHS_FILE')\n"
+                        "Path(os.environ['PATHS_CAPTURE']).write_text(json.dumps([session_paths, Path(session_paths).read_text() if session_paths else None]))\n"
                         f"print(json.dumps({{'type': 'assistant', 'message': {{'content': [{{'type': 'text', 'text': {NORMAL_REPORT!r}}}]}}}}))\n"
                         "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False}))\n")
         self.calls = self.base / 'ccsi.calls'
@@ -104,13 +118,14 @@ class Channels(unittest.TestCase):
         self.rba_ledger = self.out / 'rba-verify-ledger.jsonl'
         self.rba_ledger.write_text('{"session":"protected"}\n')
         self.prompt = self.base / 'prompt'
+        self.paths_capture = self.base / 'paths.json'
 
     @staticmethod
     def executable(path, content):
         path.write_text(content)
         path.chmod(0o700)
 
-    def invoke(self, item, refresh=0, check=0, mode='sample', python_skip=False, extra_args=(), root_alias=None, python_check=0, vendor_paths=None):
+    def invoke(self, item, refresh=0, check=0, mode='sample', python_skip=False, extra_args=(), root_alias=None, python_check=0, vendor_paths=None, sources=MISSING, tz='UTC', list_path=None):
         if python_skip:
             (self.scripts / 'recap-user-batches.py').write_text(
                 'import sys\nfrom pathlib import Path\n'
@@ -118,31 +133,23 @@ class Channels(unittest.TestCase):
                 f"manifest = out / 'manifest.json'\nmanifest.write_text({SKIP!r})\nprint(manifest)\n"
             )
         path = HERE / SCRIPTS[item]
-        source = path.read_text()
-        if any(line.startswith(('OUT_DIR="/Users/linhancheng/code/social-info', 'REPO_DIR="/Users/linhancheng/code/social-info'))
-               for line in source.splitlines()):
-            # Relocate the dispatcher baseline's literal output directory for safe replay.
-            source = source.replace('/Users/linhancheng/code/social-info', str(self.repo))
-            source = source.replace('/Users/linhancheng/.local/bin:', f'{self.bin}:')
-            path = self.scripts / path.name
-            path.write_text(source)
-        env = dict(HOME=str(self.home), TMPDIR=str(self.base), TZ='UTC',
+        env = dict(HOME=str(self.home), TMPDIR=tempfile.gettempdir(), TZ=tz, ITEM=item,
                    PATH=f'{self.bin}:{os.environ["PATH"]}', CALLS=str(self.calls),
-                   TRANSCRIPTS=f'{self.archived}\n', REFRESH_STATUS=str(refresh), CHECK_STATUS=str(check), PYTHON_CHECK_STATUS=str(python_check), MISSING=MISSING,
-                   PYTHON_MISSING='ccsi: source unavailable: /Volumes/Test Archive/claude-projects',
+                   TRANSCRIPTS=f'{list_path or self.archived}\n', REFRESH_STATUS=str(refresh),
+                   CHECK_STATUS=str(check), PYTHON_CHECK_STATUS=str(python_check), MISSING=sources,
                    DISTILL_OUT_DIR=str(self.out), RECAP_REPO_DIR=str(self.repo), RECAP_DATE=DATE,
                    RECAP_WINDOW_END='2026-08-14T12:00:00Z', RECAP_CLAUDE_BIN=str(self.bin / 'claude'),
                    RECAP_LOG_DIR=str(self.base / 'logs'), PROMPT_CAPTURE=str(self.prompt),
+                   PATHS_CAPTURE=str(self.paths_capture),
                    RBA_LEDGER=str(self.rba_ledger), RBA_DATE=DATE)
         if vendor_paths is not None:
             env['VENDOR_PATHS'] = json.dumps([(vendor, str(path)) for vendor, path in vendor_paths])
         cmd = ['bash', str(path)]
         if root_alias is not None:
             env['RBA_PROJECTS_DIR'] = str(root_alias)
-            env['TRANSCRIPTS'] = f'{self.archived.resolve()}\n'
+            if list_path is None:
+                env['TRANSCRIPTS'] = f'{self.archived.resolve()}\n'
         if item == 'M10' and mode == 'finalize':
-            env['MISSING'] = 'ccsi: source unavailable: /Volumes/Test Archive/claude-projects'
-            env['PYTHON_CHECK_STATUS'] = str(check)
             cmd = ['python3', '-B', str(HERE / 'rba-verify-finalize.py'), '--date', DATE,
                    '--ledger', str(self.rba_ledger), '--report', str(self.out / f'{DATE}-rba-verify.md')]
         if item == 'M8':
@@ -156,7 +163,7 @@ class Channels(unittest.TestCase):
         if item == 'M7':
             args += ['--vendor', 'codex']
         args += ['--subagents', 'include' if item == 'M7' else 'exclude']
-        cutoffs = {'M6': '2020-01-02T03:04:05+0000', 'M8': '2026-08-08T00:00:00.000Z',
+        cutoffs = {'M6': '2020-01-02T03:04:05+00:00', 'M8': '2026-08-08T00:00:00.000Z',
                    'M9': WINDOW_START, 'M10': '2026-08-08T00:00:00.000Z'}
         if item == 'M7':
             actual = self.recorded()[0]
@@ -184,12 +191,12 @@ class Channels(unittest.TestCase):
             return self.out / f'{DATE}-recap.md'
         return None
 
-    def assert_skip(self, item, result):
+    def assert_skip(self, item, result, expected=SKIP):
         self.assertEqual(result.returncode, 0, result.stderr)
         if item == 'M10':
-            self.assertEqual(json.loads(result.stdout), {'eligible': 0, 'samples': [], 'skip_reason': SKIP.strip()})
+            self.assertEqual(json.loads(result.stdout), {'eligible': 0, 'samples': [], 'skip_reason': expected.strip()})
         else:
-            self.assertEqual(self.report(item).read_text() if self.report(item) else result.stdout, SKIP)
+            self.assertEqual(self.report(item).read_text() if self.report(item) else result.stdout, expected)
         self.assertEqual(self.checkpoint.read_text(), '2020-01-02 03:04:05\n')
         self.assertNotIn('fixture', self.ledger.read_text())
         self.assertEqual(self.previous.read_text(), 'previous report\n')
@@ -201,13 +208,13 @@ class Channels(unittest.TestCase):
             batches = packet.pop('batches', [])
             self.assertEqual(packet, {'date': DATE, 'due': True, 'last_success_date': None, 'days_since': None,
                                      'eligible': 0, 'sample_count': 0, 'audit_nonce': '0' * 64,
-                                     'attempt_nonce': '0' * 64, 'challenge': '0' * 64, 'skip_reason': SKIP.strip()})
+                                     'attempt_nonce': '0' * 64, 'challenge': '0' * 64, 'skip_reason': expected.strip()})
             self.assertEqual(batches, [
                 {'index': i, 'range': {'start': i * 2 - 1, 'end': i * 2}, 'path': '', 'audit_nonce': '0' * 64}
                 for i in range(1, 11)
             ])
             self.assertEqual(sorted(p.name for p in self.out.glob(f'{DATE}-evidence-level*')), [f'{DATE}-evidence-level.md'])
-        print(f'{item} skip body={SKIP.strip()!r}, checkpoint={self.checkpoint.read_text().strip()!r}', flush=True)
+        print(f'{item} skip body={expected.strip()!r}, checkpoint={self.checkpoint.read_text().strip()!r}', flush=True)
 
     def test_a1_success_uses_one_refresh_and_preserves_results(self):
         result = self.invoke(self.item)
@@ -225,6 +232,12 @@ class Channels(unittest.TestCase):
         if self.item == 'M9':
             self.assertEqual(self.report(self.item).read_text(), f'{NORMAL_REPORT}\n')
             self.assertIn(str(self.archived), self.prompt.read_text())
+            session_paths, listed = json.loads(self.paths_capture.read_text())
+            self.assertEqual((session_paths, listed), (
+                next(line.split('=', 1)[1] for line in self.prompt.read_text().splitlines()
+                     if line.startswith('SESSION_PATHS_FILE=')),
+                f'{self.archived}\n',
+            ))
         if self.item == 'M10':
             self.assertEqual(json.loads(result.stdout), {'eligible': 1, 'samples': [
                 {'session': 'fixture', 'invoke': '2026-08-14T02:00:00.000Z', 'path': str(self.archived)}]})
@@ -233,14 +246,17 @@ class Channels(unittest.TestCase):
     def test_a2_initial_unavailable_publishes_only_skip(self):
         result = self.invoke(self.item, refresh=3)
         self.assertTrue(self.recorded(), 'no strict list to detect unavailable sources')
-        self.assertEqual(self.recorded(), [self.args(self.item)])
         self.assert_skip(self.item, result)
+        self.assertEqual(self.recorded(), [self.args(self.item)])
+
+    def test_a2_missing_source_details_uses_fixed_notice(self):
+        self.assert_skip(self.item, self.invoke(self.item, refresh=3, sources=''), SKIP_NO_SOURCE)
 
     def test_a2_recheck_unavailable_publishes_only_skip(self):
         result = self.invoke(self.item, check=3)
         self.assertTrue(self.recorded(), 'no strict recheck before publishing')
-        self.assertEqual(self.recorded(), [self.args(self.item), *self.expected_rechecks()])
         self.assert_skip(self.item, result)
+        self.assertEqual(self.recorded(), [self.args(self.item), *self.expected_rechecks()])
 
     def assert_failures_preserve_state(self, refresh, check):
         if self.report(self.item):
@@ -330,8 +346,12 @@ def recap_end_to_end_test(self):
 def recap_real_python_skip_test(self):
     result = self.invoke('M9', python_check=3)
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.recorded(), [self.args('M9'), self.expected_rechecks()[0]])
-    self.assertEqual(self.report('M9').read_text(), 'SD 卡不在，本週跳過：/Volumes/Test Archive/claude-projects\n')
+    refresh, recheck = self.recorded()
+    self.assertEqual(refresh, self.args('M9'))
+    self.assertEqual(recheck[:2], ['ls', '--strict'])
+    self.assertEqual(dict(zip(recheck[2::2], recheck[3::2])),
+                     {'--vendor': 'cc', '--since': '2026-08-13T12:00:00+00:00', '--subagents': 'exclude'})
+    self.assertEqual(self.report('M9').read_text(), SKIP)
     self.assertFalse(self.prompt.exists())
 
 
@@ -355,16 +375,18 @@ def rba_publication_test(self):
         self.assertEqual(report.read_text(), 'previous valid report\n')
         self.assertEqual(self.rba_ledger.read_bytes(), ledger_before)
         self.assertFalse(manifest.exists())
-    with self.subTest(check=3):
+    for diagnostic, expected in ((MISSING, SKIP), ('', SKIP_NO_SOURCE)):
         self.calls.write_text('')
-        skipped = self.invoke('M10', check=3, mode='finalize', extra_args=args)
+        skipped = self.invoke('M10', check=3, mode='finalize', extra_args=args, sources=diagnostic)
         self.assertEqual(skipped.returncode, 0, skipped.stderr)
         self.assertEqual(self.recorded(), [['ls', '--strict', '--vendor', 'cc', '--since',
                                            '2026-08-08T00:00:00.000Z', '--subagents', 'exclude']])
-        self.assertEqual(report.read_text(), 'SD 卡不在，本週跳過：/Volumes/Test Archive/claude-projects\n')
+        self.assertEqual(report.read_text(), expected)
         self.assertEqual(self.rba_ledger.read_bytes(), ledger_before)
         self.assertFalse(manifest.exists())
-        self.assertEqual(json.loads(skipped.stdout)['skip_reason'], report.read_text().strip())
+        self.assertEqual(json.loads(skipped.stdout), {
+            'ok': True, 'report_path': str(report), 'skip_reason': expected.strip(),
+        })
     recovered = self.invoke('M10', mode='finalize', extra_args=args)
     self.assertEqual(recovered.returncode, 0, recovered.stderr)
     self.assertEqual(json.loads(manifest.read_text())['eligible'], 1)
@@ -374,6 +396,24 @@ def rba_publication_test(self):
 
 
 M10.test_finalizer_rechecks_before_report_or_ledger_writes = rba_publication_test
+
+
+def rba_sampler_skip_publication_test(self):
+    report = self.out / f'{DATE}-rba-verify.md'
+    report.write_text('previous valid report\n')
+    primary = {'eligible': 0, 'samples': []}
+    verifier = {'missed_claims': [], 'false_greens': []}
+    args = [flag for name, data in (('primary', primary), ('verifier', verifier))
+            for flag in (f'--{name}-b64', base64.b64encode(json.dumps(data).encode()).decode())]
+    run = self.invoke('M10', mode='finalize', refresh=3, extra_args=args)
+    self.assertEqual(run.returncode, 0, run.stderr)
+    self.assertEqual(json.loads(run.stdout), {'ok': True, 'report_path': str(report), 'skip_reason': SKIP.strip()})
+    self.assertEqual(report.read_text(), SKIP)
+    self.assertEqual(self.rba_ledger.read_text(), '{"session":"protected"}\n')
+    self.assertFalse(report.with_suffix('.json').exists())
+
+
+M10.test_legacy_finalizer_publishes_sanitized_sampler_skip = rba_sampler_skip_publication_test
 
 
 
@@ -427,14 +467,81 @@ M8.test_custom_root_alias_matches_physical_index_path = alias_root_test
 M10.test_custom_root_alias_matches_physical_index_path = alias_root_test
 
 
+def missing_transcript_test(self):
+    report = self.report('M8')
+    report.write_text('previous valid report\n')
+    physical = self.archived.parent.parent.resolve()
+    alias = self.base / 'alternate archive spelling'
+    alias.symlink_to(physical, target_is_directory=True)
+    for root, missing in ((None, self.archived.with_name('gone.jsonl')),
+                          (physical, alias / 'project' / 'removed' / 'gone.jsonl')):
+        with self.subTest(root=root, missing=missing):
+            self.calls.write_text('')
+            result = self.invoke('M8', root_alias=root, list_path=missing)
+            self.assertNotEqual(result.returncode, 0, 'a listed file that cannot be opened is not an empty scan')
+            self.assertIn('ENOENT', result.stderr)
+            self.assertIn(str(missing), result.stderr)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(report.read_text(), 'previous valid report\n')
+
+
+M8.test_listed_file_open_failure_is_not_silently_skipped = missing_transcript_test
+
+
+class ScheduledPythonCompatibility(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.python = Path('/usr/bin/python3')
+        if not cls.python.is_file():
+            raise unittest.SkipTest('/usr/bin/python3 is unavailable; Python 3.9 not checked')
+        version = subprocess.check_output([str(cls.python), '--version'], text=True).strip()
+        if not version.startswith('Python 3.9.'):
+            raise unittest.SkipTest(f'{version} is not Python 3.9')
+        print(f'System interpreter: {version}', flush=True)
+
+    def test_channel_entrypoints_load(self):
+        for name in ('memory-origin.py', 'tool-latency-extract.py', 'rba-verify-finalize.py'):
+            for flags in ((), ('-I',)):
+                with self.subTest(name=name, flags=flags):
+                    run = subprocess.run([str(self.python), '-B', *flags, str(HERE / name), '--help'],
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f'usage: {name}', run.stdout)
+                    print(f'{name} {list(flags)}: {run.stdout.splitlines()[0]}', flush=True)
+
+    def test_distill_since_is_parseable_in_python_39(self):
+        fixture = M6('test_a1_success_uses_one_refresh_and_preserves_results')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        result = fixture.invoke('M6', tz='Asia/Taipei')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        since = fixture.recorded()[0][-1]
+        run = subprocess.run([str(self.python), '-B', '-c',
+                              'import sys; from datetime import datetime; print(datetime.fromisoformat(sys.argv[1]).isoformat())',
+                              since], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), '2020-01-02T03:04:05+08:00')
+        self.assertEqual(since, run.stdout.strip())
+        print(f'distill ccsi --since: {since}', flush=True)
+
+
 class MigrationGuard(unittest.TestCase):
     @unittest.skipUnless(os.getenv('CCSI_MIGRATION_TEST_MANIFEST'), 'supply the controller’s temporary manifest')
     def test_a6_migrated_sources_pass_guard(self):
         checker = Path.home() / '.claude/scripts/check-ccsi-transcript-migrations.py'
-        result = subprocess.run(['python3', str(checker), '--manifest', os.environ['CCSI_MIGRATION_TEST_MANIFEST']],
+        manifest = Path(os.environ['CCSI_MIGRATION_TEST_MANIFEST'])
+        entries = json.loads(manifest.read_text())
+        self.assertEqual({row['id']: [Path(path).resolve() for path in row['paths']]
+                          for row in entries if row['migrated'] and row['id'] in SCRIPTS},
+                         {item: [HERE / name] for item, name in SCRIPTS.items()})
+        result = subprocess.run([sys.executable, '-B', str(checker), '--manifest', str(manifest)],
                                 capture_output=True, text=True, check=False)
         print(result.stdout.strip(), flush=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        expected = sum(row['migrated'] for row in entries)
+        checked = re.search(r'檢查了 (\d+) 支', result.stdout)
+        self.assertIsNotNone(checked, result.stdout)
+        self.assertEqual(int(checked.group(1)), expected, result.stdout)
 
 
 if __name__ == '__main__':

@@ -367,7 +367,7 @@ cp "$T/previous-registry" "$M3_REG"
 m3_run() {
   CCSI_FIXTURE_ROOT="$archive" CCSI_FIXTURE_LOG="$M3_LOG" python3 "$SCRIPT" \
     --date 2026-11-24 --out "$M3_REPORT" --skills-dir "$T/skills" --commands-dir "$T/commands" \
-    --registry "$M3_REG" --claude-git-dir '' --repo-roots ''
+    --registry "$M3_REG" --claude-git-dir '' --repo-roots '' "$@"
 }
 rc=0
 m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
@@ -386,6 +386,18 @@ assert calls == [["ls", "--refresh", "--strict", "--vendor", "cc", "--since", st
                  ["ls", "--strict", "--vendor", "cc", "--since", start, "--subagents", "exclude"]], calls
 assert abs((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=120) - dt.datetime.fromisoformat(start)).total_seconds()) < 30, start
 PY
+
+physical=$(cd -P -- "$T/archive" && pwd -P)
+alias="$T/archive alias"
+ln -s "$physical" "$alias"
+for selected in "$physical" "$alias"; do
+  listed="$physical"
+  if [ "$selected" = "$physical" ]; then listed="$alias"; fi
+  rc=0
+  CCSI_FIXTURE_PATHS="$listed/project/session.jsonl" m3_run --projects-dir "$selected" > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+  check "M3 explicit root ${selected##*/} / listed ${listed##*/} exits zero" test "$rc" -eq 0
+  check "M3 explicit root ${selected##*/} / listed ${listed##*/} counts the main transcript" grep -q '掃 1 個 jsonl' "$M3_REPORT"
+done
 
 for phase in LIST CHECK; do
   cp "$T/previous-report" "$M3_REPORT"

@@ -4,6 +4,9 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 2
 fi
 
+# shellcheck source=scripts/local-analysis/ccsi-skip-notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ccsi-skip-notice.sh" || exit "$?"
+
 cd /
 set -euo pipefail
 
@@ -35,9 +38,10 @@ write_skip() {
 }
 
 handle_ccsi_failure() {
-  local status="$1" diagnostic="$2"
+  local status="$1" diagnostic="$2" notice
   if [ "$status" -eq 3 ]; then
-    write_skip "SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }"
+    notice=$(ccsi_skip_notice "$diagnostic")
+    write_skip "$notice"
   fi
   printf '%s\n' "$diagnostic" >&2
   exit "$status"
@@ -86,6 +90,7 @@ if [ "$MODE" != '--prepare-inputs' ]; then
   trap cleanup_staged EXIT
 fi
 SESSION_PATHS_FILE="$INPUT_DIR/session-paths.txt"
+export SESSION_PATHS_FILE
 CCSI_ERR="$INPUT_DIR/ccsi.err"
 ccsi ls --refresh --strict --vendor cc --subagents exclude --since "$WINDOW_START" > "$SESSION_PATHS_FILE" 2>"$CCSI_ERR" || handle_ccsi_failure "$?" "$(cat "$CCSI_ERR")"
 USER_MESSAGES_MANIFEST="$(python3 -I -B "$REPO_DIR/scripts/local-analysis/recap-user-batches.py" \

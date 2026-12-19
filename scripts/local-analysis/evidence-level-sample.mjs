@@ -341,8 +341,14 @@ class TranscriptSourcesUnavailable extends Error {}
 
 const ccsiResult = (result) => {
   if (result.error) throw result.error
+  if (result.status === 3) {
+    const prefix = 'ccsi: source unavailable: '
+    const sources = result.stderr.split(/\r?\n/)
+      .filter((line) => line.startsWith(prefix) && line.length > prefix.length)
+      .map((line) => line.slice(prefix.length))
+    throw new TranscriptSourcesUnavailable(sources.length ? sources.join('、') : 'ccsi 未列出不在的來源')
+  }
   const diagnostic = result.stderr.trim()
-  if (result.status === 3) throw new TranscriptSourcesUnavailable(diagnostic.replace(/\r?\n/g, ' '))
   if (result.status !== 0) throw new Error(diagnostic || `ccsi ls failed (${result.status ?? result.signal})`)
   return result.stdout
 }
@@ -377,7 +383,18 @@ const filterTranscriptRoot = (files, root) => {
   if (canonicalRoot == null) return []
   if (canonicalRoot === canonicalTranscriptPath(defaultRoot)) return files
   const prefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`
-  return files.filter((file) => file.startsWith(prefix) || canonicalTranscriptPath(file)?.startsWith(prefix))
+  return files.filter((file) => {
+    if (file.startsWith(prefix)) return true
+    // Ancestors can still establish membership when a listed file has disappeared.
+    let ancestor = file
+    for (;;) {
+      const canonical = canonicalTranscriptPath(ancestor)
+      if (canonical != null) return canonical === canonicalRoot || canonical.startsWith(prefix)
+      const parent = path.dirname(ancestor)
+      if (parent === ancestor) return false
+      ancestor = parent
+    }
+  })
 }
 
 const JSONL_READ_CHUNK_BYTES = 1024 * 1024
@@ -486,13 +503,7 @@ const readLongJsonlLine = (fd, buffer, fragments, chunk, rowIndex, onLine) => {
 }
 
 const forEachJsonlLine = (file, buffer, startMs, endExclusiveMs, onLine) => {
-  let fd
-  try {
-    fd = fs.openSync(file, 'r')
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return
-    throw error
-  }
+  const fd = fs.openSync(file, 'r')
   const fragments = []
   let fragmentBytes = 0
   let rowIndex = 0
@@ -1844,7 +1855,7 @@ const sampleSkipPacket = (duePacket) => {
 const reportUnavailableSources = (error, reports, date, duePacket = null) => {
   if (!(error instanceof TranscriptSourcesUnavailable)) throw error
   const report = reportPathFor(reports, date)
-  const skipReason = `SD 卡不在，本週跳過${error.message ? ` ${error.message}` : ''}`
+  const skipReason = `SD 卡不在，本週跳過：${error.message}`
   ensurePrivateDirectory(reports)
   replaceFile(report, `${skipReason}\n`)
   const packet = duePacket == null

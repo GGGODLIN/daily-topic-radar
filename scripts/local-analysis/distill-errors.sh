@@ -4,6 +4,9 @@
 # 抽取引擎 = ~/.claude/scripts/extract-errors.py（vendored 自 EveryInc/compound-engineering，2026-07-11 抽件）
 set -uo pipefail
 
+# shellcheck source=scripts/local-analysis/ccsi-skip-notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ccsi-skip-notice.sh" || exit "$?"
+
 OUT_DIR="${DISTILL_OUT_DIR:-$HOME/code/social-info/reports/local-analysis}"
 OUT="$OUT_DIR/distill-errors.txt"
 EXTRACTOR="$HOME/.claude/scripts/extract-errors.py"
@@ -16,7 +19,7 @@ handle_ccsi_failure() {
   local status="$1" diagnostic notice
   diagnostic=$(cat "$CCSI_ERR")
   if [ "$status" -eq 3 ]; then
-    notice="SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }"
+    notice=$(ccsi_skip_notice "$diagnostic") || exit "$?"
     mkdir -p "$OUT_DIR" && printf '%s\n' "$notice" > "$OUT" || exit "$?"
     printf '%s\n' "$notice"
     exit 0

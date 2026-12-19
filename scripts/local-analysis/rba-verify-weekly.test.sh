@@ -19,9 +19,12 @@ cat > "$TMP/bin/ccsi" <<'SH'
 #!/bin/bash
 set -euo pipefail
 [[ "$1" == ls ]] || exit 2
-if [[ "$2" == --refresh ]]; then
-  find "$RBA_PROJECTS_DIR" -maxdepth 2 -type f -name '*.jsonl'
-fi
+for arg in "$@"; do
+  if [[ "$arg" == --refresh ]]; then
+    find "$RBA_PROJECTS_DIR" -maxdepth 2 -type f -name '*.jsonl'
+    break
+  fi
+done
 SH
 chmod +x "$TMP/bin/ccsi"
 export PATH="$TMP/bin:$PATH"

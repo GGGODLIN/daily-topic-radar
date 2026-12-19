@@ -30,6 +30,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
 
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from session_jsonl import transcripts_under_root
+
 DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 TRANSCRIPT_QUERY = {"vendors": ["cc"], "subagents": "include"}
 
@@ -800,7 +805,6 @@ def analyze_projects(
 
     # The receipt counts historical main paths even outside the analysis and trend windows.
     paths = list_transcripts(**TRANSCRIPT_QUERY)
-    roots = {projects_dir.absolute(), projects_dir.resolve()} if restrict_to_root else set()
     main_paths = []
     subagents_by_dir = defaultdict(list)
     for path in paths:
@@ -808,8 +812,9 @@ def analyze_projects(
         if f.parent.name == "subagents":
             subagents_by_dir[f.parent].append(f)
         elif "subagents" not in f.parts and f.parent.name not in NON_SESSION_PROJECT_DIRS:
-            if not roots or f.parent.parent in roots:
-                main_paths.append(f)
+            main_paths.append(f)
+    if restrict_to_root:
+        main_paths = list(transcripts_under_root(main_paths, projects_dir, depth=2))
 
     for f in sorted(main_paths):
         total_all_time += 1

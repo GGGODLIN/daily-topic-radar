@@ -38,6 +38,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
 
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from session_jsonl import transcripts_under_root
+
 CMD_RE = re.compile(r"<command-name>/([A-Za-z0-9_-]+)</command-name>")
 DUAL_RE = re.compile(r"invokable (manually|via)|手動|slash command|also invokable", re.IGNORECASE)
 BARE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -800,9 +805,7 @@ def main():
   except CcsiError as exc:
     return handle_transcript_error(exc, args.out)
   if args.projects_dir is not None:
-    root = Path(args.projects_dir)
-    roots = {root.absolute(), root.resolve()}
-    paths = [path for path in paths if Path(path).parent.parent in roots]
+    paths = transcripts_under_root(paths, Path(args.projects_dir), depth=2)
   auto, manual, files = scan(paths, set(inventory), args.alert_window_days, args.dead_window_days, now, scan_cut)
 
   name_only = set()

@@ -33,9 +33,9 @@ def _load_script(name, filename):
 
 trx = _load_script("trx_test", "tool-reliability-extract.py")
 rec = _load_script("rec_test", "recurring-errors-extract.py")
+from ccsi_transcripts import dedupe_codex_rollouts as shared_dedupe
 
 PASS = FAIL = 0
-
 
 def check(name, want, got):
     global PASS, FAIL
@@ -45,6 +45,8 @@ def check(name, want, got):
     else:
         print(f"  FAIL  {name}\n        want {want!r}\n        got  {got!r}")
         FAIL += 1
+
+check("dedupe is supplied by the shared ccsi helper", True, session_jsonl.dedupe_codex_rollouts is shared_dedupe)
 
 
 print("\n=== parse_iso_utc：有效與邊界輸入 ===")

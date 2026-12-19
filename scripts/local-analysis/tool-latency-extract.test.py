@@ -457,5 +457,23 @@ for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
       check(f'{label} archived report', True, run.returncode == 0 and '`fixture.py` 中位數 2.0 秒 → 8.0 秒' in run.stdout)
 
 
+with tempfile.TemporaryDirectory() as temp:
+  home = Path(temp).resolve()
+  physical = home / 'archive'
+  alias = home / 'archive alias'
+  source = physical / 'p' / 'slow.jsonl'
+  write(source, [row for i in range(10) for row in
+                 call(PREV_DAY, i * 20, f'old-{i}', 2, 'python3 /x/fixture.py') +
+                 call(CUR_DAY, i * 20, f'new-{i}', 8, 'python3 /x/fixture.py')])
+  alias.symlink_to(physical, target_is_directory=True)
+  script = Path(__file__).with_name('tool-latency-extract.py')
+  for selected, listed in ((physical, alias), (alias, physical)):
+    env = {**ccsi_env(home, paths=[listed / 'p' / 'slow.jsonl']),
+           'HOME': str(home), 'TZ': 'UTC', 'TOOL_LATENCY_PROJECTS': str(selected)}
+    run = subprocess.run([sys.executable, '-I', '-B', str(script), '--report', '--date', DAY.isoformat()],
+                         env=env, capture_output=True, text=True)
+    check(f'M13 explicit root {selected.name} / listed {listed.name}', True,
+          run.returncode == 0 and '`fixture.py` 中位數 2.0 秒 → 8.0 秒' in run.stdout)
+
 print(f"\n{PASS} PASS / {FAIL} FAIL")
 sys.exit(1 if FAIL else 0)

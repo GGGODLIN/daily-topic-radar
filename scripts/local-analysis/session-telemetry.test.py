@@ -161,6 +161,23 @@ class SessionTelemetryTest(unittest.TestCase):
         self.assertEqual((roles["impl"], roles["review_verify"]), (1, 0))
         self.assertEqual(parsed["quality_receipt"]["tool_use_id_crosscheck"]["matched_tids"], 1)
 
+    def test_explicit_root_matches_both_alias_directions(self):
+        env, _, _, _ = self.ccsi_cli_fixture()
+        physical = Path(env['HOME']).resolve() / '.claude' / 'projects'
+        alias = Path(self.tmp.name) / 'projects alias'
+        alias.symlink_to(physical, target_is_directory=True)
+        for root, listed in ((physical, alias), (alias, physical)):
+            with self.subTest(root=root, listed=listed):
+                paths = [listed / 'project' / name for name in ('session.jsonl', 'session/subagents/listed.jsonl')]
+                run = subprocess.run([sys.executable, '-B', str(SCRIPT_PY), '--date', str(self.ref_date),
+                                      '--format', 'json', '--projects-dir', str(root)],
+                                     env={**env, 'CCSI_FIXTURE_PATHS': '\n'.join(map(str, paths))},
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                parsed = json.loads(run.stdout)
+                self.assertEqual(parsed['metric4_tokens_and_models']['subagent']['output_tokens'], 13)
+                self.assertEqual(parsed['quality_receipt']['tool_use_id_crosscheck']['matched_tids'], 1)
+
     def test_ccsi_source_loss_writes_only_skip_notice(self):
         for phase in ("LIST", "CHECK"):
             with self.subTest(phase=phase):

@@ -2,34 +2,16 @@
 
 import datetime as dt
 import os
+import pwd
 import sys
 from functools import cache
 from pathlib import Path
 
 
-def dedupe_codex_rollouts(paths):
-    """Keep one path per Codex rollout basename; leave Claude paths untouched."""
-    mirror = Path.home() / ".claude/projects/codex"
-    mirror_roots = (mirror, mirror.resolve())
-
-    def priority(path):
-        # The original can have events not yet copied by rsync. A vanished original cannot win.
-        return path.is_file(), not any(path.is_relative_to(root) for root in mirror_roots)
-
-    result = []
-    positions = {}
-    for path in paths:
-        candidate = Path(path)
-        name = candidate.name
-        if name.startswith("rollout-") and name.endswith(".jsonl"):
-            if name in positions:
-                position = positions[name]
-                if priority(candidate) > priority(Path(result[position])):
-                    result[position] = path
-                continue
-            positions[name] = len(result)
-        result.append(path)
-    return result
+CCSI_LIB = str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib")
+if CCSI_LIB not in sys.path:
+    sys.path.insert(0, CCSI_LIB)
+from ccsi_transcripts import dedupe_codex_rollouts as dedupe_codex_rollouts
 
 
 def transcript_relative_paths(paths, root):
@@ -58,10 +40,20 @@ def project_transcript_paths(paths, root, *, include_other_roots):
             yield path
 
 
-def transcript_skip_notice(stderr):
+def transcripts_under_root(paths, root, *, depth=None):
+    """Match an explicit root by physical paths without changing the listed spelling."""
+    root = root.resolve()
+    for path in paths:
+        physical = Path(path).resolve()
+        if physical.is_relative_to(root) and (depth is None or len(physical.relative_to(root).parts) == depth):
+            yield path
+
+
+def transcript_skip_notice(stderr, *, fallback=""):
     prefix = "ccsi: source unavailable: "
     sources = [line.removeprefix(prefix) for line in stderr.splitlines() if line.startswith(prefix)]
-    return "SD 卡不在，本週跳過" + ("：" + "、".join(sources) if sources else "") + "\n"
+    details = "、".join(sources) or fallback
+    return "SD 卡不在，本週跳過" + ("：" + details if details else "") + "\n"
 
 
 def parse_iso_utc(ts):

@@ -377,6 +377,16 @@ with tempfile.TemporaryDirectory() as td:
         since = dt.datetime.fromisoformat(calls[0][calls[0].index("--since") + 1])
         check("M2 default start remains 180 days back", True, abs((since - want_since).total_seconds()) < 30)
 
+    physical = archive.parent.resolve()
+    alias = root / 'archive alias'
+    alias.symlink_to(physical, target_is_directory=True)
+    for selected, listed in ((physical, alias), (alias, physical)):
+        run = subprocess.run([sys.executable, '-B', str(SCRIPT_PY), '--dry-run'], capture_output=True, text=True,
+                             env={**env, 'TOOL_RELIABILITY_PROJECTS_DIR': str(selected),
+                                  'CCSI_FIXTURE_PATHS': str(listed / 'project' / 'current.jsonl')})
+        check(f'M2 explicit root {selected.name} / listed {listed.name}', (0, 'DRY-RUN scanned=1 pairs=22 groups=1'),
+              (run.returncode, run.stdout.split(' elapsed=')[0]))
+
     for phase in ("LIST", "CHECK"):
         data.write_bytes(previous_data)
         out.write_bytes(previous_report)

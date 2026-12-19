@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=scripts/local-analysis/ccsi-skip-notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ccsi-skip-notice.sh"
+
 PROJECTS_DIR="${RBA_PROJECTS_DIR:-}"
 LEDGER="${RBA_LEDGER:-$HOME/code/social-info/reports/local-analysis/rba-verify-ledger.jsonl}"
 DAYS="${RBA_DAYS:-7}"
@@ -32,10 +35,11 @@ if [ -z "$MANIFEST" ] && [ -n "$DATE" ]; then
 fi
 
 handle_ccsi_failure() {
-  local status="$1" diagnostic
+  local status="$1" diagnostic notice
   diagnostic=$(cat "$TMP/ccsi.err")
   if [ "$status" -eq 3 ]; then
-    jq -cn --arg reason "SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }" '{eligible: 0, samples: [], skip_reason: $reason}'
+    notice=$(ccsi_skip_notice "$diagnostic")
+    jq -cn --arg reason "$notice" '{eligible: 0, samples: [], skip_reason: $reason}'
     exit 0
   fi
   printf '%s\n' "$diagnostic" >&2

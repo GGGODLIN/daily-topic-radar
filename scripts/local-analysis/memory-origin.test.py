@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1212,8 +1213,42 @@ class NativeClaudeFallbackTest(unittest.TestCase):
 
 
 class CcsiMemoryOriginTest(unittest.TestCase):
+    def test_republishing_same_run_with_unavailable_source_revokes_cursor_commit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            run_dir = home / 'run'
+            run_dir.mkdir()
+            since = '1970-01-01T00:16:40+00:00'
+            (run_dir / 'meta.json').write_text(json.dumps({
+                'next_since': 2000, 'transcript_pending': True, 'transcript_since': since,
+            }))
+            cursor, report = home / 'cursor.json', home / 'report.md'
+            before = b'{"since_epoch":1000,"from_run":"prior"}\n'
+            cursor.write_bytes(before)
+            env = {**ccsi_env(home, paths=[]), 'HOME': str(home)}
+            prefix = [sys.executable, '-I', '-B', str(HERE / 'memory-origin.py')]
+            publish = [*prefix, 'report', '--run-dir', str(run_dir), '--date', '2026-10-20',
+                       '--out', str(report), '--silent-if-empty']
+            commit = [*prefix, 'commit-cursor', '--run-dir', str(run_dir), '--cursor', str(cursor)]
+            premature = subprocess.run(commit, env=env, capture_output=True, text=True)
+            self.assertEqual((premature.returncode, premature.stdout, cursor.read_bytes()), (0, '', before))
+            first = subprocess.run(publish, env=env, capture_output=True, text=True)
+            self.assertEqual((first.returncode, report.read_text()), (0, '__SILENT__\n'), first.stderr)
+            second = subprocess.run(publish, env={**ccsi_env(home, paths=[], recheck=3), 'HOME': str(home)},
+                                    capture_output=True, text=True)
+            self.assertEqual((second.returncode, report.read_text()), (0, UNAVAILABLE), second.stderr)
+            blocked = subprocess.run(commit, env=env, capture_output=True, text=True)
+            self.assertEqual(blocked.returncode, 0, blocked.stderr)
+            self.assertEqual(cursor.read_bytes(), before)
+            self.assertEqual(blocked.stdout, '')
+            recovered = subprocess.run(publish, env=env, capture_output=True, text=True)
+            self.assertEqual((recovered.returncode, report.read_text()), (0, '__SILENT__\n'), recovered.stderr)
+            advanced = subprocess.run(commit, env=env, capture_output=True, text=True)
+            self.assertEqual((advanced.returncode, json.loads(cursor.read_text())['since_epoch']), (0, 2000))
+            self.assertEqual(ccsi_calls(home), [expected_calls(since)[1]] * 3)
+            print('M11 same run: published → skipped, cursor=1000 → republished, cursor=2000', flush=True)
+
     def test_changed_scan_cursor_and_report_commit(self):
-        import sys
         for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
             with self.subTest(listing=listing, recheck=recheck), tempfile.TemporaryDirectory() as temp:
                 home = Path(temp).resolve()

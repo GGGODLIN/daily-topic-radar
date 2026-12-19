@@ -51,7 +51,8 @@ from pathlib import Path
 if sys.flags.safe_path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from session_jsonl import dedupe_codex_rollouts, parse_iso_utc as _parse_ts_dt
+from session_jsonl import dedupe_codex_rollouts, transcripts_under_root
+from session_jsonl import parse_iso_utc as _parse_ts_dt
 
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
@@ -487,8 +488,7 @@ def main():
     try:
         files = list_transcripts(**query)
         if root is not None:
-            roots = {root.absolute(), root.resolve()}
-            files = [path for path in files if any(Path(path).is_relative_to(root) for root in roots)]
+            files = transcripts_under_root(files, root)
         files = sorted(dedupe_codex_rollouts(files), key=lambda path: path.split(os.sep))
         agg = defaultdict(lambda: [0, 0])
         added = 0

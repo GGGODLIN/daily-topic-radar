@@ -13,8 +13,9 @@ import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
-if sys.flags.safe_path:
-  sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if getattr(sys.flags, "safe_path", False) or SCRIPT_DIR not in sys.path:
+  sys.path.insert(0, SCRIPT_DIR)
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources
 from session_jsonl import transcript_skip_notice
@@ -453,7 +454,7 @@ def main():
     try:
       check_transcript_sources(vendors=["cc"], since=f"{cutoff.isoformat()}T00:00:00.000Z", subagents="exclude")
     except TranscriptSourcesUnavailable as error:
-      return publish_skip(report_path, transcript_skip_notice(error.stderr).rstrip("\n"))
+      return publish_skip(report_path, transcript_skip_notice(error.stderr, fallback="ccsi 未列出不在的來源").rstrip("\n"))
     except CcsiError as error:
       print(error, file=sys.stderr)
       return error.returncode
