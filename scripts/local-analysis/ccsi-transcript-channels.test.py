@@ -500,9 +500,10 @@ class MigrationGuard(unittest.TestCase):
         entries = json.loads(inventory.read_text(encoding='utf-8'))
         expected_paths = {item: [str(HERE / name)] for item, name in SCRIPTS.items()}
         expected_paths['M9'].insert(0, str(HERE / 'recap-user-batches.py'))
+        # Point every social-info entry at the tree under test; the live checkout may hold other sessions' uncommitted edits.
+        live_prefix = '~/Desktop/projects/social-info/scripts/local-analysis/'
         for row in entries:
-            if row['id'] in expected_paths:
-                row['paths'] = [str(HERE / Path(path).name) for path in row['paths']]
+            row['paths'] = [str(HERE / Path(path).name) if path.startswith(live_prefix) else path for path in row['paths']]
         self.assertEqual({row['id']: row['paths'] for row in entries if row['migrated'] and row['id'] in expected_paths},
                          expected_paths)
         with tempfile.TemporaryDirectory() as temp:
