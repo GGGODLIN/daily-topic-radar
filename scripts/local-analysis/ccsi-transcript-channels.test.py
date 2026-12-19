@@ -1,7 +1,6 @@
 import base64
 import json
 import os
-import re
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -526,22 +525,28 @@ class ScheduledPythonCompatibility(unittest.TestCase):
 
 
 class MigrationGuard(unittest.TestCase):
-    @unittest.skipUnless(os.getenv('CCSI_MIGRATION_TEST_MANIFEST'), 'supply the controller’s temporary manifest')
     def test_a6_migrated_sources_pass_guard(self):
-        checker = Path.home() / '.claude/scripts/check-ccsi-transcript-migrations.py'
-        manifest = Path(os.environ['CCSI_MIGRATION_TEST_MANIFEST'])
-        entries = json.loads(manifest.read_text())
-        self.assertEqual({row['id']: [Path(path).resolve() for path in row['paths']]
-                          for row in entries if row['migrated'] and row['id'] in SCRIPTS},
-                         {item: [HERE / name] for item, name in SCRIPTS.items()})
-        result = subprocess.run([sys.executable, '-B', str(checker), '--manifest', str(manifest)],
-                                capture_output=True, text=True, check=False)
-        print(result.stdout.strip(), flush=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        default_checker = Path.home() / '.claude/scripts/check-ccsi-transcript-migrations.py'
+        checker = Path(os.environ.get('CCSI_MIGRATION_TEST_CHECKER', default_checker)).expanduser().resolve()
+        self.assertTrue(checker.is_file(), f'migration checker not found: {checker}')
+        inventory = checker.parent / 'lib/ccsi-transcript-migrations.json'
+        entries = json.loads(inventory.read_text(encoding='utf-8'))
+        expected_paths = {item: [str(HERE / name)] for item, name in SCRIPTS.items()}
+        expected_paths['M9'].insert(0, str(HERE / 'recap-user-batches.py'))
+        for row in entries:
+            if row['id'] in expected_paths:
+                row['paths'] = [str(HERE / Path(path).name) for path in row['paths']]
+        self.assertEqual({row['id']: row['paths'] for row in entries if row['migrated'] and row['id'] in expected_paths},
+                         expected_paths)
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = Path(temp) / 'manifest.json'
+            manifest.write_text(json.dumps(entries), encoding='utf-8')
+            result = subprocess.run([sys.executable, '-B', str(checker), '--manifest', str(manifest)],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         expected = sum(row['migrated'] for row in entries)
-        checked = re.search(r'檢查了 (\d+) 支', result.stdout)
-        self.assertIsNotNone(checked, result.stdout)
-        self.assertEqual(int(checked.group(1)), expected, result.stdout)
+        self.assertEqual(result.stdout.strip(), f'檢查了 {expected} 支／清單共 {len(entries)} 支')
+        print(result.stdout.strip(), flush=True)
 
 
 if __name__ == '__main__':
