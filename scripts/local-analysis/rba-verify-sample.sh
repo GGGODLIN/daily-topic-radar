@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-PROJECTS_DIR="${RBA_PROJECTS_DIR:-$HOME/.claude/projects}"
+PROJECTS_DIR="${RBA_PROJECTS_DIR:-}"
 LEDGER="${RBA_LEDGER:-$HOME/code/social-info/reports/local-analysis/rba-verify-ledger.jsonl}"
 DAYS="${RBA_DAYS:-7}"
 DATE="${RBA_DATE:-}"
@@ -31,25 +31,47 @@ if [ -z "$MANIFEST" ] && [ -n "$DATE" ]; then
   MANIFEST="$(dirname "$LEDGER")/${DATE}-rba-verify.json"
 fi
 
+handle_ccsi_failure() {
+  local status="$1" diagnostic
+  diagnostic=$(cat "$TMP/ccsi.err")
+  if [ "$status" -eq 3 ]; then
+    printf 'SD 卡不在，本週跳過 %s\n' "${diagnostic//$'\n'/ }"
+    exit 0
+  fi
+  printf '%s\n' "$diagnostic" >&2
+  exit "$status"
+}
+
+check_transcript_sources() {
+  ccsi ls --strict --vendor cc --subagents exclude --since "$CUTOFF" >/dev/null 2>"$TMP/ccsi.err" || handle_ccsi_failure "$?"
+}
+
+SCAN_MANIFEST="$TMP/scan-manifest"
+ccsi ls --refresh --strict --vendor cc --subagents exclude --since "$CUTOFF" > "$SCAN_MANIFEST" 2>"$TMP/ccsi.err" || handle_ccsi_failure "$?"
+if [ -n "$PROJECTS_DIR" ]; then
+  PROJECTS_DIR=$(cd -P -- "$PROJECTS_DIR" && pwd -P)
+  default_projects=$(cd -P -- "$HOME/.claude/projects" 2>/dev/null && pwd -P) || default_projects=''
+  if [ "$PROJECTS_DIR" = "$default_projects" ]; then
+    PROJECTS_DIR=''
+  fi
+fi
+
+in_projects_dir() {
+  local file="$1" directory prefix="${PROJECTS_DIR%/}/"
+  [[ -z "$PROJECTS_DIR" || "$file" == "$prefix"* ]] && return 0
+  directory=$(cd -P -- "$(dirname "$file")" 2>/dev/null && pwd -P) || return 1
+  [[ "$directory/" == "$prefix"* ]]
+}
+
 if [ -n "$DATE" ] && [ -f "$MANIFEST" ]; then
-  jq -e -c --arg date "$DATE" '
+  report=$(jq -e -c --arg date "$DATE" '
     select(type == "object" and .date == $date and (.eligible | type == "number") and (.samples | type == "array"))
     | {eligible, samples: [.samples[] | {session, invoke, path}]}
     | select((.samples | length) == ([.eligible, 3] | min))
-  ' "$MANIFEST"
+  ' "$MANIFEST")
+  check_transcript_sources
+  printf '%s\n' "$report"
   exit 0
-fi
-
-SCAN_MANIFEST="$TMP/scan-manifest"
-if [ ! -d "$PROJECTS_DIR" ]; then
-  exit 1
-fi
-FIND_ERR="$TMP/find.err"
-if ! find "$PROJECTS_DIR" -maxdepth 2 -type f -name '*.jsonl' -print0 > "$SCAN_MANIFEST" 2>"$FIND_ERR"; then
-  if grep -qv 'No such file or directory' "$FIND_ERR"; then
-    cat "$FIND_ERR" >&2
-    exit 1
-  fi
 fi
 
 if [ -n "$DATE" ] && [ -f "$LEDGER" ]; then
@@ -73,7 +95,8 @@ if [ -n "$DATE" ] && [ -f "$LEDGER" ]; then
         exit 1
       fi
       path=""
-      while IFS= read -r -d '' candidate; do
+      while IFS= read -r candidate; do
+        in_projects_dir "$candidate" || continue
         case "$candidate" in
           */subagents/*|*widget-log*) continue ;;
         esac
@@ -93,6 +116,7 @@ if [ -n "$DATE" ] && [ -f "$LEDGER" ]; then
     expected_count="$eligible"
     [ "$expected_count" -le 3 ] || expected_count=3
     [ "$pinned_count" -eq "$expected_count" ] || exit 1
+    check_transcript_sources
     jq -cn --argjson eligible "$eligible" --argjson samples "$samples_json" '{eligible: $eligible, samples: $samples}'
     exit 0
   fi
@@ -105,7 +129,8 @@ else
 fi
 
 : > "$CANDIDATES"
-while IFS= read -r -d '' file; do
+while IFS= read -r file; do
+  in_projects_dir "$file" || continue
   case "$file" in
     */subagents/*|*widget-log*|*/-private-tmp-*/*|*/-tmp-*/*) continue ;;
   esac
@@ -157,4 +182,5 @@ else
   samples_json="$(jq -c --argjson middle "$middle" --argjson last "$last" '[.[0], .[$middle], .[$last]]' <<< "$candidates_json")"
 fi
 
+check_transcript_sources
 jq -cn --argjson eligible "$count" --argjson samples "$samples_json" '{eligible: $eligible, samples: $samples}'

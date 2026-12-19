@@ -13,8 +13,9 @@ const nonce = '1'.repeat(64)
 const attempt = '2'.repeat(64)
 const challenge = '5'.repeat(64)
 const reauditNonce = '6'.repeat(64)
+const skipReason = 'SD 卡不在，本週跳過 ccsi: source unavailable: /Volumes/Test Archive'
 
-const run = async ({ withPass = false, manyPass = false, batch2Empty = false, badPrimaryIndex = false, badReauditIndex = false, copiedMembers = false, topViolations } = {}) => {
+const run = async ({ withPass = false, manyPass = false, batch2Empty = false, badPrimaryIndex = false, badReauditIndex = false, copiedMembers = false, topViolations, skipAt, rba = false } = {}) => {
   const calls = []
   const batches = Array.from({ length: 10 }, (_, index) => ({
     index: index + 1,
@@ -27,6 +28,15 @@ const run = async ({ withPass = false, manyPass = false, batch2Empty = false, ba
   const agent = async (prompt, options) => {
     calls.push({ prompt, options })
     const label = options.label
+    if (label === 'rba-verify-primary') return skipAt === 'primary' ? { skip_reason: skipReason } : {
+      eligible: 1, samples: [{ session: 'fixture', invoke: `${date}T12:00:00Z`, path: '/fixture/session.jsonl',
+        topic: 'fixture', claims: [], R1: 'PASS', R2: 'PASS', R3: 'PASS', note: '' }],
+    }
+    if (label === 'rba-verify-verifier') return { missed_claims: [], false_greens: [] }
+    if (label === 'rba-verify-finalizer') return { ok: true, report_path: `${out}/${date}-rba-verify.md`, skip_reason: skipReason }
+    if (label === 'evidence-level-sampler' && skipAt === 'sample' || label === 'evidence-level-finalizer' && skipAt === 'finalize') {
+      return { date, report: `${out}/${date}-evidence-level.md`, skip_reason: skipReason }
+    }
     if (label === 'evidence-level-due') return { date, due: true, last_success_date: null, days_since: null }
     if (label === 'evidence-level-sampler') return {
       date, due: true, last_success_date: null, days_since: null, eligible: 20, sample_count: 20,
@@ -84,7 +94,7 @@ const run = async ({ withPass = false, manyPass = false, batch2Empty = false, ba
     return { summary: 'fixture', report_markdown: 'fixture report', deferred_writeback: '' }
   }
   const compiled = new AsyncFunction('args', 'phase', 'log', 'parallel', 'agent', source.replace('export const meta =', 'const meta ='))
-  const result = await compiled({ date, weekday: 7, external_recap: true }, () => {}, () => {}, (items) => Promise.all(items.map((item) => item())), agent)
+  const result = await compiled({ date, weekday: rba ? 2 : 7, external_recap: true, ...(rba ? { only_channels: ['rba-verify'] } : {}) }, () => {}, () => {}, (items) => Promise.all(items.map((item) => item())), agent)
   return { result, calls }
 }
 
@@ -144,4 +154,43 @@ test('workflow rejects an invalid primary index and a copied members table', asy
     assert.equal(result.failed.includes('evidence-level'), true)
     assert.equal(calls.some(({ options }) => options.label === 'evidence-level-finalizer'), false)
   }
+})
+
+
+test('workflow accepts evidence source skips at sample and final publication', async () => {
+  for (const skipAt of ['sample', 'finalize']) {
+    const { result, calls } = await run({ skipAt })
+    const channel = result.channels.find(({ key }) => key === 'evidence-level')
+    assert.equal(channel?.summary, skipReason, `${skipAt} skip must be surfaced without audit numbers`)
+    assert.equal(channel.report_path, `${out}/${date}-evidence-level.md`)
+    assert.equal(result.failed.includes('evidence-level'), false)
+    const sampler = calls.find(({ options }) => options.label === 'evidence-level-sampler')
+    assert.equal(sampler.options.schema.properties.skip_reason.type, 'string')
+    if (skipAt === 'sample') {
+      assert.deepEqual(calls.filter(({ options }) => options.label.startsWith('evidence-level-')).map(({ options }) => options.label),
+        ['evidence-level-due', 'evidence-level-sampler'])
+    } else {
+      const finalizer = calls.find(({ options }) => options.label === 'evidence-level-finalizer')
+      assert.equal(finalizer.options.schema.properties.skip_reason.type, 'string')
+    }
+  }
+})
+
+test('workflow hands off only RBA primary skip notice without verifier or finalizer', async () => {
+  const { result, calls } = await run({ rba: true, skipAt: 'primary' })
+  const notice = result.pending_reports.find(({ key }) => key === 'rba-verify')
+  assert.equal(notice?.report_markdown, skipReason)
+  assert.equal(notice.report_path, `${out}/${date}-rba-verify.md`)
+  assert.equal(notice.deferred_writeback, '')
+  assert.equal(result.failed.includes('rba-verify'), false)
+  assert.deepEqual(calls.map(({ options }) => options.label), ['rba-verify-primary'])
+  assert.equal(calls[0].options.schema.properties.skip_reason.type, 'string')
+})
+
+test('workflow accepts the RBA finalizer skip and omits the sample count', async () => {
+  const { result, calls } = await run({ rba: true, skipAt: 'finalize' })
+  assert.deepEqual(calls.map(({ options }) => options.label), ['rba-verify-primary', 'rba-verify-verifier', 'rba-verify-finalizer'])
+  assert.equal(result.channels.find(({ key }) => key === 'rba-verify')?.summary, skipReason)
+  assert.equal(result.failed.includes('rba-verify'), false)
+  assert.equal(calls.at(-1).options.schema.properties.skip_reason.type, 'string')
 })

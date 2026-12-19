@@ -179,6 +179,7 @@ def main():
   parser.add_argument('--end', required=True)
   parser.add_argument('--out', required=True)
   parser.add_argument('--batch-size', type=int, default=40)
+  parser.add_argument('--paths-file', type=Path, help='Reuse the wrapper’s refreshed ccsi listing')
   args = parser.parse_args()
   start, end = moment(args.start), moment(args.end)
   if start >= end or args.batch_size < 1:
@@ -190,7 +191,11 @@ def main():
   manifest = out / 'manifest.json'
   query = dict(vendors=['cc'], since=start.isoformat(), subagents='exclude')
   try:
-    files = list(map(Path, list_transcripts(**query)))
+    if args.paths_file is None:
+      paths = list_transcripts(**query)
+    else:
+      paths = os.fsdecode(args.paths_file.read_bytes()).split('\n')
+    files = [Path(path) for path in paths if path]
     if resolved_root != default_root:
       if not root.is_dir():
         parser.error('root must be an existing directory')

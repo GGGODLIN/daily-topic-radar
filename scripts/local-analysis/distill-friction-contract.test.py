@@ -22,7 +22,7 @@ class DistillContract(unittest.TestCase):
     rel_source = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '--full-name', str(SOURCE)], text=True).strip()
     original = subprocess.check_output(['git', '-C', str(ROOT), 'show', f'HEAD:{rel_source}'], text=True)
     current = SOURCE.read_text()
-    section_a = re.compile(r'## Step 1.*?(?=## Step 6 —)', re.S)
+    section_a = re.compile(r'## Step 2.*?(?=## Step 6 —)', re.S)
     self.assertEqual(section_a.search(current).group(), section_a.search(original).group())
     section_d = re.compile(r'1\. 用 Step 1 回報.*?(?=\n完成後接 Step 7。)', re.S)
     self.assertEqual(section_d.search(current).group(), section_d.search(original).group())

@@ -9,11 +9,9 @@
 # Ledger 是 derived cache——cleanupPeriodDays=3650，任何時候都能從 jsonl 全量重建。
 set -euo pipefail
 
-OUT_DIR="/Users/linhancheng/code/social-info/reports/local-analysis"
+OUT_DIR="${DISTILL_OUT_DIR:-$HOME/code/social-info/reports/local-analysis}"
 LEDGER="$OUT_DIR/distill-candidates.jsonl"
 CHECKPOINT="$OUT_DIR/distill-extract.checkpoint"
-mkdir -p "$OUT_DIR"
-touch "$LEDGER"
 
 RUN_START=$(date '+%Y-%m-%d %H:%M:%S')
 
@@ -25,8 +23,26 @@ else
   WINDOW_START=$(date -v-7d '+%Y-%m-%d %H:%M:%S')
 fi
 
+if [[ "$WINDOW_START" == ????-??-??' '??:??:?? ]]; then
+  SINCE=$(date -j -f '%Y-%m-%d %H:%M:%S' "$WINDOW_START" '+%Y-%m-%dT%H:%M:%S%z')
+else
+  SINCE="$WINDOW_START"
+fi
+
 TMP_NEW=$(mktemp)
-trap 'rc=$?; rm -f "$TMP_NEW"; exit $rc' EXIT
+trap 'rc=$?; rm -f "$TMP_NEW" "$TMP_NEW.err"; exit $rc' EXIT
+handle_ccsi_failure() {
+  local status="$1" diagnostic
+  diagnostic=$(cat "$TMP_NEW.err")
+  if [ "$status" -eq 3 ]; then
+    printf 'SD 卡不在，本週跳過 %s\n' "${diagnostic//$'\n'/ }"
+    exit 0
+  fi
+  printf '%s\n' "$diagnostic" >&2
+  exit "$status"
+}
+
+paths=$(ccsi ls --refresh --strict --vendor cc --subagents exclude --since "$SINCE" 2>"$TMP_NEW.err") || handle_ccsi_failure "$?"
 
 scanned=0
 extracted=0
@@ -55,7 +71,11 @@ while IFS= read -r f; do
   jq -cn --arg d "$date_str" --arg s "$sid" --arg i "$intent" --arg q "$seq" \
     '{date:$d,session:$s,intent:$i,seq:$q}' >> "$TMP_NEW"
   extracted=$((extracted+1))
-done < <(find "$HOME/.claude/projects" -name '*.jsonl' -not -path '*/subagents/*' -newermt "$WINDOW_START" 2>/dev/null || true)
+done <<< "$paths"
+
+ccsi ls --strict --vendor cc --subagents exclude --since "$SINCE" >/dev/null 2>"$TMP_NEW.err" || handle_ccsi_failure "$?"
+mkdir -p "$OUT_DIR"
+touch "$LEDGER"
 
 # 批次內 dedup：同 session id 多個 jsonl 實體（跨 cwd resume / 複製）→ 留 seq 最長那份
 if [ -s "$TMP_NEW" ]; then

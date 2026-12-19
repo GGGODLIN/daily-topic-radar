@@ -7,7 +7,7 @@ fi
 cd /
 set -euo pipefail
 
-PATH="/opt/homebrew/bin:/Users/linhancheng/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATH="${PATH:+$PATH:}/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export PATH
 
 PARENT_CC_VENDOR="${CC_VENDOR-}"
@@ -15,14 +15,43 @@ PARENT_ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL-}"
 CLAUDE="${RECAP_CLAUDE_BIN:-$HOME/.local/bin/claude}"
 KEYS_FILE="${RECAP_KEYS_FILE:-$HOME/.cli-proxy-api/keys.env}"
 GPT_MODELS_FILE="${RECAP_GPT_MODELS_FILE:-$HOME/.claude/config/gpt-models.env}"
-REPO_DIR="/Users/linhancheng/code/social-info"
+REPO_DIR="${RECAP_REPO_DIR:-$HOME/code/social-info}"
 OUT_DIR="${RECAP_OUT_DIR:-$REPO_DIR/reports/local-analysis}"
 LOG_DIR="${RECAP_LOG_DIR:-$REPO_DIR/logs}"
 
-mkdir -p "$OUT_DIR" "$LOG_DIR"
 DATE="${RECAP_DATE:-$(date +%Y-%m-%d)}"
 OUT="$OUT_DIR/$DATE-recap.md"
 LOG="$LOG_DIR/local-analysis-recap-$DATE.log"
+
+MODE="${1:-}"
+write_skip() {
+  if [ "$MODE" = '--prepare-inputs' ] || [ "$MODE" = '--check-sources' ]; then
+    printf '%s\n' "$1"
+  else
+    mkdir -p "$OUT_DIR"
+    printf '%s\n' "$1" > "$OUT"
+  fi
+  exit 0
+}
+
+handle_ccsi_failure() {
+  local status="$1" diagnostic="$2"
+  if [ "$status" -eq 3 ]; then
+    write_skip "SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }"
+  fi
+  printf '%s\n' "$diagnostic" >&2
+  exit "$status"
+}
+
+check_transcript_sources() {
+  local diagnostic
+  diagnostic=$(ccsi ls --strict --vendor cc --subagents exclude --since "$1" 2>&1 >/dev/null) || handle_ccsi_failure "$?" "$diagnostic"
+}
+
+if [ "$MODE" = '--check-sources' ]; then
+  check_transcript_sources "${2:?missing window start}"
+  exit 0
+fi
 
 cd "$REPO_DIR"
 
@@ -43,16 +72,28 @@ WINDOW_START="${WINDOW_BOUNDS%$'\n'*}"
 WINDOW_END="${WINDOW_BOUNDS#*$'\n'}"
 export WINDOW_START WINDOW_END
 
-INPUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recap-input.XXXXXX")"
+if [ "$MODE" = '--prepare-inputs' ]; then
+  INPUT_DIR="${2:?missing input directory}"
+else
+  INPUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recap-input.XXXXXX")"
+fi
 STAGED=''
 cleanup_staged() {
   [[ -z "$STAGED" ]] || rm -f "$STAGED"
   rm -rf "$INPUT_DIR"
 }
-trap cleanup_staged EXIT
-USER_MESSAGES_MANIFEST="$(python3 -I "$REPO_DIR/scripts/local-analysis/recap-user-batches.py" \
+if [ "$MODE" != '--prepare-inputs' ]; then
+  trap cleanup_staged EXIT
+fi
+SESSION_PATHS_FILE="$INPUT_DIR/session-paths.txt"
+CCSI_ERR="$INPUT_DIR/ccsi.err"
+ccsi ls --refresh --strict --vendor cc --subagents exclude --since "$WINDOW_START" > "$SESSION_PATHS_FILE" 2>"$CCSI_ERR" || handle_ccsi_failure "$?" "$(cat "$CCSI_ERR")"
+USER_MESSAGES_MANIFEST="$(python3 -I -B "$REPO_DIR/scripts/local-analysis/recap-user-batches.py" \
   --root "${RECAP_PROJECTS_ROOT:-$HOME/.claude/projects}" \
-  --start "$WINDOW_START" --end "$WINDOW_END" --out "$INPUT_DIR/messages")"
+  --start "$WINDOW_START" --end "$WINDOW_END" --paths-file "$SESSION_PATHS_FILE" --out "$INPUT_DIR/messages")"
+if IFS= read -r manifest_line < "$USER_MESSAGES_MANIFEST" && [[ "$manifest_line" == 'SD 卡不在，本週跳過'* ]]; then
+  write_skip "$manifest_line"
+fi
 USER_BATCHES="$(python3 -I - "$USER_MESSAGES_MANIFEST" <<'PY'
 import json
 import sys
@@ -66,16 +107,26 @@ print('收集限制（全來源掃描計數，不能定位到當日窗口）：'
 PY
 )"
 
+input_details() {
+  printf '\nSESSION_PATHS_FILE=%s\nUSER_MESSAGES_MANIFEST=%s\n%s\n\nWINDOW_START=%s\nWINDOW_END=%s\n' \
+    "$SESSION_PATHS_FILE" "$USER_MESSAGES_MANIFEST" "$USER_BATCHES" "$WINDOW_START" "$WINDOW_END"
+}
+if [ "$MODE" = '--prepare-inputs' ]; then
+  input_details
+  exit 0
+fi
+
 PROMPT=$(cat <<'EOF'
 你是繁中 session recap 整理員。請整理使用者過去 24 小時跨 4 線（CC session / repo commit / ~/.claude 設定 / memory entry）的活動，產出一份繁中 daily recap markdown 到 stdout。
 
-## 4 線 source（用 Bash + Read + Glob 自己 walk）
+如果提示尾端沒有 `SESSION_PATHS_FILE`，先用 `mktemp -d` 建立暫存目錄，再執行 `bash /Users/linhancheng/code/social-info/scripts/local-analysis/recap-daily.sh --prepare-inputs "$input_dir"` 取得清單路徑、批次和固定窗口。若準備或複查的 stdout 以「SD 卡不在，本週跳過」開頭，立刻將該行原樣用作 `report_markdown`，以空字串回傳 `deferred_writeback`。若指令非零，停止並回報失敗，不用舊檔產報告或掃描交接。
+
+## 4 線 source
 
 本輪以 prompt 尾列的固定 UTC WINDOW_START / WINDOW_END 為唯一時間窗，所有來源採 `WINDOW_START < timestamp <= WINDOW_END`。wrapper 已 export 兩值；shell 讀 `$WINDOW_START` / `$WINDOW_END`，Python 讀 `os.environ["WINDOW_START"]` / `os.environ["WINDOW_END"]`，解析成帶 timezone 的 datetime 再比較，不比較不同 timezone 的字串。子流程不得重新取 now 或自行推算相對時間窗；較早資料只可補上下文，不算本輪活動。報告日期仍沿用既有 date 參數，不拿它重算時間窗。
 
-1. **session_prompt** — `~/.claude/projects/**/*.jsonl`（skip `subagents/`）
-   - 找 mtime 晚於固定下界的 jsonl（**只當候選預篩**）；不設 mtime 上界，避免活躍 session 在起跑後寫入就整檔漏掉，精確上下界由下方每則原訊息 timestamp 判定：
-     `find ~/.claude/projects -name '*.jsonl' -not -path '*/subagents/*' -newermt "$WINDOW_START"`
+1. **session_prompt** — `SESSION_PATHS_FILE` 中每行一條的 Claude Code 主對話路徑
+   - 清單的修改時間下界只當候選預篩，保留起跑後寫入的 session。精確上下界由下方每則原訊息 timestamp 判定。用 `while IFS= read -r file; do ...; done < "$SESSION_PATHS_FILE"` 讀取含空白的路徑。
    - **⚠ 新鮮度以原訊息 timestamp 為準、不是 mtime**：CC 會在對話結束後補寫 metadata，mtime 因此假新鮮。逐行解析每個候選 jsonl 的 user / assistant 原訊息，以 `WINDOW_START < timestamp <= WINDOW_END` 篩選；沒有窗內訊息就整檔跳過、不列入 session 計數、不進 narrative。不可只看最後一筆 timestamp 而漏掉窗內較早訊息，也不可把窗外訊息算入。
    - 對每個 jsonl 在窗內訊息中找第一個非 noise user prompt；窗外訊息只補上下文
    - NOISE_REGEX（跳過）：`^(<(local-command|command-name|command-message|command-args|system-reminder)|Caveat:|Shell cwd|Stop hook feedback|AUTO-SAVE)`
@@ -180,7 +231,7 @@ Focus：僅 session_prompt 線的 **akocommerce session**（path filter `-Users-
 
 repo_commit 線掃描時順帶檢查結局回饋：24h 內 commit subject 以 `revert` 開頭（**大小寫不拘**，含 `revert(scope):` / `Revert "..."` 等 Conventional Commits 與 git 預設兩種形式；2026-07-31 實例：`revert(checkout-invoice):` 小寫開頭被漏、人工補上）、或 body 含 "This reverts commit"（用 `git -C <repo> log --since="$WINDOW_START" --until="$WINDOW_END" --grep='This reverts commit' --pretty=format:'%H%x1f%s%x1f%b'` 補抓）→ 對每個命中用 `git -C <repo> log -1 --pretty=format:'%cI%x1f%s' <被revert的sha>` 查原 commit 日期與 subject。原 commit 的 committer timestamp 落在 `(WINDOW_END 往前 14 天, WINDOW_END]` → 報告末尾加「↩️ commit 被 revert」段、每筆一行：`<repo>: <原 subject>（原 commit <日期>）`。目的：把「先前 session 產出、後來被打掉」的結局回饋進 recap，讓後續工作看得到失敗訊號。amend 不追（偵測依賴 reflog、噪音高）。沒有命中 → 完全不列。
 
-**輸出報告前的最後動作（必做）**：核對本輪候選 JSON、證據位置與掃描交接已保留在報告；未成立者不列為已確認事件。報告交回 main 查證，不執行帳本寫入。
+**輸出報告前的最後動作（必做）**：核對本輪候選 JSON、證據位置與掃描交接已保留在報告；未成立者不列為已確認事件。報告交回 main 查證，不執行帳本寫入。若本輪自行執行了 `--prepare-inputs`，交回報告前執行 `bash /Users/linhancheng/code/social-info/scripts/local-analysis/recap-daily.sh --check-sources "$WINDOW_START"`，按開頭規則處理 stdout 和退出碼。
 
 嚴格 read-only：不寫任何檔案、不 commit、不修改 memory；不得 append、覆寫或刪除兩份 ledger。上述待核 JSON 只輸出在報告內，不是寫入命令或授權。
 
@@ -188,13 +239,7 @@ stdout 只輸出 markdown 報告本身，不要 preamble（「整理完...」「
 EOF
 )
 PROMPT+=$'\n\n'
-PROMPT+="USER_MESSAGES_MANIFEST=$USER_MESSAGES_MANIFEST"
-PROMPT+=$'\n'
-PROMPT+="$USER_BATCHES"
-PROMPT+=$'\n\n'
-PROMPT+="WINDOW_START=$WINDOW_START"
-PROMPT+=$'\n'
-PROMPT+="WINDOW_END=$WINDOW_END"
+PROMPT+="$(input_details)"
 
 # result.result 是最後一則文字，結語也算成功；報告在它前面的 assistant 訊息裡。
 # 只驗證 result 沒有失敗，再從 assistant 取最後一份合規正文。最後一份是 summary、
@@ -387,6 +432,7 @@ run_recap() {
   return "$rc"
 }
 
+mkdir -p "$OUT_DIR" "$LOG_DIR"
 {
   echo "=== recap started: $(date) ==="
 } >> "$LOG"
@@ -405,6 +451,7 @@ if [[ "$RC" -ne 0 ]]; then
   exit "$RC"
 fi
 
+check_transcript_sources "$WINDOW_START"
 mv "$STAGED" "$OUT"
 STAGED=''
 

@@ -6,7 +6,7 @@ HELPER="$DIR/rba-verify-sample.sh"
 WRAPPER="$DIR/rba-verify-weekly.sh"
 VERIFIER="$DIR/rba-verify-weekly-verifier.sh"
 FINALIZER="$DIR/rba-verify-finalize.py"
-WORKFLOW="/Users/linhancheng/.claude/workflows/local-analysis.js"
+WORKFLOW="${LOCAL_ANALYSIS_WORKFLOW:-/Users/linhancheng/.claude/workflows/local-analysis.js}"
 HOOK="/Users/linhancheng/.claude/hooks/daily-local-analysis-trigger.sh"
 TMP="$(mktemp -d)"
 trap 'rc=$?; rm -rf "$TMP"; exit $rc' EXIT
@@ -14,6 +14,17 @@ SNAP="$TMP/snapshots"
 mkdir -p "$SNAP"
 PROJECTS="$TMP/projects"
 LEDGER="$TMP/ledger.jsonl"
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/ccsi" <<'SH'
+#!/bin/bash
+set -euo pipefail
+[[ "$1" == ls ]] || exit 2
+if [[ "$2" == --refresh ]]; then
+  find "$RBA_PROJECTS_DIR" -maxdepth 2 -type f -name '*.jsonl'
+fi
+SH
+chmod +x "$TMP/bin/ccsi"
+export PATH="$TMP/bin:$PATH"
 
 add_session() {
   local project="$1"

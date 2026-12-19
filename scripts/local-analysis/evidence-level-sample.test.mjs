@@ -19,6 +19,20 @@ const makeFixture = () => {
   const project = path.join(root, 'fixture')
   fs.mkdirSync(project, { recursive: true })
   fs.mkdirSync(reports, { recursive: true })
+  const bin = path.join(base, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(path.join(bin, 'ccsi'), `#!/bin/bash
+set -euo pipefail
+if [[ "$1" != ls || "$TEST_MODE" == prepare-reaudit || "$TEST_MODE" == due ]]; then
+  printf '%s\\n' "$*" >> "$TEST_PROJECTS_ROOT/../unexpected-ccsi-calls"
+  echo 'unexpected ccsi call in due or prepare-reaudit' >&2
+  exit 97
+fi
+if [[ "$2" == --refresh ]]; then
+  [[ "$TEST_MODE" == sample ]] || exit 97
+  find "$TEST_PROJECTS_ROOT" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' ! -path '*/subagents/*' | LC_ALL=C sort
+fi
+`, { mode: 0o700 })
   return { base, root, reports, project }
 }
 
@@ -60,14 +74,21 @@ const argsFor = ({ date = '2026-08-14', root, reports, mode = 'sample', audit = 
   ...extraFlags,
 ]
 
+const childEnv = ({ root, mode = 'sample' }) => ({
+  ...process.env,
+  PATH: `${path.join(path.dirname(root), 'bin')}:${process.env.PATH}`,
+  TEST_PROJECTS_ROOT: root,
+  TEST_MODE: mode,
+})
+
 const run = (options) => {
-  const result = spawnSync(process.execPath, argsFor(options), { encoding: 'utf8' })
+  const result = spawnSync(process.execPath, argsFor(options), { encoding: 'utf8', env: childEnv(options) })
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout)
 }
 
 const runAsync = (options) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, argsFor(options))
+  const child = spawn(process.execPath, argsFor(options), { env: childEnv(options) })
   let stdout = ''
   let stderr = ''
   child.stdout.setEncoding('utf8')
@@ -827,6 +848,7 @@ test('prepare-reaudit writes only primary PASS samples with a distinct nonce', (
   const prepared = run({ ...fixture, mode: 'prepare-reaudit', auditTranscripts: wfDir, auditNonce: sampled.audit_nonce })
   const subsetText = fs.readFileSync(reauditSamplesTextPathFor(fixture), 'utf8')
   assert.equal(prepared.reaudit_sample_count, 1)
+  assert.equal(fs.existsSync(path.join(fixture.base, 'unexpected-ccsi-calls')), false)
   assert.notEqual(prepared.reaudit_nonce, sampled.audit_nonce)
   assert.deepEqual(Object.keys(prepared).sort(), ['date', 'reaudit_nonce', 'reaudit_sample_count'])
   assert.equal(subsetText.includes('pass-session'), true)
@@ -1019,7 +1041,7 @@ test('finalize binds audit rows to the exact samples text read in the same trans
     mode: 'finalize',
     auditTranscripts: wfDir,
     audit: validAudit,
-  }), { encoding: 'utf8' })
+  }), { encoding: 'utf8', env: childEnv({ ...fixture, mode: 'finalize' }) })
   assert.notEqual(conflicting.status, 0)
 })
 
@@ -2341,7 +2363,7 @@ test('rejects symlinked report artifacts and refuses chmodding symlinked reports
     fs.mkdirSync(targetDir, { mode: 0o755 })
     fs.chmodSync(targetDir, 0o755)
     fs.symlinkSync(targetDir, linkDir)
-    const res = spawnSync(process.execPath, argsFor({ ...fixture, reports: linkDir, mode: 'sample' }), { encoding: 'utf8' })
+    const res = spawnSync(process.execPath, argsFor({ ...fixture, reports: linkDir, mode: 'sample' }), { encoding: 'utf8', env: childEnv(fixture) })
     assert.notEqual(res.status, 0)
     assert.equal(modeFor(targetDir), 0o755)
   }
@@ -2385,7 +2407,7 @@ test('loadOrCreateManifest refuses invalid version commitment without leaving or
   })])
   fs.chmodSync(fixture.reports, 0o700)
   fs.writeFileSync(versionPathFor(fixture), `${JSON.stringify({ date: '2026-08-13', schema_version: 2 })}\n`, { mode: 0o600 })
-  const res = spawnSync(process.execPath, argsFor(fixture), { encoding: 'utf8' })
+  const res = spawnSync(process.execPath, argsFor(fixture), { encoding: 'utf8', env: childEnv(fixture) })
   assert.notEqual(res.status, 0)
   assert.equal(fs.existsSync(manifestPathFor(fixture)), false)
 })
@@ -2560,7 +2582,7 @@ test('prefilter and worker threads match single-thread on unicode escapes, neste
     const fixture = makeMultiProjectFixture()
     const res = spawnSync(process.execPath, [script, '--date', '2026-08-14', '--root', fixture.root, '--reports', fixture.reports, '--mode', 'sample'], {
       encoding: 'utf8',
-      env: { ...process.env, EVIDENCE_LEVEL_WORKERS: String(workers) },
+      env: { ...childEnv(fixture), EVIDENCE_LEVEL_WORKERS: String(workers) },
     })
     assert.equal(res.status, 0, res.stderr)
     const manifest = readJson(manifestPathFor(fixture))

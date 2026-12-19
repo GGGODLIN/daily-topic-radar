@@ -5,13 +5,22 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
+import sys
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
+if sys.flags.safe_path:
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources
+from session_jsonl import transcript_skip_notice
+
 RUBRICS = ("R1", "R2", "R3")
+SKIP_PREFIX = "SD 卡不在，本週跳過"
 
 
 def decode_packet(value):
@@ -124,6 +133,9 @@ def run_sampler(sampler, projects, ledger, manifest, report_date):
     env=environment,
     timeout=120,
   )
+  notice = completed.stdout.rstrip("\n")
+  if notice.startswith(SKIP_PREFIX) and len(notice.splitlines()) == 1:
+    return notice
   packet = json.loads(completed.stdout)
   require(exact_keys(packet, {"eligible", "samples"}), "invalid sampler packet")
   require(type(packet["eligible"]) is int and packet["eligible"] >= 0, "invalid sampler eligible")
@@ -328,6 +340,12 @@ def replace_file(path, content):
       os.unlink(temp_path)
 
 
+def publish_skip(report_path, reason):
+  replace_file(report_path, reason + "\n")
+  print(json.dumps({"ok": True, "report_path": str(report_path), "skip_reason": reason}, ensure_ascii=False))
+  return 0
+
+
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument("--date", required=True)
@@ -362,6 +380,8 @@ def main():
   manifest_path = report_path.with_suffix(".json")
   if not json_mode:
     trusted = run_sampler(Path(options.sampler).expanduser(), Path(options.projects).expanduser(), ledger_path, manifest_path, options.date)
+    if isinstance(trusted, str):
+      return publish_skip(report_path, trusted)
     validate_sampler_binding(primary, trusted)
   candidate_samples = merge_verifier(primary["samples"], verifier)
   lock_path = Path(f"{ledger_path}.lock")
@@ -427,6 +447,14 @@ def main():
     escalate = previous_week_failed(parsed_rows, options.date)
     report_content = render_report(options.date, eligible, samples, historical_reviews + len(rows), packet, escalate)
     manifest_content = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    cutoff = date.fromisoformat(options.date) - timedelta(days=6)
+    try:
+      check_transcript_sources(vendors=["cc"], since=f"{cutoff.isoformat()}T00:00:00.000Z", subagents="exclude")
+    except TranscriptSourcesUnavailable as error:
+      return publish_skip(report_path, transcript_skip_notice(error.stderr).rstrip("\n"))
+    except CcsiError as error:
+      print(error, file=sys.stderr)
+      return error.returncode
     replace_file(manifest_path, manifest_content)
     replace_file(ledger_path, ledger_content)
     replace_file(report_path, report_content)
@@ -435,4 +463,4 @@ def main():
 
 
 if __name__ == "__main__":
-  main()
+  sys.exit(main())

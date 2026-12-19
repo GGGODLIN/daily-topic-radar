@@ -4,17 +4,38 @@
 # 抽取引擎 = ~/.claude/scripts/extract-errors.py（vendored 自 EveryInc/compound-engineering，2026-07-11 抽件）
 set -uo pipefail
 
-REPO_DIR="/Users/linhancheng/code/social-info"
-OUT="$REPO_DIR/reports/local-analysis/distill-errors.txt"
+OUT_DIR="${DISTILL_OUT_DIR:-$HOME/code/social-info/reports/local-analysis}"
+OUT="$OUT_DIR/distill-errors.txt"
 EXTRACTOR="$HOME/.claude/scripts/extract-errors.py"
 
-mkdir -p "$(dirname "$OUT")"
-: > "$OUT"
+SINCE=$(date -u -v-7d '+%Y-%m-%dT%H:%M:%SZ') || exit "$?"
+CCSI_ERR=$(mktemp) || exit "$?"
+STAGED=''
+trap 'rm -f "$CCSI_ERR"; [ -z "$STAGED" ] || rm -f "$STAGED"' EXIT
+handle_ccsi_failure() {
+  local status="$1" diagnostic notice
+  diagnostic=$(cat "$CCSI_ERR")
+  if [ "$status" -eq 3 ]; then
+    notice="SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }"
+    mkdir -p "$OUT_DIR" && printf '%s\n' "$notice" > "$OUT" || exit "$?"
+    printf '%s\n' "$notice"
+    exit 0
+  fi
+  printf '%s\n' "$diagnostic" >&2
+  exit "$status"
+}
+
+paths=$(ccsi ls --refresh --strict --vendor cc --subagents include --since "$SINCE" 2>"$CCSI_ERR") || handle_ccsi_failure "$?"
+mkdir -p "$OUT_DIR" || exit "$?"
+STAGED=$(mktemp "$OUT.XXXXXX") || exit "$?"
 
 total_sessions=0
 total_errors=0
 
 while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  size=$(stat -f '%z' "$f" 2>/dev/null) || continue
+  [ "$size" -gt 1024 ] || continue
   out=$(python3 "$EXTRACTOR" < "$f" 2>/dev/null) || continue
   meta=$(printf '%s\n' "$out" | tail -1)
   n=$(printf '%s' "$meta" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("errors_found",0))' 2>/dev/null) || n=0
@@ -25,7 +46,10 @@ while IFS= read -r f; do
     echo "=== session: $f (errors: $n)"
     printf '%s\n' "$out" | sed '$d'
     echo
-  } >> "$OUT"
-done < <(find "$HOME/.claude/projects" -name '*.jsonl' -mtime -7 -size +1k)
+  } >> "$STAGED" || exit "$?"
+done <<< "$paths"
+
+ccsi ls --strict --vendor cc --subagents include --since "$SINCE" >/dev/null 2>"$CCSI_ERR" || handle_ccsi_failure "$?"
+mv "$STAGED" "$OUT" || exit "$?"
 
 echo "digest → $OUT (sessions with errors: $total_sessions, total errors: $total_errors)"

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -336,18 +337,47 @@ const redactCredentials = (value) => redactSensitiveAssignments(redactCookieHead
   .replace(/\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[A-Z0-9]{16})\b/g, '[REDACTED]'))
   .replace(/(https?:\/\/[^\s/:@]+:)[^\s/@]+@/gi, '$1[REDACTED]@')
 
-const listJsonlFiles = (root) => {
-  if (!fs.existsSync(root)) return []
-  return fs.readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .flatMap((entry) => {
-      const directory = path.join(root, entry.name)
-      return fs.readdirSync(directory, { withFileTypes: true })
-        .filter((file) => file.isFile() && file.name.endsWith('.jsonl'))
-        .map((file) => path.join(directory, file.name))
-    })
-    .filter((file) => !file.includes(`${path.sep}subagents${path.sep}`) && !file.includes(`${path.sep}workflows${path.sep}`))
-    .sort()
+class TranscriptSourcesUnavailable extends Error {}
+
+const ccsiResult = (result) => {
+  if (result.error) throw result.error
+  const diagnostic = result.stderr.trim()
+  if (result.status === 3) throw new TranscriptSourcesUnavailable(diagnostic.replace(/\r?\n/g, ' '))
+  if (result.status !== 0) throw new Error(diagnostic || `ccsi ls failed (${result.status ?? result.signal})`)
+  return result.stdout
+}
+
+const listTranscriptPaths = (since) => {
+  const listed = spawnSync('ccsi', ['ls', '--refresh', '--strict', '--vendor', 'cc', '--subagents', 'exclude', '--since', since], {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  })
+  return ccsiResult(listed).split('\n').filter((file) => file && !file.includes(`${path.sep}workflows${path.sep}`))
+}
+
+const checkTranscriptSources = (since) => {
+  const checked = spawnSync('ccsi', ['ls', '--strict', '--vendor', 'cc', '--subagents', 'exclude', '--since', since], {
+    encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  ccsiResult(checked)
+}
+
+const canonicalTranscriptPath = (file) => {
+  try {
+    return fs.realpathSync(file)
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null
+    throw error
+  }
+}
+
+const filterTranscriptRoot = (files, root) => {
+  const defaultRoot = path.join(os.homedir(), '.claude', 'projects')
+  if (path.resolve(root) === defaultRoot) return files
+  const canonicalRoot = canonicalTranscriptPath(root)
+  if (canonicalRoot == null) return []
+  if (canonicalRoot === canonicalTranscriptPath(defaultRoot)) return files
+  const prefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`
+  return files.filter((file) => file.startsWith(prefix) || canonicalTranscriptPath(file)?.startsWith(prefix))
 }
 
 const JSONL_READ_CHUNK_BYTES = 1024 * 1024
@@ -456,7 +486,13 @@ const readLongJsonlLine = (fd, buffer, fragments, chunk, rowIndex, onLine) => {
 }
 
 const forEachJsonlLine = (file, buffer, startMs, endExclusiveMs, onLine) => {
-  const fd = fs.openSync(file, 'r')
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return
+    throw error
+  }
   const fragments = []
   let fragmentBytes = 0
   let rowIndex = 0
@@ -620,11 +656,12 @@ const runScannerWorker = (files, startMs, endExclusiveMs, activeWorkers) => new 
   })
 })
 
-const collectEligible = async (root, date) => {
+const sampleSince = (date) => addDays(parseDate(date), -6).toISOString()
+
+const collectEligible = async (files, date) => {
   const currentDate = parseDate(date)
   const startMs = addDays(currentDate, -6).getTime()
   const endExclusiveMs = addDays(currentDate, 1).getTime()
-  const files = listJsonlFiles(root)
   if (files.length === 0) return []
 
   const { count: workerCount, forced } = resolveWorkerConfig()
@@ -801,20 +838,21 @@ const upgradeUnverifiedLegacyBatches = (reports, date, file, manifest) => {
   replaceFile(file, `${JSON.stringify(upgraded)}\n`)
   return parseManifest(file, date) ?? manifest
 }
-const loadOrCreateManifest = async (root, reports, date) => {
+const loadOrCreateManifest = async (files, reports, date, since) => {
   ensurePrivateDirectory(reports)
   const file = manifestPathFor(reports, date)
   const existing = parseManifest(file, date)
-  if (existing != null) return { file, manifest: upgradeUnverifiedLegacyBatches(reports, date, file, existing) }
+  if (existing != null) {
+    checkTranscriptSources(since)
+    return { file, manifest: upgradeUnverifiedLegacyBatches(reports, date, file, existing) }
+  }
   if (fs.existsSync(file)) {
     const persisted = readPersistedManifest(file, date)
-    if (persisted != null) return { file, manifest: persisted }
-    throw new Error('existing evidence-level manifest is invalid')
+    if (persisted == null) throw new Error('existing evidence-level manifest is invalid')
+    checkTranscriptSources(since)
+    return { file, manifest: persisted }
   }
-  const commitment = { date, schema_version: 2 }
-  publishFirstWins(versionPathFor(reports, date), `${JSON.stringify(commitment)}\n`)
-  if (!parseVersionCommitment(reports, date)) throw new Error('evidence-level version commitment persistence failed')
-  const eligibleAnswers = await collectEligible(root, date)
+  const eligibleAnswers = await collectEligible(files, date)
   const samples = sampleEvenly(eligibleAnswers).map((sample) => ({
     session: sample.session,
     path: sample.path,
@@ -832,6 +870,10 @@ const loadOrCreateManifest = async (root, reports, date) => {
       samples,
       challenge,
     }
+  checkTranscriptSources(since)
+  const commitment = { date, schema_version: 2 }
+  publishFirstWins(versionPathFor(reports, date), `${JSON.stringify(commitment)}\n`)
+  if (!parseVersionCommitment(reports, date)) throw new Error('evidence-level version commitment persistence failed')
   const temporary = uniqueTemporaryPath(file)
   fs.writeFileSync(temporary, `${JSON.stringify(manifest)}\n`, { flag: 'wx', mode: 0o600 })
   let linked = true
@@ -1665,6 +1707,7 @@ const finalizeReport = (reports, date, auditB64, transcriptsRoot, auditNonce, at
         if (!isPrivateFile(publishedReauditPath)) return packetFor(date, reportPath, manifestPath, manifest, null, [], false)
       }
     }
+    if (!hasVerifiedReport(reports, date)) checkTranscriptSources(sampleSince(date))
     return materializePublication(reports, date, published)
   }
   if (fs.existsSync(publicationPath)) return packetFor(date, reportPath, manifestPath, manifest, null, [], false)
@@ -1747,6 +1790,7 @@ const finalizeReport = (reports, date, auditB64, transcriptsRoot, auditNonce, at
     } : {}),
     challenge: manifest.challenge,
   }
+  checkTranscriptSources(sampleSince(date))
   publishFirstWins(publicationPath, `${JSON.stringify(publication)}\n`)
   const winner = parsePublication(publicationPath, date, manifest)
   if (winner == null || (batched && winner.attempt_nonce !== attemptNonce)) {
@@ -1787,6 +1831,15 @@ const batchArtifactsValid = (reports, date, manifest) => {
   }
 }
 
+const reportUnavailableSources = (error, reports, date) => {
+  if (!(error instanceof TranscriptSourcesUnavailable)) throw error
+  const report = reportPathFor(reports, date)
+  const skipReason = `SD 卡不在，本週跳過${error.message ? ` ${error.message}` : ''}`
+  ensurePrivateDirectory(reports)
+  replaceFile(report, `${skipReason}\n`)
+  process.stdout.write(`${JSON.stringify({ date, report, skip_reason: skipReason })}\n`)
+}
+
 const main = async () => {
   const options = parseArgs(process.argv.slice(2))
   const date = options.date
@@ -1804,7 +1857,12 @@ const main = async () => {
   if (mode === 'finalize') {
     const transcriptsRoot = options['audit-from-transcripts']
     if (transcriptsRoot != null && options['audit-b64'] != null) throw new Error('audit-from-transcripts excludes audit-b64')
-    process.stdout.write(`${JSON.stringify(finalizeReport(reports, date, options['audit-b64'], transcriptsRoot, options['audit-nonce'], options['attempt-nonce'], options['reaudit-nonce']))}\n`)
+    try {
+      const packet = finalizeReport(reports, date, options['audit-b64'], transcriptsRoot, options['audit-nonce'], options['attempt-nonce'], options['reaudit-nonce'])
+      process.stdout.write(`${JSON.stringify(packet)}\n`)
+    } catch (error) {
+      reportUnavailableSources(error, reports, date)
+    }
     return
   }
 
@@ -1814,7 +1872,15 @@ const main = async () => {
     return
   }
 
-  const { manifest } = await loadOrCreateManifest(root, reports, date)
+  const since = sampleSince(date)
+  let manifest
+  try {
+    const files = filterTranscriptRoot(listTranscriptPaths(since), root)
+    manifest = (await loadOrCreateManifest(files, reports, date, since)).manifest
+  } catch (error) {
+    reportUnavailableSources(error, reports, date)
+    return
+  }
   const samplesTextPath = samplesTextPathFor(reports, date)
   replaceFile(samplesTextPath, renderSamplesText(manifest))
   if (isBatchedManifest(manifest)) {

@@ -6,7 +6,7 @@
 set -euo pipefail
 cd /
 
-PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/linhancheng/.local/bin"
+PATH="${PATH:+$PATH:}/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin"
 export PATH
 # headless channel run: 走 hook Defense 0 跳過 nudge 類 Stop hook（checkpoint-judge 曾把最後一則訊息蓋成「skip」、claude -p stdout 只印最後一則，2026-07-15 查因）
 export CC_VENDOR=headless-channel
@@ -29,9 +29,17 @@ PROMPT=$(cat <<'EOF'
 ## Step 1 — 更新 ledger + 錯誤 digest（確定性，照跑不要改）
 
 ```bash
-bash /Users/linhancheng/code/social-info/scripts/local-analysis/distill-extract.sh
-bash /Users/linhancheng/code/social-info/scripts/local-analysis/distill-errors.sh
+set -e
+for helper in distill-errors.sh distill-extract.sh; do
+  result=$(bash "/Users/linhancheng/code/social-info/scripts/local-analysis/$helper") || exit "$?"
+  printf '%s\n' "$result"
+  if [[ "$result" == 'SD 卡不在，本週跳過'* ]]; then
+    break
+  fi
+done
 ```
+
+如果任一 helper 輸出「SD 卡不在，本週跳過」開頭的一行，立即停止，將該行原樣用作報告正文。否則若任一 helper 非零退出，停止並回報失敗，不讀舊 ledger 或 digest 產生本次報告。
 
 ## Step 2 — 讀完整 ledger
 
