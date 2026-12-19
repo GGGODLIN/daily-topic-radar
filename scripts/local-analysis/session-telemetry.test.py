@@ -147,6 +147,7 @@ class SessionTelemetryTest(unittest.TestCase):
         self.assertIn("| 2026-08 | 1 |", text)
         self.assertIn("歷史主檔共 3", text)
         self.assertNotEqual(text, "PREVIOUS REPORT\n")
+        self.assertEqual(sorted(path.name for path in report.parent.iterdir()), [report.name])
         calls = log.read_text().splitlines() if log.exists() else []
         self.assertEqual(list(map(json.loads, calls)), [["ls", "--refresh", *query], ["ls", *query]])
 
@@ -208,6 +209,20 @@ class SessionTelemetryTest(unittest.TestCase):
                 self.assertEqual(report.read_bytes(), previous)
                 self.assertEqual(run.returncode, 7, run.stderr)
                 self.assertIn("simulated index failure", run.stderr)
+
+    def test_weekly_wrapper_keeps_previous_report_on_ccsi_failure(self):
+        # rc 1 is what ccsi returns when the extra-roots file cannot be read.
+        for phase, rc in (("LIST", "1"), ("LIST", "7"), ("CHECK", "1"), ("CHECK", "7")):
+            with self.subTest(phase=phase, rc=rc):
+                env, report, _, _ = self.ccsi_cli_fixture()
+                previous = b"PREVIOUS REPORT\n"
+                report.parent.mkdir(exist_ok=True)
+                report.write_bytes(previous)
+                env[f"CCSI_FIXTURE_{phase}_RC"] = rc
+                run = subprocess.run(["bash", str(WRAPPER_SH)], env=env, capture_output=True, text=True)
+                self.assertEqual(run.returncode, int(rc), run.stderr)
+                self.assertEqual(report.read_bytes(), previous)
+                self.assertEqual(sorted(path.name for path in report.parent.iterdir()), [report.name])
 
     def test_human_vs_auto_and_worker_separation(self):
         # 1. 真人純主控

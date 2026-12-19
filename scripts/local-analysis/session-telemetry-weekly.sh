@@ -16,4 +16,9 @@ if [ -n "${SESSION_TELEMETRY_PROJECTS_DIR:-}" ]; then
   EXTRA_ARGS+=(--projects-dir "$SESSION_TELEMETRY_PROJECTS_DIR")
 fi
 
-python3 "$S/session-telemetry.py" --date "$DATE" --format markdown ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$OUT"
+# Writing straight to "$OUT" would empty the previous report before a failing run exits.
+TMP="$(mktemp "$OUT_DIR/.session-telemetry.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
+python3 "$S/session-telemetry.py" --date "$DATE" --format markdown ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$TMP"
+mv "$TMP" "$OUT"
+trap - EXIT
