@@ -49,11 +49,10 @@ def transcripts_under_root(paths, root, *, depth=None):
             yield path
 
 
-def transcript_skip_notice(stderr, *, fallback=""):
+def transcript_skip_notice(stderr):
     prefix = "ccsi: source unavailable: "
-    sources = [line.removeprefix(prefix) for line in stderr.splitlines() if line.startswith(prefix)]
-    details = "、".join(sources) or fallback
-    return "SD 卡不在，本週跳過" + ("：" + details if details else "") + "\n"
+    sources = [line.removeprefix(prefix) for line in stderr.splitlines() if line.startswith(prefix) and len(line) > len(prefix)]
+    return "SD 卡不在，本週跳過" + ("：" + "、".join(sources) if sources else "") + "\n"
 
 
 def parse_iso_utc(ts):

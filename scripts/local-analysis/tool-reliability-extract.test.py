@@ -176,7 +176,7 @@ with tempfile.TemporaryDirectory() as td:
 
 print("\n=== 事件級 cutoff、ASCII locale 編碼、參數校驗與 --report 行為 ===")
 SCRIPT_PY = Path(__file__).resolve().parent / "tool-reliability-extract.py"
-FAKE_CCSI = SCRIPT_PY.with_name("ccsi-test-fixture.py")
+FAKE_CCSI = SCRIPT_PY.with_name("ccsi_test_fixture.py")
 with tempfile.TemporaryDirectory() as td:
     home = Path(td) / "home"
     proj = home / ".claude" / "projects" / "p1"

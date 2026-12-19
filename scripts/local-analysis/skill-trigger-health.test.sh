@@ -10,7 +10,7 @@ SCRIPT="$SCRIPT_DIR/skill-trigger-health.py"
 T=$(mktemp -d)
 trap 'rc=$?; rm -rf "$T"; exit $rc' EXIT
 export HOME="$T/home"
-export CCSI_BIN="$SCRIPT_DIR/ccsi-test-fixture.py"
+export CCSI_BIN="$SCRIPT_DIR/ccsi_test_fixture.py"
 export CCSI_FIXTURE_ROOT="$T/projects"
 mkdir -p "$T/skills/good-skill" "$T/skills/bad-skill" "$T/skills/dual-skill" "$T/skills/hook-skill" "$T/commands" "$T/projects/proj-a"
 printf -- '---\nname: hook-skill\ndescription: Triggered by hook injection only.\n---\n' > "$T/skills/hook-skill/SKILL.md"

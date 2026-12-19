@@ -454,7 +454,7 @@ def main():
     try:
       check_transcript_sources(vendors=["cc"], since=f"{cutoff.isoformat()}T00:00:00.000Z", subagents="exclude")
     except TranscriptSourcesUnavailable as error:
-      return publish_skip(report_path, transcript_skip_notice(error.stderr, fallback="ccsi 未列出不在的來源").rstrip("\n"))
+      return publish_skip(report_path, transcript_skip_notice(error.stderr).rstrip("\n"))
     except CcsiError as error:
       print(error, file=sys.stderr)
       return error.returncode

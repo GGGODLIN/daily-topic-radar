@@ -22,7 +22,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPT_PY = HERE / "session-telemetry.py"
 WRAPPER_SH = HERE / "session-telemetry-weekly.sh"
-FAKE_CCSI = HERE / "ccsi-test-fixture.py"
+FAKE_CCSI = HERE / "ccsi_test_fixture.py"
 
 spec = importlib.util.spec_from_file_location("session_telemetry", SCRIPT_PY)
 st = importlib.util.module_from_spec(spec)

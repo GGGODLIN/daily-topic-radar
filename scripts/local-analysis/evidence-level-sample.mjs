@@ -346,7 +346,7 @@ const ccsiResult = (result) => {
     const sources = result.stderr.split(/\r?\n/)
       .filter((line) => line.startsWith(prefix) && line.length > prefix.length)
       .map((line) => line.slice(prefix.length))
-    throw new TranscriptSourcesUnavailable(sources.length ? sources.join('、') : 'ccsi 未列出不在的來源')
+    throw new TranscriptSourcesUnavailable(sources.join('、'))
   }
   const diagnostic = result.stderr.trim()
   if (result.status !== 0) throw new Error(diagnostic || `ccsi ls failed (${result.status ?? result.signal})`)
@@ -1855,7 +1855,7 @@ const sampleSkipPacket = (duePacket) => {
 const reportUnavailableSources = (error, reports, date, duePacket = null) => {
   if (!(error instanceof TranscriptSourcesUnavailable)) throw error
   const report = reportPathFor(reports, date)
-  const skipReason = `SD 卡不在，本週跳過：${error.message}`
+  const skipReason = 'SD 卡不在，本週跳過' + (error.message ? `：${error.message}` : '')
   ensurePrivateDirectory(reports)
   replaceFile(report, `${skipReason}\n`)
   const packet = duePacket == null

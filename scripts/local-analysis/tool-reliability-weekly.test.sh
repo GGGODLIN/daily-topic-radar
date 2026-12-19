@@ -18,7 +18,7 @@ HOME_DIR="$T/fake-home"
 OUT_DIR="$T/reports"
 PROJ_DIR="$HOME_DIR/.claude/projects/proj-a"
 mkdir -p "$PROJ_DIR"
-export CCSI_BIN="$SCRIPT_DIR/ccsi-test-fixture.py"
+export CCSI_BIN="$SCRIPT_DIR/ccsi_test_fixture.py"
 export CCSI_FIXTURE_ROOT="$PROJ_DIR"
 
 TS="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')"

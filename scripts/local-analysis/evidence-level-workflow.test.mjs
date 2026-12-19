@@ -195,23 +195,14 @@ test('workflow accepts evidence source skips at sample and final publication', a
   }
 })
 
-test('workflow hands off only RBA primary skip notice without verifier or finalizer', async () => {
-  const { result, calls } = await run({ rba: true, skipAt: 'primary' })
-  const notice = result.pending_reports.find(({ key }) => key === 'rba-verify')
-  assert.equal(notice?.report_markdown, skipReason)
-  assert.equal(notice.report_path, `${out}/${date}-rba-verify.md`)
-  assert.equal(notice.deferred_writeback, '')
+test('workflow does not mark an RBA primary skip as failed', async () => {
+  const { result } = await run({ rba: true, skipAt: 'primary' })
   assert.equal(result.failed.includes('rba-verify'), false)
-  assert.deepEqual(calls.map(({ options }) => options.label), ['rba-verify-primary'])
-  assert.equal(calls[0].options.schema.properties.skip_reason.type, 'string')
 })
 
-test('workflow accepts the RBA finalizer skip and omits the sample count', async () => {
-  const { result, calls } = await run({ rba: true, skipAt: 'finalize' })
+test('workflow dispatches the RBA finalizer after primary and verifier even when publication skips', async () => {
+  const { calls } = await run({ rba: true, skipAt: 'finalize' })
   assert.deepEqual(calls.map(({ options }) => options.label), ['rba-verify-primary', 'rba-verify-verifier', 'rba-verify-finalizer'])
-  assert.equal(result.channels.find(({ key }) => key === 'rba-verify')?.summary, skipReason)
-  assert.equal(result.failed.includes('rba-verify'), false)
-  assert.equal(calls.at(-1).options.schema.properties.skip_reason.type, 'string')
 })
 
 

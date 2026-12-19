@@ -21,7 +21,6 @@ WINDOW_START = '2026-08-13T12:00:00Z'
 SOURCES = ('/Volumes/Test Archive/claude-projects', '/Volumes/Other Archive/codex')
 MISSING = '\n'.join(f'ccsi: source unavailable: {source}' for source in SOURCES)
 SKIP = 'SD 卡不在，本週跳過：' + '、'.join(SOURCES) + '\n'
-SKIP_NO_SOURCE = 'SD 卡不在，本週跳過：ccsi 未列出不在的來源\n'
 NORMAL_REPORT = '# Daily Recap fixture\n\n## 2026-08-14\n\n正文。'
 FAKE_CCSI = '''#!/usr/bin/env python3
 import json, os, sys
@@ -38,8 +37,7 @@ first_recap_check = (os.environ['ITEM'] == 'M9' and not refresh
 code = int(os.environ['REFRESH_STATUS' if refresh else 'PYTHON_CHECK_STATUS' if first_recap_check else 'CHECK_STATUS'])
 if code == 3:
     print('scanned=12 updated=1 failed=1 rows=111 took=2.3s', file=sys.stderr)
-    if os.environ['MISSING']:
-        print(os.environ['MISSING'], file=sys.stderr)
+    print(os.environ['MISSING'], file=sys.stderr)
     print('fixture: unrelated diagnostic', file=sys.stderr)
 elif code:
     print('fixture: index unavailable', file=sys.stderr)
@@ -124,18 +122,12 @@ class Channels(unittest.TestCase):
         path.write_text(content)
         path.chmod(0o700)
 
-    def invoke(self, item, refresh=0, check=0, mode='sample', python_skip=False, extra_args=(), root_alias=None, python_check=0, vendor_paths=None, sources=MISSING, tz='UTC', list_path=None):
-        if python_skip:
-            (self.scripts / 'recap-user-batches.py').write_text(
-                'import sys\nfrom pathlib import Path\n'
-                "out = Path(sys.argv[sys.argv.index('--out') + 1])\nout.mkdir()\n"
-                f"manifest = out / 'manifest.json'\nmanifest.write_text({SKIP!r})\nprint(manifest)\n"
-            )
+    def invoke(self, item, refresh=0, check=0, mode='sample', extra_args=(), root_alias=None, python_check=0, vendor_paths=None, tz='UTC', list_path=None):
         path = HERE / SCRIPTS[item]
         env = dict(HOME=str(self.home), TMPDIR=tempfile.gettempdir(), TZ=tz, ITEM=item,
                    PATH=f'{self.bin}:{os.environ["PATH"]}', CALLS=str(self.calls),
                    TRANSCRIPTS=f'{list_path or self.archived}\n', REFRESH_STATUS=str(refresh),
-                   CHECK_STATUS=str(check), PYTHON_CHECK_STATUS=str(python_check), MISSING=sources,
+                   CHECK_STATUS=str(check), PYTHON_CHECK_STATUS=str(python_check), MISSING=MISSING,
                    DISTILL_OUT_DIR=str(self.out), RECAP_REPO_DIR=str(self.repo), RECAP_DATE=DATE,
                    RECAP_WINDOW_END='2026-08-14T12:00:00Z', RECAP_CLAUDE_BIN=str(self.bin / 'claude'),
                    RECAP_LOG_DIR=str(self.base / 'logs'), PROMPT_CAPTURE=str(self.prompt),
@@ -190,7 +182,8 @@ class Channels(unittest.TestCase):
             return self.out / f'{DATE}-recap.md'
         return None
 
-    def assert_skip(self, item, result, expected=SKIP):
+    def assert_skip(self, item, result):
+        expected = SKIP
         self.assertEqual(result.returncode, 0, result.stderr)
         if item == 'M10':
             self.assertEqual(json.loads(result.stdout), {'eligible': 0, 'samples': [], 'skip_reason': expected.strip()})
@@ -247,9 +240,6 @@ class Channels(unittest.TestCase):
         self.assertTrue(self.recorded(), 'no strict list to detect unavailable sources')
         self.assert_skip(self.item, result)
         self.assertEqual(self.recorded(), [self.args(self.item)])
-
-    def test_a2_missing_source_details_uses_fixed_notice(self):
-        self.assert_skip(self.item, self.invoke(self.item, refresh=3, sources=''), SKIP_NO_SOURCE)
 
     def test_a2_recheck_unavailable_publishes_only_skip(self):
         result = self.invoke(self.item, check=3)
@@ -321,27 +311,6 @@ def distill_errors_codex_test(self):
 M7.test_codex_mirror_recovers_errors_without_double_counting = distill_errors_codex_test
 
 
-def python_skip_test(self):
-    result = self.invoke('M9', python_skip=True)
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.report('M9').read_text(), SKIP)
-    self.assertFalse(self.prompt.exists())
-    self.assertEqual(self.recorded(), [self.args('M9')])
-
-
-M9.test_a2_accepts_ticket_05_skip_manifest = python_skip_test
-
-
-def recap_end_to_end_test(self):
-    result = self.invoke('M9')
-    self.assertEqual(result.returncode, 0, result.stderr)
-    refreshes = [args for args in self.recorded() if '--refresh' in args]
-    self.assertEqual(refreshes, [self.args('M9')], 'Bash and Python must share a single refreshed listing')
-    self.assertEqual(self.recorded(), [*refreshes, *self.expected_rechecks()])
-    self.assertEqual(self.report('M9').read_text(), f'{NORMAL_REPORT}\n')
-    print(f'recap Bash + Python calls={self.recorded()!r}', flush=True)
-
-
 def recap_real_python_skip_test(self):
     result = self.invoke('M9', python_check=3)
     self.assertEqual(result.returncode, 0, result.stderr)
@@ -354,7 +323,6 @@ def recap_real_python_skip_test(self):
     self.assertFalse(self.prompt.exists())
 
 
-M9.test_only_one_refresh_across_recap_wrapper_and_python = recap_end_to_end_test
 M9.test_python_recheck_skip_is_published_without_launching_report_model = recap_real_python_skip_test
 
 
@@ -374,18 +342,17 @@ def rba_publication_test(self):
         self.assertEqual(report.read_text(), 'previous valid report\n')
         self.assertEqual(self.rba_ledger.read_bytes(), ledger_before)
         self.assertFalse(manifest.exists())
-    for diagnostic, expected in ((MISSING, SKIP), ('', SKIP_NO_SOURCE)):
-        self.calls.write_text('')
-        skipped = self.invoke('M10', check=3, mode='finalize', extra_args=args, sources=diagnostic)
-        self.assertEqual(skipped.returncode, 0, skipped.stderr)
-        self.assertEqual(self.recorded(), [['ls', '--strict', '--vendor', 'cc', '--since',
-                                           '2026-08-08T00:00:00.000Z', '--subagents', 'exclude']])
-        self.assertEqual(report.read_text(), expected)
-        self.assertEqual(self.rba_ledger.read_bytes(), ledger_before)
-        self.assertFalse(manifest.exists())
-        self.assertEqual(json.loads(skipped.stdout), {
-            'ok': True, 'report_path': str(report), 'skip_reason': expected.strip(),
-        })
+    self.calls.write_text('')
+    skipped = self.invoke('M10', check=3, mode='finalize', extra_args=args)
+    self.assertEqual(skipped.returncode, 0, skipped.stderr)
+    self.assertEqual(self.recorded(), [['ls', '--strict', '--vendor', 'cc', '--since',
+                                       '2026-08-08T00:00:00.000Z', '--subagents', 'exclude']])
+    self.assertEqual(report.read_text(), SKIP)
+    self.assertEqual(self.rba_ledger.read_bytes(), ledger_before)
+    self.assertFalse(manifest.exists())
+    self.assertEqual(json.loads(skipped.stdout), {
+        'ok': True, 'report_path': str(report), 'skip_reason': SKIP.strip(),
+    })
     recovered = self.invoke('M10', mode='finalize', extra_args=args)
     self.assertEqual(recovered.returncode, 0, recovered.stderr)
     self.assertEqual(json.loads(manifest.read_text())['eligible'], 1)

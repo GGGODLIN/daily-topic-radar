@@ -6,7 +6,7 @@ ccsi_skip_notice() {
       if (length($0)) sources = sources (sources == "" ? "" : "、") $0
     }
     END {
-      print "SD 卡不在，本週跳過：" (sources == "" ? "ccsi 未列出不在的來源" : sources)
+      print "SD 卡不在，本週跳過" (sources == "" ? "" : "：" sources)
     }
   '
 }
