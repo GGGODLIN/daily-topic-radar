@@ -22,6 +22,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPT_PY = HERE / "session-telemetry.py"
 WRAPPER_SH = HERE / "session-telemetry-weekly.sh"
+FAKE_CCSI = HERE / "ccsi-test-fixture.py"
 
 spec = importlib.util.spec_from_file_location("session_telemetry", SCRIPT_PY)
 st = importlib.util.module_from_spec(spec)
@@ -99,9 +100,97 @@ class SessionTelemetryTest(unittest.TestCase):
         self.root = Path(self.tmp.name) / "projects"
         self.root.mkdir(parents=True, exist_ok=True)
         self.ref_date = dt.date(2026, 11, 19)
+        env = mock.patch.dict(os.environ, {"CCSI_BIN": str(FAKE_CCSI), "CCSI_FIXTURE_ROOT": str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def ccsi_cli_fixture(self):
+        home = Path(self.tmp.name) / "home"
+        project = home / ".claude" / "projects" / "project"
+        ts = iso_at("2026-11-18")
+        main = project / "session.jsonl"
+        listed_sub = project / "session" / "subagents" / "listed.jsonl"
+        ignored_sub = listed_sub.with_name("ignored.jsonl")
+        for path, tokens in ((listed_sub, 13), (ignored_sub, 29)):
+            write_jsonl(path, [asst_usage_msg(ts, path.stem, "claude-sonnet-4-5", 0, 0, 0, tokens)])
+            path.with_suffix(".meta.json").write_text(json.dumps({
+                "agentType": "routed-impl" if path == listed_sub else "code-reviewer",
+                "toolUseId": path.stem,
+            }), encoding="utf-8")
+        write_jsonl(main, [user_msg(ts, "run", promptSource="typed"), asst_usage_msg(
+            ts, "main", "claude-opus-4-1", 0, 0, 0, 7, [tool_agent("listed", "routed-impl")],
+        )])
+        archive = Path(self.tmp.name) / "archive" / "project" / "old.jsonl"
+        write_jsonl(archive, [user_msg(iso_at("2026-08-12"), "archive", promptSource="typed")])
+        history = archive.with_name("pre-trend.jsonl")
+        write_jsonl(history, [user_msg(iso_at("2026-06-12"), "history", promptSource="typed")])
+        os.utime(history, (1781265600, 1781265600))
+        log = Path(self.tmp.name) / "ccsi-calls"
+        out_dir = Path(self.tmp.name) / "reports"
+        env = dict(os.environ, HOME=str(home), LOCAL_ANALYSIS_DATE=str(self.ref_date),
+                   SESSION_TELEMETRY_OUT_DIR=str(out_dir), CCSI_FIXTURE_LOG=str(log),
+                   CCSI_FIXTURE_PATHS="\n".join(map(str, sorted((main, archive, history, listed_sub)))))
+        report = out_dir / f"{self.ref_date}-session-telemetry.md"
+        query = ["--strict", "--vendor", "cc", "--subagents", "include"]
+        return env, report, log, query
+
+    def test_ccsi_single_listing_and_prepublication_check(self):
+        env, report, log, query = self.ccsi_cli_fixture()
+        report.parent.mkdir()
+        report.write_text("PREVIOUS REPORT\n", encoding="utf-8")
+        run = subprocess.run(["bash", str(WRAPPER_SH)], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("| 2026-08 | 1 |", text)
+        self.assertIn("歷史主檔共 3", text)
+        self.assertNotEqual(text, "PREVIOUS REPORT\n")
+        calls = log.read_text().splitlines() if log.exists() else []
+        self.assertEqual(list(map(json.loads, calls)), [["ls", "--refresh", *query], ["ls", *query]])
+
+    def test_ccsi_sidecar_from_listed_subagent_only(self):
+        env, _, _, _ = self.ccsi_cli_fixture()
+        run = subprocess.run([sys.executable, str(SCRIPT_PY), "--date", str(self.ref_date), "--format", "json"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        parsed = json.loads(run.stdout)
+        self.assertEqual(parsed["metric4_tokens_and_models"]["subagent"]["output_tokens"], 13)
+        roles = parsed["metric3_delegation_roles"]["subagent_meta_roles"]
+        self.assertEqual((roles["impl"], roles["review_verify"]), (1, 0))
+        self.assertEqual(parsed["quality_receipt"]["tool_use_id_crosscheck"]["matched_tids"], 1)
+
+    def test_ccsi_source_loss_writes_only_skip_notice(self):
+        for phase in ("LIST", "CHECK"):
+            with self.subTest(phase=phase):
+                env, report, log, query = self.ccsi_cli_fixture()
+                log.unlink(missing_ok=True)
+                env[f"CCSI_FIXTURE_{phase}_RC"] = "3"
+                run = subprocess.run(["bash", str(WRAPPER_SH)], env=env, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                text = report.read_text(encoding="utf-8")
+                self.assertEqual(text, "SD 卡不在，本週跳過\nccsi: source unavailable: /Volumes/SD-Archive/claude-projects\n")
+                print(f"\nM1 {phase} 報告實際內容\n{text}", end="")
+                calls = [["ls", "--refresh", *query]]
+                if phase == "CHECK":
+                    calls.append(["ls", *query])
+                self.assertEqual(list(map(json.loads, log.read_text().splitlines())), calls)
+
+    def test_ccsi_other_failure_emits_no_report(self):
+        for phase in ("LIST", "CHECK"):
+            with self.subTest(phase=phase):
+                env, report, _, _ = self.ccsi_cli_fixture()
+                previous = b"PREVIOUS REPORT\n"
+                report.parent.mkdir(exist_ok=True)
+                report.write_bytes(previous)
+                env[f"CCSI_FIXTURE_{phase}_RC"] = "7"
+                run = subprocess.run([sys.executable, str(SCRIPT_PY), "--date", str(self.ref_date)],
+                                     env=env, capture_output=True, text=True)
+                self.assertEqual(run.stdout, "", "nonzero ccsi must not emit a report to stdout")
+                self.assertEqual(report.read_bytes(), previous)
+                self.assertEqual(run.returncode, 7, run.stderr)
+                self.assertIn("simulated index failure", run.stderr)
 
     def test_human_vs_auto_and_worker_separation(self):
         # 1. 真人純主控
@@ -653,6 +742,8 @@ st_dst = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st_dst)
 
 with tempfile.TemporaryDirectory() as td:
+    import os
+    os.environ["CCSI_FIXTURE_ROOT"] = td
     proj = Path(td) / "-Users-linhancheng-Desktop-projects-dst"
     proj.mkdir(parents=True)
     # Fall-back: 2026-11-01 00:30-04:00 必落在 days=2, ref_date=2026-11-02 (2026-11-01..2026-11-02) 內
@@ -885,7 +976,7 @@ with tempfile.TemporaryDirectory() as td:
 
         process = st.process_session
         with mock.patch.object(st.time, "time", return_value=1):
-            with mock.patch.object(st, "process_session", side_effect=lambda task: process(task[:2])):
+            with mock.patch.object(st, "process_session", side_effect=lambda task: process((*task[:3], None, None))):
                 full_report = st.analyze_projects(self.root, ref_date=self.ref_date)
             with mock.patch.object(Path, "read_text", side_effect=AssertionError("unused sidecar")) as read:
                 with mock.patch.object(st, "parse_subagent_jsonl", wraps=st.parse_subagent_jsonl) as parse:
@@ -901,8 +992,8 @@ with tempfile.TemporaryDirectory() as td:
         self.assertEqual(trend["2026-10"], {"month": "2026-10", "sessions": 2, "edits_code": 1,
                                             "impl_dispatches": 1, "ratio_code_to_impl": 1.0})
 
-        main_task = (str(proj / "orch-a.jsonl"), old_mtime)
-        full = process(main_task)
+        main_task = (str(proj / "orch-a.jsonl"), old_mtime, [proj / "orch-a" / "subagents" / "worker.jsonl"])
+        full = process((*main_task, None, None))
         slim = process((*main_task, st._local_midnight_ts(dt.date(2026, 10, 21)),
                         st._local_midnight_ts(dt.date(2026, 11, 20))))
         self.assertEqual(slim.keys(), full.keys())
@@ -945,7 +1036,7 @@ with tempfile.TemporaryDirectory() as td:
         ):
             with self.subTest(tz=tz), mock.patch.dict(os.environ, {"TZ": tz}), mock.patch.object(st.time, "time", return_value=1):
                 time.tzset()
-                with mock.patch.object(st, "process_session", side_effect=lambda task: process(task[:2])):
+                with mock.patch.object(st, "process_session", side_effect=lambda task: process((*task[:3], None, None))):
                     full_json = cli_bytes("json")
                     full_markdown = cli_bytes("markdown")
                 optimized_json = cli_bytes("json")
@@ -1018,7 +1109,7 @@ with tempfile.TemporaryDirectory() as td:
             return IterationOnly(open_file(path, mode))
 
         with mock.patch.object(Path, "open", open_stream), mock.patch.object(st, "_load_jsonl_record", parse_next):
-            result = st.process_session((str(main), main.stat().st_mtime))
+            result = st.process_session((str(main), main.stat().st_mtime, [sub], None, None))
         self.assertEqual(lines_parsed, 5)
         self.assertEqual(result["parse_errors"], 0)
         self.assertEqual(result["valid_edits"], [("ok-edit", "code")])
@@ -1042,7 +1133,7 @@ with tempfile.TemporaryDirectory() as td:
                 ])
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-        task = (str(main), main.stat().st_mtime)
+        task = (str(main), main.stat().st_mtime, [], None, None)
         tracemalloc.start()
         try:
             result = st.process_session(task)

@@ -14,10 +14,19 @@ OUT_DIR="${TOOL_RELIABILITY_OUT_DIR:-/Users/linhancheng/code/social-info/reports
 OUT="${TOOL_RELIABILITY_OUT:-$OUT_DIR/$DATE-tool-reliability.md}"
 mkdir -p "$(dirname "$OUT")"
 
-python3 "$S/tool-reliability-extract.py" >/dev/null
-
 TMP="$(mktemp "$(dirname "$OUT")/.tool-reliability.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
-python3 "$S/tool-reliability-extract.py" --report > "$TMP"
+if detail="$(python3 "$S/tool-reliability-extract.py" 2>&1 >/dev/null)"; then
+  if [ -n "$detail" ]; then printf '%s\n' "$detail" >&2; fi
+  python3 "$S/tool-reliability-extract.py" --report > "$TMP"
+else
+  rc=$?
+  if [ "$rc" -ne 3 ]; then
+    if [ -n "$detail" ]; then printf '%s\n' "$detail" >&2; fi
+    exit "$rc"
+  fi
+  # Rendering the old JSONL here would publish stale statistics after a skipped extraction.
+  printf '%s\n' 'SD 卡不在，本週跳過' "$detail" > "$TMP"
+fi
 mv "$TMP" "$OUT"
 trap - EXIT

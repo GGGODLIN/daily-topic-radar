@@ -26,12 +26,17 @@ import datetime
 import json
 import math
 import os
+import pwd
 import re
 import select
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
 
 CMD_RE = re.compile(r"<command-name>/([A-Za-z0-9_-]+)</command-name>")
 DUAL_RE = re.compile(r"invokable (manually|via)|手動|slash command|also invokable", re.IGNORECASE)
@@ -233,45 +238,22 @@ def _record_event(store, name, key, ts):
     bucket[key] = ts
 
 
-def _iter_project_jsonl_files(projects_dir, scan_cut):
-  try:
-    proj_entries = sorted(
-      (e for e in os.scandir(projects_dir) if not e.name.startswith(".") and "-private-var-folders-" not in e.name),
-      key=lambda e: e.name,
-    )
-  except OSError:
-    return
-  for proj_entry in proj_entries:
-    try:
-      if not proj_entry.is_dir():
-        continue
-      file_entries = sorted(
-        (f for f in os.scandir(proj_entry.path) if not f.name.startswith(".") and f.name.endswith(".jsonl")),
-        key=lambda f: f.name,
-      )
-    except OSError:
-      continue
-    for f_entry in file_entries:
-      try:
-        mtime = f_entry.stat().st_mtime
-      except OSError:
-        continue
-      if mtime >= scan_cut:
-        yield f_entry.path, mtime
-
-
-def scan(projects_dir, names, alert_days, dead_days, now, max_remind_days=0):
+def scan(paths, names, alert_days, dead_days, now, scan_cut):
   alert_cut = now - alert_days * 86400
   dead_cut = now - dead_days * 86400
-  remind_cut = now - max(0, max_remind_days) * 86400
-  scan_cut = min(alert_cut, dead_cut, remind_cut)
   auto_ids, manual_uuids = {}, {}
   files = 0
   loads = json.loads
   cmd_findall = CMD_RE.findall
-  for path, mtime in _iter_project_jsonl_files(projects_dir, scan_cut):
-    files += 1
+  for path in paths:
+    f = Path(path)
+    if f.name.startswith(".") or f.parent.name.startswith(".") or "-private-var-folders-" in f.parent.name:
+      continue
     try:
+      mtime = f.stat().st_mtime
+      if mtime < scan_cut:
+        continue
+      files += 1
       fh = open(path, "rb", buffering=32768)
     except OSError:
       continue
@@ -758,11 +740,20 @@ def nominate_deep_check_repos(state_dir, repo_roots, now, remind_days, min_commi
   return [label for _, label in candidates[:2]]
 
 
+def handle_transcript_error(exc, out):
+  if isinstance(exc, TranscriptSourcesUnavailable):
+    sources = [line for line in exc.stderr.splitlines() if line.startswith("ccsi: source unavailable: ")]
+    _atomic_write_text(out, "\n".join(["SD 卡不在，本週跳過", *sources]) + "\n")
+    return 0
+  print(exc, file=sys.stderr)
+  return exc.returncode
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--date", required=True)
   ap.add_argument("--out", required=True)
-  ap.add_argument("--projects-dir", default=os.path.expanduser("~/.claude/projects"))
+  ap.add_argument("--projects-dir", help="Restrict ccsi results to this projects root (default: all configured Claude Code sources)")
   ap.add_argument("--skills-dir", default=os.path.expanduser("~/.claude/skills"))
   ap.add_argument("--commands-dir", default=os.path.expanduser("~/.claude/commands"))
   ap.add_argument("--registry", default="/Users/linhancheng/code/social-info/reports/local-analysis/.skill-trigger-registry.json")
@@ -786,6 +777,8 @@ def main():
     ("--skills-dir", args.skills_dir),
     ("--commands-dir", args.commands_dir),
   ):
+    if label == "--projects-dir" and dpath is None:
+      continue
     if not dpath or not os.path.isdir(dpath):
       print(f"Error: {label} directory does not exist: {dpath}", file=sys.stderr)
       sys.exit(2)
@@ -793,22 +786,24 @@ def main():
   now = time.time()
   inventory = build_inventory(args.skills_dir, args.commands_dir)
   registry, new_names, registry_load_ok = _load_registry_checked(args.registry, inventory)
-  if registry_load_ok:
-    save_registry(args.registry, registry)
   max_remind_days = 0
   for entry in registry.values():
     if isinstance(entry, dict):
       rd = entry.get("remind_after_days")
       if isinstance(rd, int) and not isinstance(rd, bool) and rd > max_remind_days:
         max_remind_days = rd
-  auto, manual, files = scan(
-    args.projects_dir,
-    set(inventory),
-    args.alert_window_days,
-    args.dead_window_days,
-    now,
-    max_remind_days=max_remind_days,
-  )
+  scan_cut = now - max(args.alert_window_days, args.dead_window_days, max_remind_days) * 86400
+  since = datetime.datetime.fromtimestamp(scan_cut, datetime.timezone.utc).isoformat()
+  query = {"vendors": ["cc"], "since": since, "subagents": "exclude"}
+  try:
+    paths = list_transcripts(**query)
+  except CcsiError as exc:
+    return handle_transcript_error(exc, args.out)
+  if args.projects_dir is not None:
+    root = Path(args.projects_dir)
+    roots = {root.absolute(), root.resolve()}
+    paths = [path for path in paths if Path(path).parent.parent in roots]
+  auto, manual, files = scan(paths, set(inventory), args.alert_window_days, args.dead_window_days, now, scan_cut)
 
   name_only = set()
   for sp in (os.path.expanduser("~/.claude/settings.json"), os.path.expanduser("~/.claude-team/settings.json")):
@@ -942,9 +937,16 @@ def main():
   else:
     lines.append("本輪無新增；既有未拍板項留在 registry、遇事件才逐項拍。")
 
+  try:
+    check_transcript_sources(**query)
+  except CcsiError as exc:
+    return handle_transcript_error(exc, args.out)
+  if registry_load_ok:
+    save_registry(args.registry, registry)
   _atomic_write_text(args.out, "\n".join(lines) + "\n")
   print(f"skill-trigger-health: alerts={len(alerts)} active={len(rows)} dead={len(dead)} undecided={len(undecided)}")
+  return 0
 
 
 if __name__ == "__main__":
-  main()
+  sys.exit(main())

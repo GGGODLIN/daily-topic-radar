@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """session-telemetry.py — 無狀態 Claude Code Session 遙測週報工具（零 LLM、零常駐 DB）。
 
-有界兩層流式掃描 --projects-dir（預設 ~/.claude/projects）下的主 session *.jsonl
-與對應 <session-id>/subagents/*.jsonl / *.meta.json，產出 4 組可行動指標與品質收據：
+從 ccsi 取得主 session 與子代理的 JSONL 清單，流式讀取視窗內的主檔與對應子代理，
+從子代理 JSONL 路徑推算同名 *.meta.json，產出 4 組可行動指標與品質收據：
   1. 真人純主控（排除 worktree/Herdr worker 與自動 sdk-cli/tmp 測試）僅程式碼自改 ÷ 實作派工比＋近 M 個月趨勢
   2. 審查後 60 分鐘內純主控連環自改案數（純 5 程式碼審查子代理回報後 60m 內未派實作且連續改程式碼 ≥ 3 次）
   3. 真人互動委派角色佔比（判斷類 / 審查驗證類 / 實作類 / 偵察類 / 其他）
@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import math
 import os
+import pwd
 import re
 import sys
 import time
@@ -26,7 +27,11 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+
 DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+TRANSCRIPT_QUERY = {"vendors": ["cc"], "subagents": "include"}
 
 # 純 5 種程式碼審查子代理（不含 task-verifier / skill-verify-auditor / upstream-pr-reviewer）
 PURE_CODE_REVIEW_ROLES = frozenset({
@@ -416,9 +421,7 @@ def extract_pure_5_bursts(events: list, sid: str, pname: str, is_worker: bool, f
 
 
 def process_session(task: tuple) -> dict:
-    fpath_str, mtime = task[0], task[1]
-    window_start = task[2] if len(task) >= 4 else None
-    anchor_end = task[3] if len(task) >= 4 else None
+    fpath_str, mtime, subagents, window_start, anchor_end = task
     fpath = Path(fpath_str)
     pname = fpath.parent.name
     sid = fpath.stem
@@ -640,68 +643,48 @@ def process_session(task: tuple) -> dict:
         msg_usage = {}
         anon_usage = []
 
-    sub_dir = fpath.parent / sid / "subagents"
     sub_msg_usage = {}
     sub_anon_usage = []
     sub_cross_file_deduped = 0
     sub_meta_types = Counter()
-    sub_jsonl_count = 0
+    sub_jsonl_count = len(subagents)
     sub_skipped = 0
     sub_tool_use_ids = set()
 
-    if sub_dir.is_dir():
-        metas = {}
-        jsonls = {}
-        try:
-            for sf in sub_dir.iterdir():
-                if not sf.is_file():
-                    continue
-                if sf.name.endswith(".meta.json"):
-                    # Window-external sessions contribute parse receipts, but no sidecar metadata.
-                    if not in_usage_window:
-                        continue
-                    stem = sf.name[:-len(".meta.json")]
-                    try:
-                        loaded_meta = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
-                        metas[stem] = loaded_meta if isinstance(loaded_meta, dict) else {}
-                    except Exception:
-                        metas[stem] = {}
-                elif sf.suffix == ".jsonl":
-                    sub_jsonl_count += 1
-                    jsonls[sf.stem] = sf
-        except OSError:
-            pass
-
-        for stem in sorted(set(metas.keys()) | set(jsonls.keys())):
-            raw_meta = metas.get(stem)
-            meta = raw_meta if isinstance(raw_meta, dict) else {}
-            if stem in metas:
+    for sf in subagents:
+        # Window-external sessions contribute parse receipts, but no sidecar metadata.
+        if in_usage_window:
+            meta_path = sf.with_suffix(".meta.json")
+            if meta_path.is_file():
+                try:
+                    loaded_meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+                    meta = loaded_meta if isinstance(loaded_meta, dict) else {}
+                except (OSError, ValueError):
+                    meta = {}
                 atype = str(meta.get("agentType") or "<no-meta>")
                 sub_meta_types[atype] += 1
                 tuid = meta.get("toolUseId")
                 if isinstance(tuid, str) and tuid:
                     sub_tool_use_ids.add(tuid)
-            sf = jsonls.get(stem)
-            if sf is not None:
-                sr = parse_subagent_jsonl(sf, collect_usage=need_usage)
-                parse_errors += sr.get("parse_errors", 0)
-                if sr.get("skipped"):
-                    sub_skipped += 1
-                elif need_usage:
-                    for mid, vals in sr["msg_usage"].items():
-                        prev = sub_msg_usage.get(mid)
-                        if prev is None:
-                            sub_msg_usage[mid] = vals
-                        else:
-                            sub_cross_file_deduped += 1
-                            sub_msg_usage[mid] = (
-                                _pick_model(prev[0], vals[0]),
-                                max(prev[1], vals[1]),
-                                max(prev[2], vals[2]),
-                                max(prev[3], vals[3]),
-                                max(prev[4], vals[4]),
-                            )
-                    sub_anon_usage.extend(sr["anon_usage"])
+        sr = parse_subagent_jsonl(sf, collect_usage=need_usage)
+        parse_errors += sr.get("parse_errors", 0)
+        if sr.get("skipped"):
+            sub_skipped += 1
+        elif need_usage:
+            for mid, vals in sr["msg_usage"].items():
+                prev = sub_msg_usage.get(mid)
+                if prev is None:
+                    sub_msg_usage[mid] = vals
+                else:
+                    sub_cross_file_deduped += 1
+                    sub_msg_usage[mid] = (
+                        _pick_model(prev[0], vals[0]),
+                        max(prev[1], vals[1]),
+                        max(prev[2], vals[2]),
+                        max(prev[3], vals[3]),
+                        max(prev[4], vals[4]),
+                    )
+            sub_anon_usage.extend(sr["anon_usage"])
 
     if not is_human:
         if entrypoints.get("sdk-cli", 0) > 0:
@@ -794,6 +777,8 @@ def analyze_projects(
     trend_months: int = 4,
     ref_date: dt.date = None,
     workers: int = 1,
+    *,
+    restrict_to_root: bool = True,
 ) -> dict:
     t0 = time.time()
     if ref_date is None:
@@ -813,24 +798,29 @@ def analyze_projects(
     total_all_time = 0
     skipped_main = 0
 
-    for pd in sorted(projects_dir.iterdir()):
-        if not pd.is_dir() or pd.name in NON_SESSION_PROJECT_DIRS:
-            continue
+    # The receipt counts historical main paths even outside the analysis and trend windows.
+    paths = list_transcripts(**TRANSCRIPT_QUERY)
+    roots = {projects_dir.absolute(), projects_dir.resolve()} if restrict_to_root else set()
+    main_paths = []
+    subagents_by_dir = defaultdict(list)
+    for path in paths:
+        f = Path(path)
+        if f.parent.name == "subagents":
+            subagents_by_dir[f.parent].append(f)
+        elif "subagents" not in f.parts and f.parent.name not in NON_SESSION_PROJECT_DIRS:
+            if not roots or f.parent.parent in roots:
+                main_paths.append(f)
+
+    for f in sorted(main_paths):
+        total_all_time += 1
         try:
-            entries = sorted(pd.iterdir())
+            mtime = f.stat().st_mtime
         except OSError:
+            skipped_main += 1
             continue
-        for f in entries:
-            if not (f.is_file() and f.suffix == ".jsonl"):
-                continue
-            total_all_time += 1
-            try:
-                st = f.stat()
-            except OSError:
-                skipped_main += 1
-                continue
-            if st.st_mtime >= scan_start:
-                tasks.append((str(f), st.st_mtime, window_start, anchor_end))
+        if mtime >= scan_start:
+            subagents = sorted(subagents_by_dir.get(f.with_suffix("") / "subagents", ()), key=lambda p: p.stem)
+            tasks.append((str(f), mtime, subagents, window_start, anchor_end))
 
     # Aggregators for primary --days window
     win_sessions_total = 0
@@ -1308,7 +1298,7 @@ def main():
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Stateless Claude Code session telemetry weekly report")
-    parser.add_argument("--projects-dir", type=str, default=None, help="Projects root directory (default: ~/.claude/projects)")
+    parser.add_argument("--projects-dir", type=str, default=None, help="Restrict ccsi results to this projects root (default: all configured Claude Code sources)")
     parser.add_argument("--days", type=int, default=30, help="Primary lookback window in days (default: 30)")
     parser.add_argument("--trend-months", type=int, default=4, help="Months for monthly trend table (default: 4)")
     parser.add_argument("--date", type=str, default=None, help="Reference date YYYY-MM-DD (default: today)")
@@ -1327,32 +1317,39 @@ def main():
             print(f"Error: invalid --date '{args.date}': {exc}", file=sys.stderr)
             sys.exit(2)
 
-    if args.projects_dir is not None:
-        if not args.projects_dir.strip():
-            print("Error: --projects-dir must not be empty", file=sys.stderr)
-            sys.exit(2)
-        projects_dir = Path(args.projects_dir)
-    else:
-        env_dir = os.environ.get("SESSION_TELEMETRY_PROJECTS_DIR", "").strip()
-        projects_dir = Path(env_dir) if env_dir else DEFAULT_PROJECTS_DIR
-    if not projects_dir.is_dir():
+    if args.projects_dir is not None and not args.projects_dir.strip():
+        print("Error: --projects-dir must not be empty", file=sys.stderr)
+        sys.exit(2)
+    override = args.projects_dir or os.environ.get("SESSION_TELEMETRY_PROJECTS_DIR", "").strip()
+    projects_dir = Path(override) if override else DEFAULT_PROJECTS_DIR
+    if override and not projects_dir.is_dir():
         print(f"Error: projects directory does not exist: {projects_dir}", file=sys.stderr)
         sys.exit(2)
 
-    workers = min(8, os.cpu_count() or 4)
-    report = analyze_projects(
-        projects_dir=projects_dir,
-        days=args.days,
-        trend_months=args.trend_months,
-        ref_date=ref_date,
-        workers=workers,
-    )
+    try:
+        report = analyze_projects(
+            projects_dir=projects_dir,
+            days=args.days,
+            trend_months=args.trend_months,
+            ref_date=ref_date,
+            workers=min(8, os.cpu_count() or 4),
+            restrict_to_root=bool(override),
+        )
+        output = json.dumps(report, ensure_ascii=False, indent=2) if args.format == "json" else render_markdown(report)
+        check_transcript_sources(**TRANSCRIPT_QUERY)
+    except TranscriptSourcesUnavailable as exc:
+        print("SD 卡不在，本週跳過")
+        for line in exc.stderr.splitlines():
+            if line.startswith("ccsi: source unavailable: "):
+                print(line)
+        return 0
+    except CcsiError as exc:
+        print(exc, file=sys.stderr)
+        return exc.returncode
 
-    if args.format == "json":
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        print(render_markdown(report))
+    print(output)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

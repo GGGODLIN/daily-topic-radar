@@ -37,6 +37,7 @@ import datetime as dt
 import json
 import os
 import pickle
+import pwd
 import signal
 import sys
 import tempfile
@@ -50,10 +51,12 @@ from pathlib import Path
 if sys.flags.safe_path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from session_jsonl import discover_session_jsonl_files, parse_iso_utc as _parse_ts_dt
+from session_jsonl import parse_iso_utc as _parse_ts_dt
+
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
 
 HOME = Path.home()
-PROJECTS = Path(os.environ.get("TOOL_RELIABILITY_PROJECTS_DIR") or (HOME / ".claude" / "projects"))
 OUT = Path(
     os.environ.get("TOOL_RELIABILITY_DATA_FILE")
     or (HOME / "code" / "social-info" / "reports" / "local-analysis" / "tool-reliability.jsonl")
@@ -451,10 +454,6 @@ def report():
     return 0
 
 
-def _collect_jsonl_files(root, cutoff):
-    return discover_session_jsonl_files(str(root), cutoff, check_dir_first=True)
-
-
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -473,25 +472,42 @@ def main():
         print("Error: --days must be >= 1", file=sys.stderr)
         return 2
 
-    if not PROJECTS.is_dir():
-        print(f"Error: projects directory does not exist: {PROJECTS}", file=sys.stderr)
+    override = os.environ.get("TOOL_RELIABILITY_PROJECTS_DIR")
+    root = Path(override) if override else None
+    if root is not None and not root.is_dir():
+        print(f"Error: projects directory does not exist: {root}", file=sys.stderr)
         return 2
 
     started = time.time()
     days = args.days if args.days is not None else 180
     cutoff = started - days * 86400
+    since = dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat()
+    query = {"vendors": ["cc"], "since": since, "subagents": "exclude"}
 
-    files = _collect_jsonl_files(PROJECTS, cutoff)
+    try:
+        files = list_transcripts(**query)
+        if root is not None:
+            roots = {root.absolute(), root.resolve()}
+            files = [path for path in files if any(Path(path).is_relative_to(root) for root in roots)]
+        files.sort(key=lambda path: path.split(os.sep))
+        agg = defaultdict(lambda: [0, 0])
+        added = 0
+        for wk, tool, err in _unique_pairs(_scan_parallel(files, cutoff), set()):
+            agg[(wk, tool)][0] += 1
+            added += 1
+            if err:
+                agg[(wk, tool)][1] += 1
+        check_transcript_sources(**query)
+    except TranscriptSourcesUnavailable as exc:
+        for line in exc.stderr.splitlines():
+            if line.startswith("ccsi: source unavailable: "):
+                print(line, file=sys.stderr)
+        return exc.returncode
+    except CcsiError as exc:
+        print(exc, file=sys.stderr)
+        return exc.returncode
 
-    agg = defaultdict(lambda: [0, 0])
-    seen_tids = set()
     scanned = len(files)
-    added = 0
-    for wk, tool, err in _unique_pairs(_scan_parallel(files, cutoff), seen_tids):
-        agg[(wk, tool)][0] += 1
-        added += 1
-        if err:
-            agg[(wk, tool)][1] += 1
 
     if args.dry_run:
         print(

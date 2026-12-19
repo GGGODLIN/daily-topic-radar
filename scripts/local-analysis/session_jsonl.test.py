@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import session_jsonl
+
+_collect_jsonl_files = partial(session_jsonl.discover_session_jsonl_files, check_dir_first=True)
 
 
 def _load_script(name, filename):
@@ -149,7 +152,7 @@ with tempfile.TemporaryDirectory() as td:
     check(
         "cutoff 數值下 _collect_jsonl_files 與 _discover_jsonl_files 一致",
         want_cutoff,
-        trx._collect_jsonl_files(root, cutoff),
+        _collect_jsonl_files(root, cutoff),
     )
     check(
         "路徑段排序：a/exact.jsonl 排在 a-2/dash.jsonl 之前",
@@ -158,20 +161,20 @@ with tempfile.TemporaryDirectory() as td:
     )
 
     # cutoff=None: recurring-errors skips stat() so broken symlink is included;
-    # tool-reliability still calls stat() and raises TypeError on >= None.
+    # The helper's check_dir_first mode calls stat() and raises TypeError on >= None.
     got_none = rec._discover_jsonl_files(root, None)
     check("cutoff=None 時 _discover_jsonl_files 含舊檔與斷裂 symlink", True, str(f_old) in got_none and str(sym_broken) in got_none)
     check("cutoff=None 時 _discover_jsonl_files 仍略過 subagents", False, str(f_sub) in got_none)
     raised_type_error = False
     try:
-        trx._collect_jsonl_files(root, None)
+        _collect_jsonl_files(root, None)
     except TypeError:
         raised_type_error = True
     check("cutoff=None 時 _collect_jsonl_files 維持 TypeError 契約", True, raised_type_error)
 
     # Root under subagents returns []
     check("root 結尾為 /subagents 回傳空串列", [], rec._discover_jsonl_files(root / "a" / "subagents", None))
-    check("root 結尾為 /subagents（collect）回傳空串列", [], trx._collect_jsonl_files(root / "a" / "subagents", cutoff))
+    check("root 結尾為 /subagents（collect）回傳空串列", [], _collect_jsonl_files(root / "a" / "subagents", cutoff))
     check("不存在的 root 回傳空串列", [], rec._discover_jsonl_files(root / "missing", None))
 
 print("\n=== 合成 DirEntry：呼叫順序與 OSError 隔離契約 ===")
@@ -231,7 +234,7 @@ entries_collect = {
     ],
 }
 with mock.patch("os.scandir", side_effect=lambda p: FakeScandir(entries_collect.get(p, []))):
-    got_c = trx._collect_jsonl_files("/r", 100.0)
+    got_c = _collect_jsonl_files("/r", 100.0)
 check("_collect_jsonl_files 在 is_dir 失敗時略過 race.jsonl，stat 失敗的 .jsonl 目錄仍下鑽", ["/r/dir-stat-err.jsonl/child.jsonl", "/r/ok.jsonl"], got_c)
 check(
     "_collect_jsonl_files 先 is_dir 後 stat 且對 subagents 呼叫 is_dir",

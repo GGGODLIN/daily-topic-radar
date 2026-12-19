@@ -18,6 +18,8 @@ HOME_DIR="$T/fake-home"
 OUT_DIR="$T/reports"
 PROJ_DIR="$HOME_DIR/.claude/projects/proj-a"
 mkdir -p "$PROJ_DIR"
+export CCSI_BIN="$SCRIPT_DIR/ccsi-test-fixture.py"
+export CCSI_FIXTURE_ROOT="$PROJ_DIR"
 
 TS="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
 python3 - "$PROJ_DIR/s1.jsonl" "$TS" <<'PY'
@@ -56,7 +58,7 @@ mkdir -p "$(dirname "$SENTINEL_OUT")"
 printf 'ORIGINAL-SENTINEL\n' > "$SENTINEL_OUT"
 
 rc=0
-HOME="$STALE_HOME" LOCAL_ANALYSIS_DATE="2026-11-24" TOOL_RELIABILITY_OUT="$SENTINEL_OUT" \
+HOME="$STALE_HOME" CCSI_FIXTURE_LIST_RC=2 LOCAL_ANALYSIS_DATE="2026-11-24" TOOL_RELIABILITY_OUT="$SENTINEL_OUT" \
   bash "$WRAPPER" >"$T/fail1.out" 2>"$T/fail1.err" || rc=$?
 check "抽取失敗回傳非零退出碼" test "$rc" -ne 0
 check "抽取失敗錯誤訊息保留在 stderr" test -s "$T/fail1.err"
@@ -70,7 +72,7 @@ mkdir -p "$(dirname "$SENTINEL_OUT2")"
 printf 'KEEP-ME-INTACT\n' > "$SENTINEL_OUT2"
 
 rc2=0
-HOME="$EMPTY_HOME" LOCAL_ANALYSIS_DATE="2026-11-24" TOOL_RELIABILITY_OUT="$SENTINEL_OUT2" \
+HOME="$EMPTY_HOME" CCSI_FIXTURE_ROOT="$EMPTY_HOME/.claude/projects" LOCAL_ANALYSIS_DATE="2026-11-24" TOOL_RELIABILITY_OUT="$SENTINEL_OUT2" \
   bash "$WRAPPER" >"$T/fail2.out" 2>"$T/fail2.err" || rc2=$?
 check "無資料 --report 失敗回傳非零退出碼" test "$rc2" -ne 0
 check "--report 失敗不截斷既有輸出檔" grep -qx 'KEEP-ME-INTACT' "$SENTINEL_OUT2"

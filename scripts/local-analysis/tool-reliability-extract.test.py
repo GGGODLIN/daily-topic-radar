@@ -175,7 +175,8 @@ with tempfile.TemporaryDirectory() as td:
     check("數值時間戳略過且不會搶先佔用 ID", [("2026-W31", "Bash", False)], trx.scan_file(p))
 
 print("\n=== 事件級 cutoff、ASCII locale 編碼、參數校驗與 --report 行為 ===")
-SCRIPT_PY = Path(__file__).parent / "tool-reliability-extract.py"
+SCRIPT_PY = Path(__file__).resolve().parent / "tool-reliability-extract.py"
+FAKE_CCSI = SCRIPT_PY.with_name("ccsi-test-fixture.py")
 with tempfile.TemporaryDirectory() as td:
     home = Path(td) / "home"
     proj = home / ".claude" / "projects" / "p1"
@@ -202,6 +203,8 @@ with tempfile.TemporaryDirectory() as td:
 
     env = os.environ.copy()
     env["HOME"] = str(home)
+    env["CCSI_BIN"] = str(FAKE_CCSI)
+    env["CCSI_FIXTURE_ROOT"] = str(proj)
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["PYTHONCOERCECLOCALE"] = "0"
@@ -233,6 +236,7 @@ with tempfile.TemporaryDirectory() as td:
 
     env_miss = env.copy()
     env_miss["HOME"] = str(Path(td) / "empty-home")
+    env_miss["CCSI_FIXTURE_LIST_RC"] = "2"
     Path(env_miss["HOME"]).mkdir()
     r_miss = subprocess.run([sys.executable, "-B", str(SCRIPT_PY)], env=env_miss, capture_output=True, text=True)
     check("缺 PROJECTS 目錄回傳 exit 2", 2, r_miss.returncode)
@@ -334,6 +338,60 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         os.fork = _orig_fork
     check("os.fork 失敗安全退回單行程且結果一致", seq_rows, fb_rows)
+
+print("\n=== M2 ccsi CLI / weekly Markdown ===")
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    home = root / "home"
+    (home / ".claude" / "projects").mkdir(parents=True)
+    archive = root / "archive" / "project"
+    archive.mkdir(parents=True)
+    recent_ts = dt.datetime.now(dt.timezone.utc).isoformat()
+    mkfile(archive / "current.jsonl", [row for i in range(22) for row in (
+        use(f"current-{i}", "Bash", recent_ts), result(f"current-{i}", i < 4, recent_ts),
+    )])
+    sub = archive / "current" / "subagents"
+    sub.mkdir(parents=True)
+    mkfile(sub / "worker.jsonl", [row for i in range(22) for row in (
+        use(f"sub-{i}", "Bash", recent_ts), result(f"sub-{i}", False, recent_ts),
+    )])
+    data, out, log = (root / name for name in ("tool-reliability.jsonl", "report.md", "calls"))
+    previous_data = b'{"week":"2026-W01","tool":"Previous","calls":25,"errors":0,"rate":0}\n'
+    previous_report = b"PREVIOUS REPORT\n"
+    data.write_bytes(previous_data)
+    out.write_bytes(previous_report)
+    cmd = ["bash", str(SCRIPT_PY.with_name("tool-reliability-weekly.sh"))]
+    env = dict(os.environ, HOME=str(home), CCSI_BIN=str(FAKE_CCSI), CCSI_FIXTURE_ROOT=str(archive),
+               CCSI_FIXTURE_LOG=str(log), TOOL_RELIABILITY_DATA_FILE=str(data), TOOL_RELIABILITY_OUT=str(out))
+    success = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    check("M2 single-list success exits zero", 0, success.returncode)
+    check("M2 archive main included and subagent excluded", True, "| Bash | 22 | 4 |" in out.read_text())
+    check("M2 success overwrites old Markdown (negative assertion control)", True, out.read_bytes() != previous_report)
+    check("M2 success overwrites old JSONL (negative assertion control)", True, data.read_bytes() != previous_data)
+    calls = list(map(json.loads, log.read_text().splitlines())) if log.exists() else []
+    check("M2 single list then check, cc, no subagents", True,
+          len(calls) == 2 and calls[0][:6] == ["ls", "--refresh", "--strict", "--vendor", "cc", "--since"]
+          and calls[0][-2:] == ["--subagents", "exclude"] and calls[1] == calls[0][:1] + calls[0][2:])
+    if calls:
+        want_since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=180)
+        since = dt.datetime.fromisoformat(calls[0][6])
+        check("M2 default start remains 180 days back", True, abs((since - want_since).total_seconds()) < 30)
+
+    for phase in ("LIST", "CHECK"):
+        data.write_bytes(previous_data)
+        out.write_bytes(previous_report)
+        run = subprocess.run(cmd, env={**env, f"CCSI_FIXTURE_{phase}_RC": "3"}, capture_output=True, text=True)
+        check(f"M2 {phase} source loss publishes skip with zero exit", 0, run.returncode)
+        report = out.read_text()
+        check(f"M2 {phase} skip only message and source",
+              "SD 卡不在，本週跳過\nccsi: source unavailable: /Volumes/SD-Archive/claude-projects\n", report)
+        check(f"M2 {phase} source loss leaves JSONL intact", previous_data, data.read_bytes())
+        print(f"M2 {phase} 報告實際內容\n{report}", end="")
+        out.write_bytes(previous_report)
+        run = subprocess.run(cmd, env={**env, f"CCSI_FIXTURE_{phase}_RC": "7"}, capture_output=True, text=True)
+        check(f"M2 {phase} other failure exits nonzero", 7, run.returncode)
+        check(f"M2 {phase} other failure leaves Markdown intact", previous_report, out.read_bytes())
+        check(f"M2 {phase} other failure leaves JSONL intact", previous_data, data.read_bytes())
 
 print(f"\n---- {PASS} passed, {FAIL} failed ----")
 sys.exit(1 if FAIL else 0)

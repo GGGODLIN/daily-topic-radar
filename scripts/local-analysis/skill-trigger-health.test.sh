@@ -9,6 +9,9 @@ SCRIPT="$SCRIPT_DIR/skill-trigger-health.py"
 
 T=$(mktemp -d)
 trap 'rc=$?; rm -rf "$T"; exit $rc' EXIT
+export HOME="$T/home"
+export CCSI_BIN="$SCRIPT_DIR/ccsi-test-fixture.py"
+export CCSI_FIXTURE_ROOT="$T/projects"
 mkdir -p "$T/skills/good-skill" "$T/skills/bad-skill" "$T/skills/dual-skill" "$T/skills/hook-skill" "$T/commands" "$T/projects/proj-a"
 printf -- '---\nname: hook-skill\ndescription: Triggered by hook injection only.\n---\n' > "$T/skills/hook-skill/SKILL.md"
 
@@ -173,6 +176,7 @@ check "P6: decided_by=agent 保留 mode 不被覆寫且報告標註 (agent自決
 # >90d remind_after_days scan_cut, corrupt registry preservation, non-dict JSON/settings resilience,
 # frontmatter BOM/multiline/comment-true, ASCII locale, and CLI validation.
 T2="$T/w19"
+export CCSI_FIXTURE_ROOT="$T2/projects"
 mkdir -p "$T2/skills/no-id-skill" "$T2/skills/fork-old-skill" "$T2/skills/long-remind-skill" "$T2/skills/multiline-skill" "$T2/commands" "$T2/projects/proj-b"
 printf -- '---\nname: no-id-skill\ndescription: Auto skill without tool ids.\n---\n' > "$T2/skills/no-id-skill/SKILL.md"
 printf -- '---\nname: fork-old-skill\ndescription: Old skill forked without ts.\n---\n' > "$T2/skills/fork-old-skill/SKILL.md"
@@ -345,6 +349,71 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         os.environ["PATH"] = old_path
 PY
+
+# M3 CLI: archive main transcript, both source-loss points and other failures.
+archive="$T/archive/project"
+mkdir -p "$archive/session/subagents" "$T/home/.claude/projects"
+cp "$T/projects/proj-a/s1.jsonl" "$archive/session.jsonl"
+cp "$T/projects/proj-a/s1.jsonl" "$archive/session/subagents/worker.jsonl"
+M3_REPORT="$T/ccsi-report.md"
+M3_REG="$T/ccsi-registry.json"
+M3_LOG="$T/ccsi-calls"
+SKIP_EXPECTED="$T/skip-expected"
+printf 'SD 卡不在，本週跳過\nccsi: source unavailable: /Volumes/SD-Archive/claude-projects\n' > "$SKIP_EXPECTED"
+printf 'PREVIOUS REPORT\n' > "$T/previous-report"
+printf '{"good-skill":{"mode":"auto-only","decided":false,"remind_after_days":120}}\n' > "$T/previous-registry"
+cp "$T/previous-report" "$M3_REPORT"
+cp "$T/previous-registry" "$M3_REG"
+m3_run() {
+  CCSI_FIXTURE_ROOT="$archive" CCSI_FIXTURE_LOG="$M3_LOG" python3 "$SCRIPT" \
+    --date 2026-11-24 --out "$M3_REPORT" --skills-dir "$T/skills" --commands-dir "$T/commands" \
+    --registry "$M3_REG" --claude-git-dir '' --repo-roots ''
+}
+rc=0
+m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+check "M3 single-list success exits zero" test "$rc" -eq 0
+check "M3 archive main included and subagent excluded" grep -q '掃 1 個 jsonl' "$M3_REPORT"
+check "M3 success replaces old report and registry (negative assertion control)" bash -c \
+  "! cmp -s '$T/previous-report' '$M3_REPORT' && ! cmp -s '$T/previous-registry' '$M3_REG'"
+check "M3 one strict cc listing and one check, no subagents; reminder extends scan to 120 days" python3 - "$M3_LOG" <<'PY'
+import datetime as dt, json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+calls = list(map(json.loads, p.read_text().splitlines())) if p.exists() else []
+assert len(calls) == 2, calls
+start = calls[0][6]
+assert calls == [["ls", "--refresh", "--strict", "--vendor", "cc", "--since", start, "--subagents", "exclude"],
+                 ["ls", "--strict", "--vendor", "cc", "--since", start, "--subagents", "exclude"]], calls
+assert abs((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=120) - dt.datetime.fromisoformat(start)).total_seconds()) < 30, start
+PY
+
+for phase in LIST CHECK; do
+  cp "$T/previous-report" "$M3_REPORT"
+  cp "$T/previous-registry" "$M3_REG"
+  rc=0
+  if [ "$phase" = LIST ]; then
+    CCSI_FIXTURE_LIST_RC=3 m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+  else
+    CCSI_FIXTURE_CHECK_RC=3 m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+  fi
+  check "M3 $phase source loss publishes skip with zero exit" test "$rc" -eq 0
+  check "M3 $phase skip only message and source" cmp -s "$SKIP_EXPECTED" "$M3_REPORT"
+  check "M3 $phase source loss leaves registry intact" cmp -s "$T/previous-registry" "$M3_REG"
+  printf 'M3 %s 報告實際內容\n' "$phase"
+  if cmp -s "$SKIP_EXPECTED" "$M3_REPORT"; then cat "$M3_REPORT"; fi
+
+  cp "$T/previous-report" "$M3_REPORT"
+  cp "$T/previous-registry" "$M3_REG"
+  rc=0
+  if [ "$phase" = LIST ]; then
+    CCSI_FIXTURE_LIST_RC=7 m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+  else
+    CCSI_FIXTURE_CHECK_RC=7 m3_run > "$T/ccsi-stdout" 2> "$T/ccsi-stderr" || rc=$?
+  fi
+  check "M3 $phase other failure exits nonzero" test "$rc" -eq 7
+  check "M3 $phase other failure leaves report intact" cmp -s "$T/previous-report" "$M3_REPORT"
+  check "M3 $phase other failure leaves registry intact" cmp -s "$T/previous-registry" "$M3_REG"
+done
 
 echo "$pass/$((pass+fail)) passed"
 [ "$fail" -eq 0 ]
