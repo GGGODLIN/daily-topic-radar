@@ -50,7 +50,7 @@ cat <<'EOF'
 1. `confidence: high`
 2. `lifecycle: verified`
 3. Changelog 近 1 個月無大改動：最後 changelog entry 日期 > 30 天前
-4. 跨 cluster / standalone 引用 ≥ 3：`grep -r "\[\[<slug>\]\]" ~/.claude/memory/` 統計
+4. 跨 cluster / standalone 引用 ≥ 3：以「引用它的不同記憶檔」計數，`command grep -rl --exclude='.verification-ledger.jsonl' "\[\[<slug>\]\]" ~/.claude/memory/ | wc -l`。驗證帳本只記某條記憶查證過，不是另一個來源，同一檔引用多次也只算一個
 
 **C3 的 changelog 段怎麼找（2026-07-30 補，別只認字面 `## Changelog`）**：多數 entity 的標題是 `## Changelog`，但有 entity 用**編號 / 複合標題**，逐字比對會判成「沒有 changelog」而漏掉整個 entity。實測 87 個 entity 中有 2 個是變體：`harness-implementation-landscape` = `## §7 Changelog`、`llm-model-landscape` = `## 8. Sources & freshness — Changelog`。定位方式改成**匹配任何含 `Changelog` 字樣的標題行**：
 
