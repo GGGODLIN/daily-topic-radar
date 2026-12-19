@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
+
 HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location('memory_origin', HERE / 'memory-origin.py')
 mo = importlib.util.module_from_spec(_spec)
@@ -92,15 +94,15 @@ class ChangedTargetsTest(unittest.TestCase):
         editor = self.projects / '22222222-2222-2222-2222-222222222222.jsonl'
         write_jsonl(editor, [dict(tool_use('Edit', {'file_path': str(self.memory / 'b.md')}),
                                   timestamp='2026-11-10T00:00:00Z')])
-        self._patch = (mo.MEMORY_ROOT, mo.PROJECTS_ROOT)
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = self.memory, self.tmp / 'projects'
+        memory_root = mock.patch.object(mo, 'MEMORY_ROOT', self.memory)
+        memory_root.start()
+        self.addCleanup(memory_root.stop)
         self.editor = editor
 
-    def tearDown(self):
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = self._patch
-
-    def _targets(self, since, cap):
-        return mo.changed_targets(since, {self.origin_path.stem: self.origin_path}, cap)
+    def _targets(self, since, cap, scanned=()):
+        paths = [self.origin_path, self.editor]
+        return mo.changed_targets(since, {self.origin_path.stem: self.origin_path}, cap,
+                                  paths, mo.changed_notes(since), scanned)
 
     def test_editor_session_wins_over_origin(self):
         targets, _ = self._targets(0, 10)
@@ -126,8 +128,7 @@ class ChangedTargetsTest(unittest.TestCase):
         os.utime(self.memory / 'a.md', (1794300000, 1794300000))
         os.utime(self.memory / 'c.md', (1794300100, 1794300100))
         os.utime(self.editor, (1794300200, 1794300200))
-        targets, next_since = mo.changed_targets(
-            1794270000, {self.origin_path.stem: self.origin_path}, 10, runs_root=self.tmp / 'runs')
+        targets, next_since = self._targets(1794270000, 10, mo._scanned_note_keys(self.tmp / 'runs'))
         self.assertEqual([t[0] for t in targets], ['c.md'])
         self.assertEqual(next_since, 1794300100)
 
@@ -436,7 +437,7 @@ class RegressionTest(unittest.TestCase):
         t_03z = proj / '22222222-2222-2222-2222-222222222222.jsonl'
         write_jsonl(t_plus8, [dict(tool_use('Edit', {'file_path': target}), timestamp='2026-11-10T10:00:00+08:00')])
         write_jsonl(t_03z, [dict(tool_use('Edit', {'file_path': target}), timestamp='2026-11-10T03:00:00Z')])
-        writers = mo.recent_writers(since, root=tmp)
+        writers = mo.recent_writers(since, [t_plus8, t_03z])
         self.assertEqual(writers['b.md'], t_03z)
 
         tmp2 = self._mkdtemp()
@@ -446,7 +447,7 @@ class RegressionTest(unittest.TestCase):
         t_ms = proj2 / '44444444-4444-4444-4444-444444444444.jsonl'
         write_jsonl(t_sec, [dict(tool_use('Edit', {'file_path': target}), timestamp='2026-11-10T03:00:00Z')])
         write_jsonl(t_ms, [dict(tool_use('Edit', {'file_path': target}), timestamp='2026-11-10T03:00:00.500Z')])
-        writers2 = mo.recent_writers(since, root=tmp2)
+        writers2 = mo.recent_writers(since, [t_sec, t_ms])
         self.assertEqual(writers2['b.md'], t_ms)
 
     # O5
@@ -662,13 +663,9 @@ class RegressionTest(unittest.TestCase):
             p.write_text(f'---\noriginSessionId: {origin}\n---\nbody {name}\n', encoding='utf-8')
             os.utime(p, (mtime, mtime))
 
-        saved = (mo.MEMORY_ROOT, mo.PROJECTS_ROOT)
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = memory, tmp / 'projects'
-        try:
-            t1, next_since = mo.changed_targets(1000, {origin: tr}, cap=2, runs_root=tmp / 'runs')
-            t2, next_since2 = mo.changed_targets(next_since, {origin: tr}, cap=2, runs_root=tmp / 'runs')
-        finally:
-            mo.MEMORY_ROOT, mo.PROJECTS_ROOT = saved
+        with mock.patch.object(mo, 'MEMORY_ROOT', memory):
+            t1, next_since = mo.changed_targets(1000, {origin: tr}, 2, [tr], mo.changed_notes(1000), set())
+            t2, next_since2 = mo.changed_targets(next_since, {origin: tr}, 2, [tr], mo.changed_notes(next_since), set())
 
         self.assertEqual([t[0] for t in t1], ['a.md', 'b.md', 'c.md'])
         self.assertEqual(next_since, 1500)
@@ -726,19 +723,20 @@ class RegressionTest(unittest.TestCase):
         def boom(*a, **kw):
             raise RuntimeError('boom')
 
-        saved = (mo.MEMORY_ROOT, mo.PROJECTS_ROOT, mo.relay_key, mo.scan_one)
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = memory, tmp / 'projects'
+        saved = (mo.MEMORY_ROOT, mo.relay_key, mo.scan_one)
+        mo.MEMORY_ROOT = memory
+        env = ccsi_env(tmp, root=projects.parent)
         mo.relay_key = lambda: 'k'
         mo.scan_one = boom
         try:
             args = type('A', (), {
                 'run_dir': str(run_dir), 'model': ['a=m'], 'workers': 1, 'gpt_guard': 0,
                 'limit': 0, 'scope': 'all', 'cursor': str(tmp / 'cursor.json'), 'cap': 10})
-            with mock.patch('concurrent.futures.ThreadPoolExecutor', TrackingPool):
+            with mock.patch('concurrent.futures.ThreadPoolExecutor', TrackingPool), mock.patch.dict(os.environ, env):
                 with self.assertRaises(RuntimeError):
                     mo.cmd_scan(args)
         finally:
-            mo.MEMORY_ROOT, mo.PROJECTS_ROOT, mo.relay_key, mo.scan_one = saved
+            mo.MEMORY_ROOT, mo.relay_key, mo.scan_one = saved
 
         self.assertTrue(created)
         self.assertTrue(all(p.shutdown_called > 0 for p in created))
@@ -804,13 +802,10 @@ class RegressionTest(unittest.TestCase):
         self.assertTrue(nested_report.exists())
 
         nested_cands = tmp / 'nested2' / 'dir' / 'cands.jsonl'
-        saved = (mo.MEMORY_ROOT, mo.PROJECTS_ROOT)
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = memory, tmp / 'projects'
-        try:
+        with mock.patch.object(mo, 'MEMORY_ROOT', memory), mock.patch.object(mo, 'CLAUDE_REPO', tmp), \
+                mock.patch.dict(os.environ, ccsi_env(tmp, paths=[])):
             mo.cmd_candidates(type('A', (), {'out': str(nested_cands)}))
             self.assertTrue(nested_cands.exists())
-        finally:
-            mo.MEMORY_ROOT, mo.PROJECTS_ROOT = saved
 
     # O16
     def test_commit_cursor_handles_null_next_since_and_prev_since(self):
@@ -834,7 +829,9 @@ class RegressionTest(unittest.TestCase):
         projects = tmp / 'projects' / 'p'
         projects.mkdir(parents=True)
         origin = '11111111-1111-1111-1111-111111111111'
-        write_jsonl(projects / f'{origin}.jsonl', [{'type': 'user', 'message': {'content': 'hi'}}])
+        transcript = projects / f'{origin}.jsonl'
+        write_jsonl(transcript, [{'type': 'user', 'message': {'content': 'hi'}}])
+        os.utime(transcript, (900, 900))
         for name, mtime in (('n1.md', 1100), ('n2.md', 1200), ('n3.md', 1300)):
             p = memory / name
             p.write_text(f'---\noriginSessionId: {origin}\n---\nbody {name}\n', encoding='utf-8')
@@ -843,21 +840,24 @@ class RegressionTest(unittest.TestCase):
         cur.write_text(json.dumps({'since_epoch': 1000}), encoding='utf-8')
         run_dir = tmp / 'run'
 
-        saved = (mo.MEMORY_ROOT, mo.PROJECTS_ROOT, mo.relay_key, mo.scan_one)
-        mo.MEMORY_ROOT, mo.PROJECTS_ROOT = memory, tmp / 'projects'
+        saved = (mo.MEMORY_ROOT, mo.relay_key, mo.scan_one)
+        mo.MEMORY_ROOT = memory
+        env = ccsi_env(tmp, root=projects.parent)
         mo.relay_key = lambda: 'k'
         mo.scan_one = lambda *a, **kw: 'ok'
         try:
-            mo.cmd_scan(type('A', (), {
-                'run_dir': str(run_dir), 'model': ['a=m'], 'workers': 1, 'gpt_guard': 0,
-                'limit': 1, 'scope': 'changed', 'cursor': str(cur), 'cap': 10}))
+            with mock.patch.dict(os.environ, env), mock.patch.object(mo, 'STATE_DIR', tmp / 'state'):
+                mo.cmd_scan(type('A', (), {
+                    'run_dir': str(run_dir), 'model': ['a=m'], 'workers': 1, 'gpt_guard': 0,
+                    'limit': 1, 'scope': 'changed', 'cursor': str(cur), 'cap': 10}))
         finally:
-            mo.MEMORY_ROOT, mo.PROJECTS_ROOT, mo.relay_key, mo.scan_one = saved
+            mo.MEMORY_ROOT, mo.relay_key, mo.scan_one = saved
 
         meta = json.loads((run_dir / 'meta.json').read_text(encoding='utf-8'))
         self.assertEqual(meta['targets'], 1)
         self.assertEqual(len(meta['target_mtimes']), 1)
         self.assertEqual(meta['next_since'], 1100)
+        self.assertEqual(ccsi_calls(tmp), expected_calls()[:1])
 
     # O18
     def test_cmd_apply_rejects_path_traversal_and_symlink_target(self):
@@ -935,7 +935,7 @@ class RegressionTest(unittest.TestCase):
         (proj / 'p1' / f'{uid}.jsonl').write_text('{}\n', encoding='utf-8')
         (proj / 'p2' / f'{uid}.jsonl').write_text('{}\n', encoding='utf-8')
         (proj / 'p1' / 'unique.jsonl').write_text('{}\n', encoding='utf-8')
-        idx = mo.transcript_index(proj)
+        idx = mo.transcript_index(sorted(proj.glob("*/*.jsonl")))
         self.assertNotIn(uid, idx)
         self.assertIn('unique', idx)
 
@@ -1209,6 +1209,64 @@ class NativeClaudeFallbackTest(unittest.TestCase):
             # Corrupt/non-repo path returns empty dict cleanly (triggering fallback without crashing).
             with mock.patch.object(mo, 'CLAUDE_REPO', self.tmp / 'nonexistent-repo'):
                 self.assertEqual(mo._batch_first_versions(paths), {})
+
+
+class CcsiMemoryOriginTest(unittest.TestCase):
+    def test_changed_scan_cursor_and_report_commit(self):
+        import sys
+        for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
+            with self.subTest(listing=listing, recheck=recheck), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp).resolve()
+                memory = home / '.claude' / 'memory'
+                memory.mkdir(parents=True)
+                note = memory / 'touched.md'
+                note.write_text('Fixture without a known transcript.\n')
+                os.utime(note, (2000, 2000))
+                keys = home / '.cli-proxy-api' / 'keys.env'
+                keys.parent.mkdir()
+                keys.write_text('CLIPROXY_KEY_CC=synthetic-test-only\n')
+                cursor, run_dir, report = home / 'cursor.json', home / 'run', home / 'report.md'
+                before = b'{"since_epoch":1000,"from_run":"prior"}\n'
+                cursor.write_bytes(before)
+                old_report = b'# prior valid report\n'
+                report.write_bytes(old_report)
+                env = {**ccsi_env(home, paths=[], listing=listing, recheck=recheck), 'HOME': str(home)}
+
+                def cli(*args):
+                    return subprocess.run([sys.executable, '-I', '-B', str(HERE / 'memory-origin.py'), *map(str, args)],
+                                          env=env, capture_output=True, text=True)
+
+                scan = cli('scan', '--scope', 'changed', '--cursor', cursor, '--run-dir', run_dir, '--model', 'test=unused')
+                publish = cli('report', '--run-dir', run_dir, '--date', '2026-10-20', '--out', report,
+                              '--silent-if-empty') if scan.returncode == 0 else scan
+                commit = (cli('commit-cursor', '--run-dir', run_dir, '--cursor', cursor)
+                          if publish.returncode == 0 else publish)
+                after = cursor.read_bytes()
+                print(f'  EVIDENCE M11 list={listing} recheck={recheck}: cursor {before!r} -> {after!r}; '
+                      f'report_equal={old_report == report.read_bytes()}', flush=True)
+                if listing or recheck:
+                    with self.subTest(property='protected cursor'):
+                        self.assertEqual(after, before)
+                    with self.subTest(property='exit/report'):
+                        self.assertEqual((commit.returncode, report.read_bytes()),
+                                         (0, UNAVAILABLE.encode()) if 3 in (listing, recheck) else (7, old_report))
+                else:
+                    self.assertEqual((commit.returncode, json.loads(after)['since_epoch'], report.read_bytes()),
+                                     (0, 2000, b'__SILENT__\n'))
+                with self.subTest(property='query'):
+                    self.assertEqual(ccsi_calls(home), expected_calls('1970-01-01T00:16:40+00:00')[:1 if listing else 2])
+                if listing or recheck:
+                    env.update(ccsi_env(home, paths=[]))
+                    env['HOME'] = str(home)
+                    retried_scan = cli('scan', '--scope', 'changed', '--cursor', cursor, '--run-dir', run_dir,
+                                       '--model', 'test=unused')
+                    self.assertEqual(retried_scan.returncode, 0, retried_scan.stderr)
+                    retried_report = cli('report', '--run-dir', run_dir, '--date', '2026-10-20', '--out', report,
+                                         '--silent-if-empty')
+                    self.assertEqual(retried_report.returncode, 0, retried_report.stderr)
+                    retried_commit = cli('commit-cursor', '--run-dir', run_dir, '--cursor', cursor)
+                    self.assertEqual((retried_commit.returncode, json.loads(cursor.read_bytes())['since_epoch']), (0, 2000))
+                    print(f'  EVIDENCE M11 restored after list={listing} recheck={recheck}: since_epoch=2000', flush=True)
 
 
 if __name__ == '__main__':

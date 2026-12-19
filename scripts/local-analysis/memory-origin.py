@@ -8,6 +8,7 @@ import datetime as dt
 import heapq
 import json
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -19,9 +20,14 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
+if sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / '.claude' / 'scripts' / 'lib'))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+from session_jsonl import project_transcript_paths, transcript_skip_notice
+
 MEMORY_ROOT = Path.home() / '.claude' / 'memory'
 CLAUDE_REPO = Path.home() / '.claude'
-PROJECTS_ROOT = Path.home() / '.claude' / 'projects'
 ORIGIN = re.compile(r'^[ \t]*originSessionId:[ \t]*(.*)$', re.M)
 SESSION_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
 ORIGIN_FRONTMATTER = re.compile(r'\A---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)', re.S)
@@ -62,33 +68,16 @@ def origin_of(text):
     return value.lower() if SESSION_ID.fullmatch(value) else None
 
 
-def _matching_transcripts(root, origins):
-    # Match the two glob levels, including symlinked project directories.
-    # Keep stat checks for symlinks and unsearchable directories on Python 3.12.
-    if not root.is_dir():
-        return
-    try:
-        with os.scandir(root) as projects:
-            for project in projects:
-                try:
-                    if not project.is_dir():
-                        continue
-                    with os.scandir(project.path) as entries:
-                        searchable = os.access(project.path, os.X_OK)
-                        for entry in entries:
-                            if entry.name.endswith('.jsonl') and (
-                                    entry.name[:-6].lower() in origins or not searchable or entry.is_symlink()):
-                                yield Path(entry.path)
-                except OSError:
-                    continue
-    except OSError:
-        return
+def memory_transcripts(since=None):
+    paths = map(Path, list_transcripts(vendors=['cc'], since=since, subagents='exclude'))
+    root = (Path.home() / '.claude' / 'projects').resolve()
+    return sorted(project_transcript_paths(paths, root, include_other_roots=True))
 
 
-def transcript_index(root=None, *, origins=None):
+def transcript_index(paths=None, *, origins=None):
     """session id → 主對話 jsonl；subagents/ 底下的不算來源對話。"""
-    root = root if root is not None else PROJECTS_ROOT
-    paths = root.glob('*/*.jsonl') if origins is None else _matching_transcripts(root, origins)
+    if paths is None:
+        paths = memory_transcripts()
     index, ambiguous = {}, set()
     for path in paths:
         if not path.is_file():
@@ -964,6 +953,14 @@ def _scanned_note_keys(runs_root):
     for run in runs_root.iterdir():
         if not run.is_dir():
             continue
+        try:
+            meta = json.loads((run / 'meta.json').read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            meta = {}
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get('transcript_pending'):
+            continue
         for sub in run.iterdir():
             if not sub.is_dir():
                 continue
@@ -972,11 +969,10 @@ def _scanned_note_keys(runs_root):
     return keys
 
 
-def recent_writers(since_epoch, root=None):
+def recent_writers(since_epoch, paths):
     """筆記相對路徑／檔名 → since 之後最後一次寫它的對話；只採計時間戳在 since 之後的寫入事件。"""
-    root = root if root is not None else PROJECTS_ROOT
     writers = {}
-    for path in root.glob('*/*.jsonl'):
+    for path in paths:
         try:
             if path.stat().st_mtime < since_epoch:
                 continue
@@ -1022,21 +1018,16 @@ def recent_writers(since_epoch, root=None):
     return {k: path for k, (_, path) in writers.items()}
 
 
-def changed_targets(since_epoch, transcripts, cap, runs_root=None):
+def changed_notes(since_epoch):
+    return sorted((mtime, path) for path in note_paths() if (mtime := path.stat().st_mtime) > since_epoch)
+
+
+def changed_targets(since_epoch, transcripts, cap, paths, changed, scanned):
     """since 之後改過的筆記，最舊的先查；對照最後修改它的對話，未曾掃過的新筆記才退回建立它的對話。
 
     回傳 (targets, 下次的起點)：沒處理完的留給下一輪，起點停在最後處理的那條的修改時間。
     """
-    if runs_root is None and MEMORY_ROOT == Path.home() / '.claude' / 'memory':
-        runs_root = STATE_DIR / 'runs'
-    scanned = _scanned_note_keys(runs_root)
-    changed = []
-    for path in note_paths():
-        mtime = path.stat().st_mtime
-        if mtime > since_epoch:
-            changed.append((mtime, path))
-    changed.sort()
-    writers = recent_writers(since_epoch)
+    writers = recent_writers(since_epoch, paths)
     targets, next_since = [], since_epoch
     for mtime, path in changed:
         if len(targets) >= cap and mtime > next_since:
@@ -1195,7 +1186,27 @@ def cmd_scan(args):
 
     meta_path = run_dir / 'meta.json'
     meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.exists() else {}
-    transcripts = transcript_index()
+    since = None
+    query_since = None
+    if args.scope == 'changed':
+        since = json.loads(Path(args.cursor).read_text(encoding='utf-8'))['since_epoch']
+        changed = changed_notes(since)
+        scanned = _scanned_note_keys(STATE_DIR / 'runs')
+        # An unscanned note can still refer to a transcript older than the cursor.
+        needs_old_origins = any(note_key(path.relative_to(MEMORY_ROOT).as_posix()) not in scanned
+                                and origin_of(path.read_text(encoding='utf-8', errors='replace'))
+                                for _, path in changed)
+        if not needs_old_origins:
+            query_since = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat()
+    try:
+        files = memory_transcripts(query_since)
+    except TranscriptSourcesUnavailable as error:
+        meta.update(transcript_pending=True, transcript_skip=transcript_skip_notice(error.stderr))
+        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False))
+        return
+    meta.pop('transcript_skip', None)
+    meta.update(transcript_pending=True, transcript_since=query_since)
+    transcripts = transcript_index(files)
     if args.scope == 'all':
         targets = list(scan_targets(transcripts))
         if args.limit:
@@ -1205,9 +1216,8 @@ def cmd_scan(args):
             started = meta.get('started_epoch')
             meta['next_since'] = started if started is not None else int(time.time())
     else:
-        since = json.loads(Path(args.cursor).read_text(encoding='utf-8'))['since_epoch']
         effective_cap = min(args.cap, args.limit) if args.limit else args.cap
-        targets, next_since = changed_targets(since, transcripts, effective_cap)
+        targets, next_since = changed_targets(since, transcripts, effective_cap, files, changed, scanned)
         if args.limit and len(targets) > args.limit:
             targets = targets[:args.limit]
             next_since = max([since] + [(MEMORY_ROOT / rel).stat().st_mtime
@@ -1247,6 +1257,8 @@ def cmd_commit_cursor(args):
     """報告寫好才推進起點；若當輪有筆記雙模型皆無可用回覆，起點停在最早無回覆筆記之前避免漏掃。"""
     run_dir = Path(args.run_dir)
     meta = json.loads((run_dir / 'meta.json').read_text(encoding='utf-8'))
+    if meta.get('transcript_pending'):
+        return
     # 第一輪全量用的舊版 meta 只記 started_epoch。
     since = meta.get('next_since')
     if since is None:
@@ -1313,6 +1325,12 @@ def fix_steps(run_dir, date):
 
 def cmd_report(args):
     run_dir = Path(args.run_dir)
+    out = Path(args.out)
+    meta_path = run_dir / 'meta.json'
+    meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.exists() else {}
+    if notice := meta.get('transcript_skip'):
+        _atomic_write_text(out, notice)
+        return
     labels, notes = load_scan(run_dir)
     flagged, failed = [], []
     for rel, recs in sorted(notes.items()):
@@ -1370,12 +1388,20 @@ def cmd_report(args):
     if failed:
         lines += ['## 沒有可用回覆', '']
         lines += [f'- {rel}：{", ".join(labs)}' for rel, labs in failed]
-    out = Path(args.out)
+    if 'transcript_since' in meta:
+        try:
+            check_transcript_sources(vendors=['cc'], since=meta['transcript_since'], subagents='exclude')
+        except TranscriptSourcesUnavailable as error:
+            _atomic_write_text(out, transcript_skip_notice(error.stderr))
+            return
     if args.silent_if_empty and not flagged and not failed:
         # 每日 channel 只有全文剛好是 __SILENT__ 才算沒事，多一個字都會被當成要處理的報告。
         _atomic_write_text(out, '__SILENT__\n')
     else:
         _atomic_write_text(out, '\n'.join(lines) + '\n')
+    if meta.get('transcript_pending'):
+        meta['transcript_pending'] = False
+        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False))
     print(json.dumps({'notes': len(notes), 'flagged': len(flagged), 'failed': len(failed), 'out': str(out)}))
 
 
@@ -1614,6 +1640,12 @@ def cmd_apply(args):
 
 
 def cmd_candidates(args):
+    query = dict(vendors=['cc'], subagents='exclude')
+    try:
+        files = memory_transcripts()
+    except TranscriptSourcesUnavailable as error:
+        _atomic_write_text(args.out, transcript_skip_notice(error.stderr))
+        return
     git_proc = _spawn_git_history()
     try:
         candidates = []
@@ -1628,7 +1660,7 @@ def cmd_candidates(args):
             hits = [ln.strip()[:400] for ln in text.splitlines() if CORRECTION.search(ln)]
             candidates.append((rel, origin, hits))
         origins = {origin for _, origin, _ in candidates}
-        transcripts = transcript_index(origins=origins) if origins else {}
+        transcripts = transcript_index(files, origins=origins) if origins else {}
         candidates = [(rel, origin, hits) for rel, origin, hits in candidates if origin in transcripts]
         git_paths = [f'memory/{rel}' for rel, _, _ in candidates]
         versions = _batch_first_versions(git_paths, git_proc=git_proc)
@@ -1653,6 +1685,11 @@ def cmd_candidates(args):
                 'first_commit': commit, 'first_date': date, 'correction_lines': hits,
             }, ensure_ascii=False) + '\n'
 
+    try:
+        check_transcript_sources(**query)
+    except TranscriptSourcesUnavailable as error:
+        _atomic_write_text(args.out, transcript_skip_notice(error.stderr))
+        return
     _atomic_write_text(args.out, out_lines())
     print(json.dumps({'candidates': len(candidates), 'out': args.out}))
 
@@ -1712,7 +1749,11 @@ def main(argv=None):
                      help='其他修正員的結果資料夾，可重複；只套用它們也說要改的問題')
     app.set_defaults(func=cmd_apply)
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        return args.func(args)
+    except CcsiError as error:
+        print(error, file=sys.stderr)
+        return error.returncode
 
 
 if __name__ == '__main__':

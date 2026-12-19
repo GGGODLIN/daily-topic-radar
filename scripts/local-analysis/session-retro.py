@@ -10,15 +10,23 @@ import json
 import math
 import os
 import pickle
+import pwd
 import re
 import signal
 import sys
+import tempfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+if sys.flags.safe_path:
+  sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+from session_jsonl import project_transcript_paths, transcript_skip_notice
+
 PAGE_CHARS = 240000
 MAX_PAGE_BYTES = 240000
 MAX_PAGE_LINES = 1800
@@ -619,11 +627,41 @@ def _scan_jobs(jobs, private, cutoff, option_starts, duplicate_stems):
 
 
 def inventory(args):
-  root = Path(args.projects_root).expanduser().resolve()
+  root = Path(args.projects_root or Path.home() / ".claude" / "projects").expanduser()
   cutoff = moment(args.now) if args.now else datetime.now(UTC)
-  out = new_dir(args.out)
-  private = out / "private"
-  private.mkdir(mode=0o700)
+  out = Path(args.out).expanduser().absolute()
+  inventory_path = out / "inventory.json"
+  # A later prepare can choose any custom start, including a scoped completion older than either preview.
+  query = dict(vendors=["cc"], subagents="exclude")
+  try:
+    listed = map(Path, list_transcripts(**query))
+    files = sorted(project_transcript_paths(listed, root, include_other_roots=args.projects_root is None))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".retro-inventory-", dir=out.parent) as temporary:
+      private = Path(temporary)
+      data = collect_inventory(args, root.resolve(), cutoff, files, private)
+      check_transcript_sources(**query)
+      new_dir(out)
+      private.rename(out / "private")
+  except TranscriptSourcesUnavailable as error:
+    notice = transcript_skip_notice(error.stderr)
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inventory_path.write_text(notice, encoding="utf-8")
+    return {"inventory_path": str(inventory_path), "skipped": notice.rstrip("\n")}
+
+  for row in data["sessions"]:
+    if row["snapshot"] is not None:
+      row["snapshot"] = str(out / "private" / Path(row["snapshot"]).name)
+  chunks = json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(data)
+  with inventory_path.open("w", encoding="utf-8") as handle:
+    while batch := "".join(islice(chunks, 4096)):
+      handle.write(batch)
+    handle.write("\n")
+  return {"inventory_path": str(inventory_path), "options": data["options"], "unknown_count": len(data["unknown"]),
+          "excluded_count": len(data["excluded"]), "model": data["default_model"]}
+
+
+def collect_inventory(args, root, cutoff, files, private):
   last = latest_success(args.reports_root, cutoff)
   option_starts = [("day", cutoff - timedelta(days=1))]
   if last is not None:
@@ -631,7 +669,7 @@ def inventory(args):
   found = set()
   jobs = []
   stem_counts = {}
-  for alias in sorted(root.glob("*/*.jsonl")):
+  for alias in files:
     source = alias.resolve()
     if source in found or not source.is_file():
       continue
@@ -724,18 +762,11 @@ def inventory(args):
           scoped_completions.append({"scope": scope, "cutoff": iso(baseline)})
     except (OSError, ValueError, KeyError, TypeError):
       continue
-  data = {"schema_version": 1, "cutoff": iso(cutoff), "projects_root": str(root),
+  return {"schema_version": 1, "cutoff": iso(cutoff), "projects_root": str(root),
           "scoped_completions": scoped_completions,
           "last_success": iso(last) if last else None, "options": options, "sessions": sessions,
           "unknown": [s for s in sessions if s["classification"] == "unknown"],
           "excluded": [s for s in sessions if s["classification"] == "excluded"], "default_model": read_model()}
-  inventory_path = out / "inventory.json"
-  chunks = json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(data)
-  with inventory_path.open("w", encoding="utf-8") as handle:
-    while batch := "".join(islice(chunks, 4096)):
-      handle.write(batch)
-    handle.write("\n")
-  return {"inventory_path": str(inventory_path), "options": options, "unknown_count": len(data["unknown"]), "excluded_count": len(data["excluded"]), "model": data["default_model"]}
 
 
 def write_page_chunks(chunks, directory, prefix):
@@ -3331,7 +3362,7 @@ def parser():
   commands = root.add_subparsers(dest="command", required=True)
   repo = Path(__file__).resolve().parents[2]
   inv = commands.add_parser("inventory")
-  inv.add_argument("--projects-root", default=str(Path.home() / ".claude/projects"))
+  inv.add_argument("--projects-root", help="Optionally restrict the inventory to a configured source")
   inv.add_argument("--reports-root", default=str(repo / "reports/local-analysis/retro-workflow"))
   inv.add_argument("--out", required=True)
   inv.add_argument("--now")
@@ -3492,6 +3523,9 @@ def main():
     result = handlers[args.command](args)
     print(json.dumps(result, ensure_ascii=False))
     return 2 if result.get("pass") is False else 0
+  except CcsiError as error:
+    print(json.dumps({"pass": False, "error": str(error)}, ensure_ascii=False))
+    return error.returncode
   except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
     print(json.dumps({"pass": False, "error": str(error)}, ensure_ascii=False))
     return 2

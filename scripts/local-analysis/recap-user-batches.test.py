@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
+
 SCRIPT = Path(__file__).with_name('recap-user-batches.py')
 
 
@@ -37,7 +39,7 @@ class RecapUserBatchesTest(unittest.TestCase):
       sub.mkdir()
       (sub / 'agent.jsonl').write_text(json.dumps(rows[1]))
       out = Path(temp) / 'batches'
-      run = subprocess.run([sys.executable, '-I', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(out), '--batch-size', '2'], capture_output=True, text=True)
+      run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(out), '--batch-size', '2'], capture_output=True, text=True, env=ccsi_env(temp, root=root))
       self.assertEqual(run.returncode, 0, run.stderr)
       manifest = json.loads(Path(run.stdout.strip()).read_text())
       self.assertEqual(manifest['message_count'], 5)
@@ -59,7 +61,7 @@ class RecapUserBatchesTest(unittest.TestCase):
       ]) + '\n')
       with (root / 'session.jsonl').open('ab') as source:
         source.write(b'{"broken":"\xff"}\n')
-      run = subprocess.run([sys.executable, '-I', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / 'out')], capture_output=True, text=True)
+      run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / 'out')], capture_output=True, text=True, env=ccsi_env(temp, root=root))
       self.assertEqual(run.returncode, 0, run.stderr)
       manifest = json.loads(Path(run.stdout.strip()).read_text())
       self.assertEqual(manifest['message_count'], 1)
@@ -74,7 +76,7 @@ class RecapUserBatchesTest(unittest.TestCase):
         json.dumps({'type': 'user', 'timestamp': '2026-10-24T12:00:00Z', 'message': {'content': '仍在的對話'}}) + '\n'
       )
       (root / 'vanished.jsonl').symlink_to(root / 'does-not-exist.jsonl')
-      run = subprocess.run([sys.executable, '-I', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / 'out')], capture_output=True, text=True)
+      run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / 'out')], capture_output=True, text=True, env=ccsi_env(temp, root=root))
       self.assertEqual(run.returncode, 0, run.stderr)
       manifest = json.loads(Path(run.stdout.strip()).read_text())
       self.assertEqual(manifest['message_count'], 1)
@@ -101,9 +103,9 @@ class RecapUserBatchesTest(unittest.TestCase):
         (proj / f's{idx:02d}.jsonl').write_bytes(b'\n'.join(lines) + b'\n')
 
       def run_with(workers, out_name):
-        env = {**os.environ, 'RECAP_USER_BATCHES_WORKERS': str(workers)}
+        env = {**ccsi_env(temp, root=root), 'RECAP_USER_BATCHES_WORKERS': str(workers)}
         res = subprocess.run(
-          [sys.executable, '-I', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / out_name)],
+          [sys.executable, '-I', '-B', str(SCRIPT), '--root', str(root), '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z', '--out', str(Path(temp) / out_name)],
           capture_output=True, text=True, env=env,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -118,6 +120,72 @@ class RecapUserBatchesTest(unittest.TestCase):
       self.assertEqual(diag1['files_enumerated'], 10)
       self.assertEqual(diag1['invalid_records'], 40)
       self.assertEqual(len(msgs1), 30)
+
+
+class CcsiRecapTest(unittest.TestCase):
+  def test_explicit_root_accepts_ccsi_source_alias(self):
+    with tempfile.TemporaryDirectory() as temp:
+      home = Path(temp).resolve()
+      root = home / 'projects'
+      source = root / 'project' / 'session.jsonl'
+      source.parent.mkdir(parents=True)
+      source.write_text(json.dumps({'type': 'user', 'timestamp': '2026-10-24T12:00:00Z',
+                                    'content': 'message through an alias'}) + '\n')
+      alias = home / 'projects-alias'
+      alias.symlink_to(root, target_is_directory=True)
+      outside = home / 'outside' / 'unrelated.jsonl'
+      outside.parent.mkdir()
+      outside.write_bytes(source.read_bytes())
+      for requested, listed in ((alias, source), (root, alias / 'project' / source.name)):
+        with self.subTest(requested=requested.name, listed=listed.parent.parent.name):
+          out = home / f'out-{requested.name}'
+          env = {**ccsi_env(home, paths=[outside, listed]), 'HOME': str(home)}
+          run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), '--root', str(requested),
+                                '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z',
+                                '--out', str(out)], env=env, capture_output=True, text=True)
+          self.assertEqual(run.returncode, 0, run.stderr)
+          manifest = json.loads((out / 'manifest.json').read_text())
+          self.assertEqual(manifest['message_count'], 1)
+          row = json.loads(Path(manifest['batches'][0]['path']).read_text())
+          self.assertEqual((row['path'], row['text']), (str(source), 'message through an alias'))
+
+  def test_ccsi_window_and_report_publication(self):
+    for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
+      with self.subTest(listing=listing, recheck=recheck), tempfile.TemporaryDirectory() as temp:
+        home = Path(temp).resolve()
+        root = home / '.claude' / 'projects'
+        root.mkdir(parents=True)
+        source = home / 'archive' / 'session.jsonl'
+        source.parent.mkdir()
+        source.write_text('\n'.join(json.dumps({'type': 'user', 'timestamp': stamp, 'content': text})
+                                    for stamp, text in [('2026-10-24T00:00:00Z', 'too early'),
+                                                        ('2026-10-25T00:00:00Z', 'archived message'),
+                                                        ('2026-10-25T00:00:01Z', 'too late')]) + '\n')
+        out = home / 'out'
+        report = out / 'manifest.json'
+        old_report = b'{"message_count": 42}\n'
+        if 7 in (listing, recheck):
+          out.mkdir()
+          report.write_bytes(old_report)
+        env = {**ccsi_env(home, paths=[source], listing=listing, recheck=recheck), 'HOME': str(home)}
+        run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), '--root', str(root),
+                              '--start', '2026-10-24T00:00:00Z', '--end', '2026-10-25T00:00:00Z',
+                              '--out', str(out)], env=env, capture_output=True, text=True)
+        if 3 in (listing, recheck):
+          self.assertEqual((run.returncode, report.read_text()), (0, UNAVAILABLE))
+          self.assertEqual(list(out.iterdir()), [report])
+        elif 7 in (listing, recheck):
+          with self.subTest(property='protected report'):
+            self.assertEqual(report.read_bytes(), old_report)
+          with self.subTest(property='ordinary error'):
+            self.assertEqual(run.returncode, 7, run.stderr)
+        else:
+          manifest = json.loads(report.read_bytes())
+          self.assertEqual(manifest['message_count'], 1)
+          message = json.loads(Path(manifest['batches'][0]['path']).read_bytes())
+          self.assertEqual((message['text'], message['path']), ('archived message', str(source)))
+        with self.subTest(property='query'):
+          self.assertEqual(ccsi_calls(home), expected_calls('2026-10-24T00:00:00+00:00')[:1 if listing else 2])
 
 
 if __name__ == '__main__':

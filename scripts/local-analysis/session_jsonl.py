@@ -2,6 +2,40 @@
 
 import datetime as dt
 import os
+from functools import cache
+from pathlib import Path
+
+
+def transcript_relative_paths(paths, root):
+    """Yield each listed path and its relative spelling under root, if it belongs there."""
+    root = root.absolute()
+    resolved_root = root.resolve()
+    resolve = cache(Path.resolve)
+    for path in paths:
+        for spelling in (root, resolved_root):
+            if path.is_relative_to(spelling):
+                yield path, path.relative_to(spelling)
+                break
+        else:
+            # Match the root itself through a ccsi alias, preserving the component depth below it.
+            alias = next((parent for parent in path.parents if resolve(parent) == resolved_root), None)
+            yield path, path.relative_to(alias) if alias is not None else None
+
+
+def project_transcript_paths(paths, root, *, include_other_roots):
+    """Keep the project/file layout within the known source and trust ccsi for other sources."""
+    for path, relative in transcript_relative_paths(paths, root):
+        if relative is not None:
+            if len(relative.parts) == 2:
+                yield path
+        elif include_other_roots:
+            yield path
+
+
+def transcript_skip_notice(stderr):
+    prefix = "ccsi: source unavailable: "
+    sources = [line.removeprefix(prefix) for line in stderr.splitlines() if line.startswith(prefix)]
+    return "SD 卡不在，本週跳過" + ("：" + "、".join(sources) if sources else "") + "\n"
 
 
 def parse_iso_utc(ts):

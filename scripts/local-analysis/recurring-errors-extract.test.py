@@ -16,10 +16,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import importlib.util
+from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
 
 spec = importlib.util.spec_from_file_location(
     "extract", Path(__file__).parent / "recurring-errors-extract.py"
@@ -233,7 +235,6 @@ with tempfile.TemporaryDirectory() as td:
     race_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(race_mod)
     race_mod.HOME = home
-    race_mod.PROJECTS = home / ".claude" / "projects"
     race_mod.STATE = home / ".claude" / "state" / "recurring-errors.last_run"
     race_mod.LEDGER = home / "code" / "social-info" / "reports" / "local-analysis" / "recurring-errors-ledger.jsonl"
 
@@ -250,12 +251,15 @@ with tempfile.TemporaryDirectory() as td:
 
     race_mod._iter_error_records = hooked_rec_iter
     orig_argv = sys.argv
+    race_env = ccsi_env(home, root=proj.parent)
     try:
         sys.argv = ["recurring-errors-extract.py"]
-        rc1 = race_mod.main()
+        with patch.dict(os.environ, race_env):
+            rc1 = race_mod.main()
         race_mod._iter_error_records = orig_rec_iter
         sys.argv = ["recurring-errors-extract.py"]
-        rc2 = race_mod.main()
+        with patch.dict(os.environ, race_env):
+            rc2 = race_mod.main()
     finally:
         sys.argv = orig_argv
     race_rows = [json.loads(l) for l in race_mod.LEDGER.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -274,7 +278,8 @@ with tempfile.TemporaryDirectory() as td:
     check("檔案與游標的 mtime 相等", cursor_ns, f1.stat().st_mtime_ns)
     try:
         sys.argv = ["recurring-errors-extract.py"]
-        rc_equal = race_mod.main()
+        with patch.dict(os.environ, race_env):
+            rc_equal = race_mod.main()
     finally:
         sys.argv = orig_argv
     rows_equal = [json.loads(line) for line in race_mod.LEDGER.read_text(encoding="utf-8").splitlines()]
@@ -293,7 +298,7 @@ with tempfile.TemporaryDirectory() as td:
     (proj2 / "parent.jsonl").write_text(fork_row + "\n", encoding="utf-8")
     (proj2 / "fork.jsonl").write_text(fork_row + "\n", encoding="utf-8")
 
-    env = os.environ.copy()
+    env = ccsi_env(home2, root=proj2.parent)
     env["HOME"] = str(home2)
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
@@ -331,7 +336,7 @@ with tempfile.TemporaryDirectory() as td:
     check("缺尾端換行追加後兩筆 JSONL 皆可解析", 2, len(appended_rows))
     check("無效時間戳使用 UTC YYYY-MM-DD fallback", True, bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", appended_rows[1]["date"])))
 
-    # --days <= 0 與缺 PROJECTS 目錄回傳 exit 2 且不覆寫既有 ledger
+    # 錯誤的 --days 不覆寫 ledger；來源不在時回傳跳過報告。
     snap = ledger2.read_text(encoding="utf-8")
     r_d0 = subprocess.run([sys.executable, "-B", str(SCRIPT_PY), "--rebuild", "--days", "0"], env=env, capture_output=True, text=True)
     check("--days 0 回傳 exit 2", 2, r_d0.returncode)
@@ -339,11 +344,11 @@ with tempfile.TemporaryDirectory() as td:
     check("--days -2 回傳 exit 2", 2, r_dneg.returncode)
     check("錯誤 --days 未動到既有 ledger", snap, ledger2.read_text(encoding="utf-8"))
 
-    env_miss = env.copy()
-    env_miss["HOME"] = str(Path(td) / "no-proj-home")
-    Path(env_miss["HOME"]).mkdir()
+    missing_home = Path(td) / "no-proj-home"
+    missing_home.mkdir()
+    env_miss = {**ccsi_env(missing_home, paths=[], listing=3), "HOME": str(missing_home)}
     r_miss = subprocess.run([sys.executable, "-B", str(SCRIPT_PY), "--rebuild"], env=env_miss, capture_output=True, text=True)
-    check("缺 PROJECTS 目錄回傳 exit 2", 2, r_miss.returncode)
+    check("缺對話來源回傳跳過報告", (0, UNAVAILABLE), (r_miss.returncode, r_miss.stdout))
 
 print("\n=== Wave 44 盲審與 Step D 邊界回歸（跳脫重複鍵 / 重疊搬移 / 串流多行程 / fork 退回）===")
 with tempfile.TemporaryDirectory() as td:
@@ -370,10 +375,10 @@ with tempfile.TemporaryDirectory() as td:
         )
     led = fh / "ledger.jsonl"
     st = fh / "state.last_run"
-    env = dict(os.environ, HOME=str(fh))
+    env = {**ccsi_env(fh, root=proj.parent), "HOME": str(fh)}
     # 執行串流多行程 --rebuild
     r_par = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT_PY), "--rebuild", "--days", "3650"],
+        [sys.executable, "-I", "-B", str(SCRIPT_PY), "--rebuild", "--days", "3650"],
         env=env, capture_output=True, text=True,
     )
     check("串流多行程 --rebuild 成功", 0, r_par.returncode)
@@ -384,7 +389,7 @@ with tempfile.TemporaryDirectory() as td:
     check("跨分片共享 tid 保留首檔 s_00", "s_00", tids["shared-stream-tid"]["session"])
 
     # os.fork 失敗安全退回本地掃描
-    file_list = extract._discover_jsonl_files(proj, None)
+    file_list = sorted(map(str, proj.glob("*.jsonl")))
     _orig_fork = os.fork
     def _fail_fork():
         raise OSError("simulated fork failure")
@@ -394,6 +399,56 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         os.fork = _orig_fork
     check("os.fork 失敗時 _iter_files_parallel 退回本地掃描不漏檔", len(file_list), len(fb_res))
+
+print("\n=== ccsi 清單、發布及水位 ===")
+for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td).resolve()
+        (home / '.claude' / 'projects').mkdir(parents=True)
+        source = home / 'archive' / 'p' / 'archived.jsonl'
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps({'type': 'user', 'timestamp': '2026-11-18T10:00:00Z',
+                                      'message': {'content': [{'type': 'tool_result', 'is_error': True,
+                                                               'content': 'archived fixture error signature'}]}}) + '\n')
+        state = home / '.claude' / 'state' / 'recurring-errors.last_run'
+        state.parent.mkdir()
+        state.write_bytes(b'prior state\n')
+        os.utime(state, (1795000000, 1795000000))
+        ledger = home / 'code' / 'social-info' / 'reports' / 'local-analysis' / 'recurring-errors-ledger.jsonl'
+        ledger.parent.mkdir(parents=True)
+        old_ledger = b'{"sig":"prior fixture error signature","session":"prior"}\n'
+        ledger.write_bytes(old_ledger)
+        before = (state.read_bytes(), state.stat().st_mtime_ns)
+        env = {**ccsi_env(home, paths=[source], listing=listing, recheck=recheck), 'HOME': str(home)}
+        run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT_PY)], env=env, capture_output=True, text=True)
+        after = (state.read_bytes(), state.stat().st_mtime_ns)
+        label = f'M5 list={listing} recheck={recheck}'
+        check(f'{label} strict query', expected_calls('2026-11-18T11:06:40+00:00')[:1 if listing else 2],
+              ccsi_calls(home))
+        if listing or recheck:
+            check(f'{label} protected state', before, after)
+            check(f'{label} protected ledger', old_ledger, ledger.read_bytes())
+            check(f'{label} exit/report', (0, UNAVAILABLE) if 3 in (listing, recheck) else (7, ''),
+                  (run.returncode, run.stdout))
+        else:
+            check(f'{label} success advances state', True, before[1] < after[1])
+            check(f'{label} success appends archived row', 'archived fixture error signature',
+                  json.loads(ledger.read_bytes().splitlines()[-1])['sig'])
+        print(f'  EVIDENCE {label}: state {before!r} -> {after!r}; ledger_equal={old_ledger == ledger.read_bytes()}')
+
+with tempfile.TemporaryDirectory() as td:
+    from datetime import datetime
+    home = Path(td).resolve()
+    (home / '.claude' / 'projects').mkdir(parents=True)
+    env = {**ccsi_env(home, paths=[]), 'HOME': str(home)}
+    started = time.time()
+    run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT_PY), '--rebuild', '--dry-run'],
+                         env=env, capture_output=True, text=True)
+    calls = ccsi_calls(home)
+    cutoff = datetime.fromisoformat(calls[0][6]).timestamp() if calls else 0
+    check('M5 default rebuild lower bound is 180 days before run', True,
+          run.returncode == 0 and started - 180 * 86400 <= cutoff <= time.time() - 180 * 86400)
+
 
 print(f"\n---- {PASS} passed, {FAIL} failed ----")
 sys.exit(1 if FAIL else 0)

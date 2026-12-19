@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
+
 SCRIPT = Path(__file__).with_name("session-retro.py")
 NOW = "2026-10-20T12:00:00+08:00"
 RECENT = "2026-10-20T01:00:00Z"
@@ -49,8 +51,10 @@ class RetroCLI(unittest.TestCase):
     return self.root / f"{name}-{self.serial}"
 
   def cli(self, *args, code=0, home=None):
-    env = None if home is None else {**os.environ, "HOME": str(home)}
-    result = subprocess.run([sys.executable, "-I", str(SCRIPT), *map(str, args)],
+    env = ccsi_env(self.root, root=self.projects) if args[0] == "inventory" else dict(os.environ)
+    if home is not None:
+      env["HOME"] = str(home)
+    result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *map(str, args)],
                             text=True, capture_output=True, env=env)
     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
     return json.loads(result.stdout)
@@ -897,7 +901,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual(parsed["calls"], ["s01-u01", "s01-u02"])
     gate_path = Path.home() / ".claude/hooks/workflow-routing-gate.py"
     if gate_path.is_file():
-      gate = subprocess.run([sys.executable, "-I", str(gate_path)],
+      gate = subprocess.run([sys.executable, "-I", "-B", str(gate_path)],
                             input=json.dumps({"tool_name": "Workflow", "tool_input": {"scriptPath": str(script), "args": {"confirmed": True}}}),
                             text=True, capture_output=True)
       self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
@@ -2030,7 +2034,7 @@ class EventEvidenceCLI(unittest.TestCase):
       args += ["--source-line", line]
     if tool_call_id is not None:
       args += ["--tool-call-id", tool_call_id]
-    result = subprocess.run([sys.executable, "-I", str(SCRIPT), *map(str, args)], text=True, capture_output=True)
+    result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *map(str, args)], text=True, capture_output=True)
     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
     return json.loads(result.stdout)
 
@@ -2206,7 +2210,7 @@ class EventEvidenceCLI(unittest.TestCase):
     dump(manifest, {"schema_version": 1, "kind": "cross-composition", "run_id": "run",
                     "source_partition": "partition.json", "analyst_artifacts": [],
                     "semantic_artifacts": [], "transcript_dirs": []})
-    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "compose-cross", "--manifest", manifest, "--check-only"],
+    result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "compose-cross", "--manifest", manifest, "--check-only"],
                             text=True, capture_output=True)
     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
     payload = json.loads(result.stdout)
@@ -2220,7 +2224,7 @@ class EventEvidenceCLI(unittest.TestCase):
                     "semantic_artifacts": [], "transcript_dirs": []})
     report = self.root / "forged.json"
     dump(report, {"unit": "cross-b01", "session": "cross-session", "status": "complete"})
-    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "compose-cross", "--manifest", manifest, "--check-only"],
+    result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "compose-cross", "--manifest", manifest, "--check-only"],
                             text=True, capture_output=True)
     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
     self.assertIn("composition", json.loads(result.stdout)["error"])
@@ -3168,9 +3172,9 @@ class EventEvidenceCLI(unittest.TestCase):
         encoding="utf-8",
       )
       inv = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), "inventory", "--projects-root", str(root / "projects"),
+        [sys.executable, "-I", "-B", str(SCRIPT), "inventory", "--projects-root", str(root / "projects"),
          "--reports-root", str(root / "reports"), "--out", str(root / "inv"), "--now", "2026-11-21T02:00:00Z"],
-        text=True, capture_output=True,
+        text=True, capture_output=True, env=ccsi_env(root, root=root / "projects"),
       )
       self.assertEqual(inv.returncode, 0, inv.stdout + inv.stderr)
       self.assertNotIn("Traceback", inv.stderr)
@@ -3408,10 +3412,10 @@ class EventEvidenceCLI(unittest.TestCase):
 
       inv_out = root / "inv"
       inv = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), "inventory",
+        [sys.executable, "-I", "-B", str(SCRIPT), "inventory",
          "--projects-root", str(projects), "--reports-root", str(reports),
          "--out", str(inv_out), "--now", "2026-11-27T00:00:00Z"],
-        text=True, capture_output=True,
+        text=True, capture_output=True, env=ccsi_env(root, root=projects),
       )
       self.assertEqual(inv.returncode, 0, inv.stdout + inv.stderr)
       data = json.loads((inv_out / "inventory.json").read_text(encoding="utf-8"))
@@ -3431,6 +3435,70 @@ class EventEvidenceCLI(unittest.TestCase):
       self.assertEqual(private_files, [f"s{i:02d}.jsonl" for i in range(1, 11)])
       for p in (inv_out / "private").iterdir():
         self.assertEqual(p.stat().st_mode & 0o777, 0o600, p)
+
+
+class CcsiInventoryTest(unittest.TestCase):
+  def test_inventory_explicit_root_accepts_ccsi_source_alias(self):
+    with tempfile.TemporaryDirectory() as temp:
+      home = Path(temp).resolve()
+      root = home / 'projects'
+      source = root / 'project' / 'session.jsonl'
+      nested = root / 'project' / 'nested' / 'too-deep.jsonl'
+      outside = home / 'outside' / 'project' / 'unrelated.jsonl'
+      dump(source, user('request through an alias'))
+      dump(nested, user('nested request'))
+      dump(outside, user('outside request'))
+      alias = home / 'projects-alias'
+      alias.symlink_to(root, target_is_directory=True)
+      for requested, listed_root in ((alias, root), (root, alias)):
+        with self.subTest(requested=requested.name, listed=listed_root.name):
+          paths = [listed_root / path.relative_to(root) for path in (source, nested)] + [outside]
+          out = home / f'inv-{requested.name}'
+          env = {**ccsi_env(home, paths=paths), 'HOME': str(home)}
+          run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'inventory',
+                                '--projects-root', str(requested), '--reports-root', str(home / 'reports'),
+                                '--out', str(out), '--now', NOW], env=env, capture_output=True, text=True)
+          self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+          inv = json.loads((out / 'inventory.json').read_text())
+          self.assertEqual(inv['options']['day']['sessions_count'], 1)
+          self.assertEqual([(row['source'], row['classification']) for row in inv['sessions']],
+                           [(str(source), 'human')])
+
+  def test_ccsi_inventory_preserves_custom_window_and_report(self):
+    for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
+      with self.subTest(listing=listing, recheck=recheck), tempfile.TemporaryDirectory() as temp:
+        home = Path(temp).resolve()
+        archive = home / 'archive' / 'p' / 'old.jsonl'
+        dump(archive, user('archived request', OLD))
+        local = home / '.claude' / 'projects' / 'p' / 'today.jsonl'
+        dump(local, user('today request', RECENT))
+        out = home / 'inv'
+        report = out / 'inventory.json'
+        old_report = b'{"sessions":[{"session":"prior"}]}\n'
+        if 7 in (listing, recheck):
+          out.mkdir()
+          report.write_bytes(old_report)
+        env = {**ccsi_env(home, paths=[archive, local], listing=listing, recheck=recheck), 'HOME': str(home)}
+        run = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'inventory', '--reports-root', str(home / 'reports'),
+                              '--out', str(out), '--now', NOW], env=env, capture_output=True, text=True)
+        if 3 in (listing, recheck):
+          self.assertEqual((run.returncode, report.read_text()), (0, UNAVAILABLE))
+        elif 7 in (listing, recheck):
+          with self.subTest(property='protected report'):
+            self.assertEqual(report.read_bytes(), old_report)
+          with self.subTest(property='ordinary error'):
+            self.assertEqual(run.returncode, 7, run.stdout + run.stderr)
+        else:
+          inventory = json.loads(report.read_bytes())
+          self.assertEqual(inventory['options']['day']['sessions_count'], 1)
+          plan = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'prepare', '--inventory', str(report),
+                                 '--out', str(home / 'plan'), '--window', 'custom', '--start', OLD],
+                                env=env, capture_output=True, text=True)
+          self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+          data = json.loads((home / 'plan' / 'plan.json').read_bytes())
+          self.assertIn('old', {row['session'] for row in data['sessions']})
+        with self.subTest(property='query'):
+          self.assertEqual(ccsi_calls(home), expected_calls()[:1 if listing else 2])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import pwd
 import re
 import shlex
 import statistics
@@ -33,7 +34,12 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-PROJECTS = Path(os.environ.get("TOOL_LATENCY_PROJECTS", str(Path.home() / ".claude" / "projects")))
+if sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+from session_jsonl import transcript_skip_notice
 
 WINDOW_DAYS = 7
 CAP_SECONDS = 15 * 60
@@ -492,42 +498,20 @@ def scan_file(path):
   ]
 
 
-def collect(projects, day):
-  dates = (day - dt.timedelta(days=2 * WINDOW_DAYS), day - dt.timedelta(days=WINDOW_DAYS), day)
-  start, mid, end = (dt.datetime.combine(d, dt.time.min).astimezone(dt.timezone.utc) for d in dates)
+def collect(files, bounds):
+  start, mid, end = (dt.datetime.combine(day, dt.time.min).astimezone(dt.timezone.utc) for day in bounds)
   windows = {"cur": defaultdict(list), "prev": defaultdict(list)}
   seen = set()
-  visited_dirs = set()
-  for dirpath, dirnames, filenames in os.walk(projects, followlinks=True):
-    try:
-      dir_stat = os.stat(dirpath)
-    except OSError:
-      dirnames[:] = []
-      continue
-    dir_id = (dir_stat.st_dev, dir_stat.st_ino)
-    if dir_id in visited_dirs:
-      dirnames[:] = []
-      continue
-    visited_dirs.add(dir_id)
-    dirnames[:] = sorted(d for d in dirnames if d != "subagents")
-    for filename in sorted(filenames):
-      if not filename.endswith(".jsonl"):
+  for path in files:
+    for tool_id, began, seconds, name, tool_input in _scan_file_raw(path):
+      if tool_id in seen:
         continue
-      path = Path(dirpath) / filename
-      try:
-        if path.stat().st_mtime < start.timestamp():
-          continue
-      except OSError:
-        continue
-      for tool_id, began, seconds, name, tool_input in _scan_file_raw(path):
-        if tool_id in seen:
-          continue
-        seen.add(tool_id)
-        if mid <= began < end:
-          windows["cur"][group_key(name, tool_input)].append(seconds)
-        elif start <= began < mid:
-          windows["prev"][group_key(name, tool_input)].append(seconds)
-  return windows, dates
+      seen.add(tool_id)
+      if mid <= began < end:
+        windows["cur"][group_key(name, tool_input)].append(seconds)
+      elif start <= began < mid:
+        windows["prev"][group_key(name, tool_input)].append(seconds)
+  return windows
 
 
 def p90(values):
@@ -613,8 +597,23 @@ def main():
   parser.add_argument("--date", default=None, help="執行日（YYYY-MM-DD，預設今天）；比較的是這天之前的兩個 7 天")
   args = parser.parse_args()
   day = dt.date.fromisoformat(args.date) if args.date else dt.date.today()
-  windows, bounds = collect(PROJECTS, day)
-  print(render(windows, bounds))
+  bounds = (day - dt.timedelta(days=2 * WINDOW_DAYS), day - dt.timedelta(days=WINDOW_DAYS), day)
+  start = dt.datetime.combine(bounds[0], dt.time.min).astimezone(dt.timezone.utc)
+  query = dict(vendors=["cc"], since=start.isoformat(), subagents="exclude")
+  try:
+    files = sorted(map(Path, list_transcripts(**query)), key=lambda path: (path.parent, path.name))
+    if root_override := os.environ.get("TOOL_LATENCY_PROJECTS"):
+      root = Path(root_override).expanduser().absolute()
+      files = [path for path in files if path.is_relative_to(root)]
+    report = render(collect(files, bounds), bounds)
+    check_transcript_sources(**query)
+  except TranscriptSourcesUnavailable as error:
+    print(transcript_skip_notice(error.stderr), end="")
+    return 0
+  except CcsiError as error:
+    print(error, file=sys.stderr)
+    return error.returncode
+  print(report)
   return 0
 
 

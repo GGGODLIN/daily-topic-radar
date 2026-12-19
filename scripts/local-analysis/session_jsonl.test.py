@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import session_jsonl
 
 _collect_jsonl_files = partial(session_jsonl.discover_session_jsonl_files, check_dir_first=True)
+_discover_jsonl_files = partial(session_jsonl.discover_session_jsonl_files, check_dir_first=False)
 
 
 def _load_script(name, filename):
@@ -147,7 +148,7 @@ with tempfile.TemporaryDirectory() as td:
     check(
         "cutoff 數值下 _discover_jsonl_files 結果與排序正確",
         want_cutoff,
-        rec._discover_jsonl_files(root, cutoff),
+        _discover_jsonl_files(root, cutoff),
     )
     check(
         "cutoff 數值下 _collect_jsonl_files 與 _discover_jsonl_files 一致",
@@ -162,7 +163,7 @@ with tempfile.TemporaryDirectory() as td:
 
     # cutoff=None: recurring-errors skips stat() so broken symlink is included;
     # The helper's check_dir_first mode calls stat() and raises TypeError on >= None.
-    got_none = rec._discover_jsonl_files(root, None)
+    got_none = _discover_jsonl_files(root, None)
     check("cutoff=None 時 _discover_jsonl_files 含舊檔與斷裂 symlink", True, str(f_old) in got_none and str(sym_broken) in got_none)
     check("cutoff=None 時 _discover_jsonl_files 仍略過 subagents", False, str(f_sub) in got_none)
     raised_type_error = False
@@ -173,9 +174,9 @@ with tempfile.TemporaryDirectory() as td:
     check("cutoff=None 時 _collect_jsonl_files 維持 TypeError 契約", True, raised_type_error)
 
     # Root under subagents returns []
-    check("root 結尾為 /subagents 回傳空串列", [], rec._discover_jsonl_files(root / "a" / "subagents", None))
+    check("root 結尾為 /subagents 回傳空串列", [], _discover_jsonl_files(root / "a" / "subagents", None))
     check("root 結尾為 /subagents（collect）回傳空串列", [], _collect_jsonl_files(root / "a" / "subagents", cutoff))
-    check("不存在的 root 回傳空串列", [], rec._discover_jsonl_files(root / "missing", None))
+    check("不存在的 root 回傳空串列", [], _discover_jsonl_files(root / "missing", None))
 
 print("\n=== 合成 DirEntry：呼叫順序與 OSError 隔離契約 ===")
 
@@ -264,7 +265,7 @@ entries_discover = {
     ],
 }
 with mock.patch("os.scandir", side_effect=lambda p: FakeScandir(entries_discover.get(p, []))):
-    got_d = rec._discover_jsonl_files("/r", 100.0)
+    got_d = _discover_jsonl_files("/r", 100.0)
 check("_discover_jsonl_files 在 is_dir 失敗時保留 race.jsonl，stat 失敗的 .jsonl 目錄仍下鑽", ["/r/dir-stat-err.jsonl/child.jsonl", "/r/ok.jsonl", "/r/race.jsonl"], got_d)
 check(
     "_discover_jsonl_files 略過 subagents 的 is_dir 且對 .jsonl 先 stat 後 is_dir",

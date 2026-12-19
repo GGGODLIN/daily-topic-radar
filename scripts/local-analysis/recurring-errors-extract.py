@@ -28,22 +28,25 @@ import json
 import marshal
 import math
 import os
+import pwd
 import re
 import signal
 import struct
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Isolated mode (-I) leaves the script directory off sys.path.
 if sys.flags.safe_path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from session_jsonl import discover_session_jsonl_files, parse_iso_utc
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+from session_jsonl import parse_iso_utc, transcript_skip_notice
 
 HOME = Path.home()
-PROJECTS = HOME / ".claude" / "projects"
 STATE = HOME / ".claude" / "state" / "recurring-errors.last_run"
 LEDGER = HOME / "code" / "social-info" / "reports" / "local-analysis" / "recurring-errors-ledger.jsonl"
 
@@ -397,10 +400,6 @@ def _session_stem(path_str):
     return name[:-6] if len(name) > 6 else name
 
 
-def _discover_jsonl_files(root, cutoff):
-    return discover_session_jsonl_files(root, cutoff, check_dir_first=False)
-
-
 def main(argv=None, *, record_iter=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--rebuild", action="store_true")
@@ -410,10 +409,6 @@ def main(argv=None, *, record_iter=None):
 
     if args.days is not None and args.days < 1:
         print("Error: --days must be >= 1", file=sys.stderr)
-        return 2
-
-    if not PROJECTS.is_dir():
-        print(f"Error: projects directory does not exist: {PROJECTS}", file=sys.stderr)
         return 2
 
     started = time.time()
@@ -426,7 +421,20 @@ def main(argv=None, *, record_iter=None):
     elif STATE.exists():
         cutoff = STATE.stat().st_mtime
 
-    files = _discover_jsonl_files(PROJECTS, cutoff)
+    since = datetime.fromtimestamp(cutoff, UTC).isoformat() if cutoff is not None else None
+    query = dict(vendors=["cc"], since=since, subagents="exclude")
+    try:
+        return extract(query, args, started, record_iter)
+    except TranscriptSourcesUnavailable as error:
+        print(transcript_skip_notice(error.stderr), end="")
+        return 0
+    except CcsiError as error:
+        print(error, file=sys.stderr)
+        return error.returncode
+
+
+def extract(query, args, started, record_iter):
+    files = sorted(list_transcripts(**query), key=lambda path: path.split(os.sep))
 
     n_workers = min(os.cpu_count() or 1, _MAX_WORKERS, max(1, len(files) // 8))
     use_fork = record_iter is None and hasattr(os, "fork") and len(files) >= _FORK_MIN_FILES and n_workers > 1
@@ -491,6 +499,7 @@ def main(argv=None, *, record_iter=None):
 
     if args.dry_run:
         _emit_deduped(None)
+        check_transcript_sources(**query)
         print(
             f"DRY-RUN scanned={scanned} raw_errors={raw_errors} new_rows={new_rows} "
             f"prior_rows={prior} elapsed={time.time() - started:.1f}s"
@@ -522,6 +531,7 @@ def main(argv=None, *, record_iter=None):
                 _emit_deduped(_write_line)
                 if write_buf:
                     f.write("".join(write_buf))
+            check_transcript_sources(**query)
             os.replace(tmp_path, LEDGER)
             tmp_path = None
         finally:
@@ -543,6 +553,7 @@ def main(argv=None, *, record_iter=None):
                         need_leading_nl = rf.read(1) != b"\n"
             except OSError:
                 pass
+        check_transcript_sources(**query)
         with open(LEDGER, "a", encoding="utf-8") as f:
             if need_leading_nl:
                 f.write("\n")

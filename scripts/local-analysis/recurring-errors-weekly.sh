@@ -15,8 +15,10 @@ cat <<'EOF'
 ## Step 1 — 更新 ledger（確定性，照跑不要改）
 
 ```bash
-python3 /Users/linhancheng/code/social-info/scripts/local-analysis/recurring-errors-extract.py
+PATH="$HOME/.local/bin:$PATH" python3 /Users/linhancheng/code/social-info/scripts/local-analysis/recurring-errors-extract.py
 ```
+
+如果 stdout 是「SD 卡不在，本週跳過」及來源，報告正文逐字使用這一行，結束本輪。如取清單或複查非零退出，結束本輪並回報執行失敗，別回傳報告正文。只有正常取得增量統計才跑 Step 2。
 
 ## Step 2 — 聚合簽名表（只讀這個，不讀 raw session）
 

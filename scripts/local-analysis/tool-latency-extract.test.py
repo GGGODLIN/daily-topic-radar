@@ -13,8 +13,11 @@ import datetime as dt
 import importlib.util
 import json
 import sys
+import subprocess
 import tempfile
 from pathlib import Path
+
+from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
 
 spec = importlib.util.spec_from_file_location("tlx", Path(__file__).parent / "tool-latency-extract.py")
 tlx = importlib.util.module_from_spec(spec)
@@ -41,6 +44,16 @@ def safe_call(fn, *args, **kwargs):
     return fn(*args, **kwargs)
   except Exception as exc:
     return ("EXC", type(exc).__name__)
+
+
+def collect_fixture(root, day):
+  bounds = (day - dt.timedelta(days=14), day - dt.timedelta(days=7), day)
+  with tempfile.TemporaryDirectory() as temp:
+    env = ccsi_env(temp, root=root)
+    process = subprocess.run([env['CCSI_BIN'], 'ls', '--refresh', '--strict', '--subagents', 'exclude'],
+                             env=env, check=True, capture_output=True, text=True)
+  paths = sorted(map(Path, process.stdout.splitlines()), key=lambda path: (path.parent, path.name))
+  return tlx.collect(paths, bounds), bounds
 
 
 def ts(day, seconds):
@@ -122,7 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
   write(projects / "proj" / "s1-copy.jsonl", call(CUR_DAY, 100, "solo", 4, "python3 /x/solo.py"))
   write(projects / "proj" / "s1" / "subagents" / "agent-a.jsonl", call(CUR_DAY, 700, "sub", 5, "python3 /x/sub.py"))
-  windows, _bounds = tlx.collect(projects, DAY)
+  windows, _bounds = collect_fixture(projects, DAY)
   check("同一個 tool_use id 跨檔只算一次", 1, len(windows["cur"]["solo.py"]))
   check("subagent 檔不掃", [], windows["cur"].get("sub.py", []))
 
@@ -148,7 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
     entries += call(PREV_DAY, 40000 + i * 10, f"tiny-prev-{i}", 1, "git commit -m x")
     entries += call(CUR_DAY, 40000 + i * 10, f"tiny-cur-{i}", 1.4, "git commit -m x")
   write(projects / "proj" / "s2.jsonl", entries)
-  windows, bounds = tlx.collect(projects, DAY)
+  windows, bounds = collect_fixture(projects, DAY)
   rows = tlx.slowdowns(windows)
   check("只報樣本夠且明顯變慢的分組（sleep、inline、0.4 秒小變化都不進榜）", ["slow.py"], [r["key"] for r in rows])
   check("估計多等 =（中位數差）× 本週次數", 72.0, rows[0]["extra"] if rows else None)
@@ -162,7 +175,7 @@ with tempfile.TemporaryDirectory() as tmp:
     entries += call(PREV_DAY, i * 100, f"p-{i}", 3, "python3 /x/steady.py")
     entries += call(CUR_DAY, i * 100, f"c-{i}", 3, "python3 /x/steady.py")
   write(projects / "proj" / "s3.jsonl", entries)
-  windows, bounds = tlx.collect(projects, DAY)
+  windows, bounds = collect_fixture(projects, DAY)
   check("全部持平時輸出 __SILENT__", "__SILENT__", tlx.render(windows, bounds))
 
 print("(5) 回歸防護 T1–T13")
@@ -195,7 +208,7 @@ with tempfile.TemporaryDirectory() as tmp:
   check(
     "T1 collect 遇 naive 時間戳不 TypeError 且保留有效資料",
     {"aware.py": [4.0]},
-    safe_call(lambda d: dict(tlx.collect(d, DAY)[0]["cur"]), projects),
+    safe_call(lambda d: dict(collect_fixture(d, DAY)[0]["cur"]), projects),
   )
 
 # T2: 同一個 message.id 重複相同 tool_use id（streaming/resume 產物）仍算 solo
@@ -259,7 +272,7 @@ with tempfile.TemporaryDirectory() as tmp:
   check(
     "T3 非字串 tool_use.name（None / 123）不讓 slowdowns 崩潰",
     ["slow.py"],
-    safe_call(lambda d: [r["key"] for r in tlx.slowdowns(tlx.collect(d, DAY)[0])], projects),
+    safe_call(lambda d: [r["key"] for r in tlx.slowdowns(collect_fixture(d, DAY)[0])], projects),
   )
 
 # T4: group_key 非 dict tool_input / 非字串 command
@@ -307,7 +320,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fp_entries += call(PREV_DAY, i * 10, f"fpp-{i}", 0.2, "python3 /x/fp.py")
     fp_entries += call(CUR_DAY, i * 10, f"fpc-{i}", 0.7, "python3 /x/fp.py")
   write(projects / "proj" / "fp.jsonl", fp_entries)
-  fp_win, fp_bounds = tlx.collect(projects, DAY)
+  fp_win, fp_bounds = collect_fixture(projects, DAY)
   check("T11 精確 +0.5s × 120 = 60.0s 邊界浮點誤差不漏報", ["fp.py"], [r["key"] for r in tlx.slowdowns(fp_win)])
   check("T11 render 不回 __SILENT__", True, tlx.render(fp_win, fp_bounds) != "__SILENT__")
 
@@ -318,7 +331,7 @@ with tempfile.TemporaryDirectory() as tmp:
   sym_projects = Path(tmp) / "projects_sym"
   sym_projects.mkdir()
   (sym_projects / "linked-proj").symlink_to(real_proj)
-  check("T12a symlinked 專案目錄有掃到", {"sym.py": [4.0]}, safe_call(lambda d: dict(tlx.collect(d, DAY)[0]["cur"]), sym_projects))
+  check("T12a symlinked 專案目錄有掃到", {"sym.py": [4.0]}, safe_call(lambda d: dict(collect_fixture(d, DAY)[0]["cur"]), sym_projects))
 
   sub_parent_projects = Path(tmp) / "subagents" / "projects"
   write(sub_parent_projects / "proj" / "main.jsonl", call(CUR_DAY, 10, "mp1", 4, "python3 /x/main.py"))
@@ -326,7 +339,7 @@ with tempfile.TemporaryDirectory() as tmp:
   check(
     "T12b projects 父層名為 subagents 不誤殺主線，仍排除底層 subagents",
     {"main.py": [4.0]},
-    safe_call(lambda d: dict(tlx.collect(d, DAY)[0]["cur"]), sub_parent_projects),
+    safe_call(lambda d: dict(collect_fixture(d, DAY)[0]["cur"]), sub_parent_projects),
   )
 
 # T13: 同 extra / 同總耗時平手時依 key 名稱決定性排序
@@ -405,7 +418,7 @@ with tempfile.TemporaryDirectory() as td:
   prev_ev = call(PREV_DAY, 10, "prev1", 2, "python3 /x/cur.py --fast")
   write(proj / "a" / "s1.jsonl", old_ev + cur_ev + prev_ev)
   write(proj / "b" / "s2.jsonl", cur_ev)
-  win_c, bounds_c = tlx.collect(proj, DAY)
+  win_c, bounds_c = collect_fixture(proj, DAY)
   start_dt, mid_dt, end_dt = (dt.datetime.combine(d, dt.time.min).astimezone(dt.timezone.utc) for d in bounds_c)
   expected_cur, expected_prev, seen_t = {}, {}, set()
   for fp in sorted(proj.rglob("*.jsonl")):
@@ -419,6 +432,30 @@ with tempfile.TemporaryDirectory() as td:
         expected_prev.setdefault(key, []).append(secs)
   check("W35 collect 與 scan_file 分桶等價(cur)", expected_cur, dict(win_c["cur"]))
   check("W35 collect 與 scan_file 分桶等價(prev)", expected_prev, dict(win_c["prev"]))
+
+
+print("(ccsi) 14 日窗口與報告發布")
+for listing, recheck in ((0, 0), (3, 0), (0, 3), (7, 0), (0, 7)):
+  with tempfile.TemporaryDirectory() as temp:
+    home = Path(temp).resolve()
+    source = home / 'archive' / 'p' / 'slow.jsonl'
+    write(source, [row for i in range(10) for row in
+                   call(PREV_DAY, i * 20, f'old-{i}', 2, 'python3 /x/fixture.py') +
+                   call(CUR_DAY, i * 20, f'new-{i}', 8, 'python3 /x/fixture.py')])
+    script = Path(__file__).with_name('tool-latency-extract.py')
+    env = {**ccsi_env(home, paths=[source], listing=listing, recheck=recheck),
+           'HOME': str(home), 'TZ': 'UTC'}
+    run = subprocess.run([sys.executable, '-I', '-B', str(script), '--report', '--date', DAY.isoformat()],
+                         env=env, capture_output=True, text=True)
+    label = f'M13 list={listing} recheck={recheck}'
+    check(f'{label} strict query', expected_calls('2026-10-27T00:00:00+00:00')[:1 if listing else 2], ccsi_calls(home))
+    if 3 in (listing, recheck):
+      check(f'{label} skip report', (0, UNAVAILABLE), (run.returncode, run.stdout))
+    elif listing or recheck:
+      check(f'{label} no stdout report', (7, ''), (run.returncode, run.stdout))
+    else:
+      check(f'{label} archived report', True, run.returncode == 0 and '`fixture.py` 中位數 2.0 秒 → 8.0 秒' in run.stdout)
+
 
 print(f"\n{PASS} PASS / {FAIL} FAIL")
 sys.exit(1 if FAIL else 0)

@@ -5,9 +5,18 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
 import os
+import pwd
 import re
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
+
+if sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
+from session_jsonl import transcript_relative_paths, transcript_skip_notice
 
 _DEFAULT_MAX_WORKERS = 4
 _PARALLEL_MIN_FILES = 8
@@ -129,16 +138,7 @@ def _staggered_buckets(files, workers):
   return [bucket for bucket in buckets if bucket]
 
 
-def collect(root, start, end):
-  files = []
-  for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d != 'subagents']
-    base = Path(dirpath)
-    for name in filenames:
-      if name.endswith('.jsonl'):
-        files.append(base / name)
-  files.sort()
-
+def collect(files, start, end):
   workers = _resolve_workers()
   buckets = (
     _staggered_buckets(files, workers)
@@ -174,7 +174,7 @@ def collect(root, start, end):
 
 def main():
   parser = argparse.ArgumentParser()
-  parser.add_argument('--root', required=True)
+  parser.add_argument('--root', required=True, help='Session root, or the default path to use all configured sources')
   parser.add_argument('--start', required=True)
   parser.add_argument('--end', required=True)
   parser.add_argument('--out', required=True)
@@ -183,19 +183,35 @@ def main():
   start, end = moment(args.start), moment(args.end)
   if start >= end or args.batch_size < 1:
     parser.error('start must precede end and batch-size must be positive')
-  root = Path(args.root).expanduser().resolve()
-  if not root.is_dir():
-    parser.error('root must be an existing directory')
+  root = Path(args.root).expanduser()
+  resolved_root = root.resolve()
+  default_root = (Path.home() / '.claude' / 'projects').resolve()
   out = Path(args.out).resolve()
+  manifest = out / 'manifest.json'
+  query = dict(vendors=['cc'], since=start.isoformat(), subagents='exclude')
+  try:
+    files = list(map(Path, list_transcripts(**query)))
+    if resolved_root != default_root:
+      if not root.is_dir():
+        parser.error('root must be an existing directory')
+      files = {resolved_root / relative for _, relative in transcript_relative_paths(files, root) if relative is not None}
+    messages, diagnostics = collect(sorted(files), start, end)
+    check_transcript_sources(**query)
+  except TranscriptSourcesUnavailable as error:
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    manifest.write_text(transcript_skip_notice(error.stderr), encoding='utf-8')
+    print(manifest)
+    return 0
+  except CcsiError as error:
+    print(error, file=sys.stderr)
+    return error.returncode
   out.mkdir(parents=True, exist_ok=False, mode=0o700)
-  messages, diagnostics = collect(root, start, end)
   batches = []
   for offset in range(0, len(messages), args.batch_size):
     batch = messages[offset:offset + args.batch_size]
     path = out / f'batch-{len(batches) + 1:04d}.jsonl'
     path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in batch), encoding='utf-8')
     batches.append({'path': str(path), 'count': len(batch)})
-  manifest = out / 'manifest.json'
   manifest.write_text(json.dumps({
     'window_start': args.start, 'window_end': args.end,
     'message_count': len(messages), 'batches': batches,
@@ -205,4 +221,4 @@ def main():
 
 
 if __name__ == '__main__':
-  main()
+  sys.exit(main())

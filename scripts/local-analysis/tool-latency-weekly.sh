@@ -5,6 +5,7 @@
 # 設計取捨與 tool-reliability 的關係寫在 tool-latency-extract.py 檔頭。
 
 set -uo pipefail
+export PATH="$HOME/.local/bin:$PATH"
 S="$(cd "$(dirname "$0")" && pwd)"
 
 DATE="${LOCAL_ANALYSIS_DATE:-$(date +%Y-%m-%d)}"
