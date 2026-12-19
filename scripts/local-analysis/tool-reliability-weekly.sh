@@ -8,6 +8,8 @@
 
 set -euo pipefail
 S="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/local-analysis/ccsi-skip-notice.sh
+source "$S/ccsi-skip-notice.sh"
 
 DATE="${LOCAL_ANALYSIS_DATE:-$(date +%Y-%m-%d)}"
 OUT_DIR="${TOOL_RELIABILITY_OUT_DIR:-/Users/linhancheng/code/social-info/reports/local-analysis}"
@@ -26,7 +28,7 @@ else
     exit "$rc"
   fi
   # Rendering the old JSONL here would publish stale statistics after a skipped extraction.
-  printf '%s\n' 'SD 卡不在，本週跳過' "$detail" > "$TMP"
+  ccsi_skip_notice "$detail" > "$TMP"
 fi
 mv "$TMP" "$OUT"
 trap - EXIT

@@ -41,7 +41,7 @@ from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_tran
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
-from session_jsonl import transcripts_under_root
+from session_jsonl import transcript_skip_notice, transcripts_under_root
 
 CMD_RE = re.compile(r"<command-name>/([A-Za-z0-9_-]+)</command-name>")
 DUAL_RE = re.compile(r"invokable (manually|via)|手動|slash command|also invokable", re.IGNORECASE)
@@ -747,8 +747,7 @@ def nominate_deep_check_repos(state_dir, repo_roots, now, remind_days, min_commi
 
 def handle_transcript_error(exc, out):
   if isinstance(exc, TranscriptSourcesUnavailable):
-    sources = [line for line in exc.stderr.splitlines() if line.startswith("ccsi: source unavailable: ")]
-    _atomic_write_text(out, "\n".join(["SD 卡不在，本週跳過", *sources]) + "\n")
+    _atomic_write_text(out, transcript_skip_notice(exc.stderr))
     return 0
   print(exc, file=sys.stderr)
   return exc.returncode

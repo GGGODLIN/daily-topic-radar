@@ -394,7 +394,7 @@ with tempfile.TemporaryDirectory() as td:
         check(f"M2 {phase} source loss publishes skip with zero exit", 0, run.returncode)
         report = out.read_text()
         check(f"M2 {phase} skip only message and source",
-              "SD 卡不在，本週跳過\nccsi: source unavailable: /Volumes/SD-Archive/claude-projects\n", report)
+              "SD 卡不在，本週跳過：/Volumes/SD-Archive/claude-projects\n", report)
         check(f"M2 {phase} source loss leaves JSONL intact", previous_data, data.read_bytes())
         print(f"M2 {phase} 報告實際內容\n{report}", end="")
         out.write_bytes(previous_report)

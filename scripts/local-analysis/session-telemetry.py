@@ -33,7 +33,7 @@ from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_tran
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
-from session_jsonl import transcripts_under_root
+from session_jsonl import transcript_skip_notice, transcripts_under_root
 
 DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 TRANSCRIPT_QUERY = {"vendors": ["cc"], "subagents": "include"}
@@ -1343,10 +1343,7 @@ def main():
         output = json.dumps(report, ensure_ascii=False, indent=2) if args.format == "json" else render_markdown(report)
         check_transcript_sources(**TRANSCRIPT_QUERY)
     except TranscriptSourcesUnavailable as exc:
-        print("SD 卡不在，本週跳過")
-        for line in exc.stderr.splitlines():
-            if line.startswith("ccsi: source unavailable: "):
-                print(line)
+        print(transcript_skip_notice(exc.stderr), end="")
         return 0
     except CcsiError as exc:
         print(exc, file=sys.stderr)

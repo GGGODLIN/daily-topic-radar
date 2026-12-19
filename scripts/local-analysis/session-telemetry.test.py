@@ -187,7 +187,7 @@ class SessionTelemetryTest(unittest.TestCase):
                 run = subprocess.run(["bash", str(WRAPPER_SH)], env=env, capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 text = report.read_text(encoding="utf-8")
-                self.assertEqual(text, "SD 卡不在，本週跳過\nccsi: source unavailable: /Volumes/SD-Archive/claude-projects\n")
+                self.assertEqual(text, "SD 卡不在，本週跳過：/Volumes/SD-Archive/claude-projects\n")
                 print(f"\nM1 {phase} 報告實際內容\n{text}", end="")
                 calls = [["ls", "--refresh", *query]]
                 if phase == "CHECK":
