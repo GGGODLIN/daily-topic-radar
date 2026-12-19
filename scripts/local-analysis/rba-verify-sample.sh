@@ -35,7 +35,7 @@ handle_ccsi_failure() {
   local status="$1" diagnostic
   diagnostic=$(cat "$TMP/ccsi.err")
   if [ "$status" -eq 3 ]; then
-    printf 'SD 卡不在，本週跳過 %s\n' "${diagnostic//$'\n'/ }"
+    jq -cn --arg reason "SD 卡不在，本週跳過 ${diagnostic//$'\n'/ }" '{eligible: 0, samples: [], skip_reason: $reason}'
     exit 0
   fi
   printf '%s\n' "$diagnostic" >&2

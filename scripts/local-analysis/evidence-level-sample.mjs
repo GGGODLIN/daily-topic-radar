@@ -1831,13 +1831,26 @@ const batchArtifactsValid = (reports, date, manifest) => {
   }
 }
 
-const reportUnavailableSources = (error, reports, date) => {
+const sampleSkipPacket = (duePacket) => {
+  const nonce = '0'.repeat(64)
+  // The sampler schema still requires ten batch descriptors when no samples were read.
+  const batches = Array.from({ length: PRIMARY_BATCH_COUNT }, (_, offset) => {
+    const index = offset + 1
+    return { index, range: batchRangeFor(index), path: '', audit_nonce: nonce }
+  })
+  return { ...duePacket, eligible: 0, sample_count: 0, audit_nonce: nonce, attempt_nonce: nonce, batches, challenge: nonce }
+}
+
+const reportUnavailableSources = (error, reports, date, duePacket = null) => {
   if (!(error instanceof TranscriptSourcesUnavailable)) throw error
   const report = reportPathFor(reports, date)
   const skipReason = `SD 卡不在，本週跳過${error.message ? ` ${error.message}` : ''}`
   ensurePrivateDirectory(reports)
   replaceFile(report, `${skipReason}\n`)
-  process.stdout.write(`${JSON.stringify({ date, report, skip_reason: skipReason })}\n`)
+  const packet = duePacket == null
+    ? packetFor(date, report, manifestPathFor(reports, date), null, null, [], false)
+    : sampleSkipPacket(duePacket)
+  process.stdout.write(`${JSON.stringify({ ...packet, skip_reason: skipReason })}\n`)
 }
 
 const main = async () => {
@@ -1878,7 +1891,7 @@ const main = async () => {
     const files = filterTranscriptRoot(listTranscriptPaths(since), root)
     manifest = (await loadOrCreateManifest(files, reports, date, since)).manifest
   } catch (error) {
-    reportUnavailableSources(error, reports, date)
+    reportUnavailableSources(error, reports, date, duePacket)
     return
   }
   const samplesTextPath = samplesTextPathFor(reports, date)

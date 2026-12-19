@@ -133,10 +133,12 @@ def run_sampler(sampler, projects, ledger, manifest, report_date):
     env=environment,
     timeout=120,
   )
-  notice = completed.stdout.rstrip("\n")
-  if notice.startswith(SKIP_PREFIX) and len(notice.splitlines()) == 1:
-    return notice
   packet = json.loads(completed.stdout)
+  if exact_keys(packet, {"eligible", "samples", "skip_reason"}):
+    notice = packet["skip_reason"]
+    require(isinstance(notice, str) and notice.startswith(SKIP_PREFIX) and not re.search(r"[\r\n]", notice),
+            "invalid sampler skip reason")
+    return notice
   require(exact_keys(packet, {"eligible", "samples"}), "invalid sampler packet")
   require(type(packet["eligible"]) is int and packet["eligible"] >= 0, "invalid sampler eligible")
   require(isinstance(packet["samples"], list), "invalid sampler samples")

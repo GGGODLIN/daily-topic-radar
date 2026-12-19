@@ -17,14 +17,10 @@ cat <<'EOF'
 
 ```bash
 sample_json="$(/Users/linhancheng/code/social-info/scripts/local-analysis/rba-verify-sample.sh)" || exit "$?"
-if [[ "$sample_json" == 'SD 卡不在，本週跳過'* ]]; then
-  printf '%s\n' "$sample_json"
-else
-  printf '%s\n' "$sample_json" | jq .
-fi
+printf '%s\n' "$sample_json" | jq .
 ```
 
-如果 helper 輸出「SD 卡不在，本週跳過」開頭的一行，停止抽驗，僅用 StructuredOutput 回傳 `skip_reason`，值為該行原文。禁止用空樣本或 `eligible=0` 代替這行。helper 非零時停止，回報原始錯誤。
+如果 helper 回傳 `skip_reason`，停止抽驗，用 StructuredOutput 原樣回傳 `eligible`、`samples`、`skip_reason`。helper 非零時停止，回報原始錯誤。
 
 helper 會找每個 session 在近 7 天內第一個真正 invoke `research-before-answer`、排除 ledger 已抽驗 UUID，以 session basename 排序，再取第一個／下中位／最後一個；不足 3 個全取。同日期 ledger 已有批次時固定回傳原批次，不抽第二批。`.eligible` 是去重後候選數，`.samples[]` 同時保留 UUID、選定 invoke timestamp 與完整 path。0 個時回傳空 samples。
 

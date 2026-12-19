@@ -14,6 +14,25 @@ const attempt = '2'.repeat(64)
 const challenge = '5'.repeat(64)
 const reauditNonce = '6'.repeat(64)
 const skipReason = 'SD 卡不在，本週跳過 ccsi: source unavailable: /Volumes/Test Archive'
+const skipNonce = '0'.repeat(64)
+const skipPackets = {
+  'evidence-level-sampler': {
+    date, due: true, last_success_date: null, days_since: null, eligible: 0, sample_count: 0,
+    audit_nonce: skipNonce, attempt_nonce: skipNonce, challenge: skipNonce,
+    batches: Array.from({ length: 10 }, (_, index) => ({
+      index: index + 1, range: { start: 2 * index + 1, end: 2 * index + 2 }, path: '', audit_nonce: skipNonce,
+    })),
+    skip_reason: skipReason,
+  },
+  'evidence-level-finalizer': {
+    date, ok: false, report_path: `${out}/${date}-evidence-level.md`,
+    manifest_path: `${out}/${date}-evidence-level-manifest.json`, eligible: null, sample_count: null,
+    tp_style_violation_count: null, audit_nonce: null, reaudit_sample_count: 0, reaudit_nonce: null,
+    top_violations: [], challenge: null, skip_reason: skipReason,
+  },
+  'rba-verify-primary': { eligible: 0, samples: [], skip_reason: skipReason },
+  'rba-verify-finalizer': { ok: true, report_path: `${out}/${date}-rba-verify.md`, skip_reason: skipReason },
+}
 
 const run = async ({ withPass = false, manyPass = false, batch2Empty = false, badPrimaryIndex = false, badReauditIndex = false, copiedMembers = false, topViolations, skipAt, rba = false } = {}) => {
   const calls = []
@@ -28,14 +47,14 @@ const run = async ({ withPass = false, manyPass = false, batch2Empty = false, ba
   const agent = async (prompt, options) => {
     calls.push({ prompt, options })
     const label = options.label
-    if (label === 'rba-verify-primary') return skipAt === 'primary' ? { skip_reason: skipReason } : {
+    if (label === 'rba-verify-primary') return skipAt === 'primary' ? skipPackets[label] : {
       eligible: 1, samples: [{ session: 'fixture', invoke: `${date}T12:00:00Z`, path: '/fixture/session.jsonl',
         topic: 'fixture', claims: [], R1: 'PASS', R2: 'PASS', R3: 'PASS', note: '' }],
     }
     if (label === 'rba-verify-verifier') return { missed_claims: [], false_greens: [] }
-    if (label === 'rba-verify-finalizer') return { ok: true, report_path: `${out}/${date}-rba-verify.md`, skip_reason: skipReason }
+    if (label === 'rba-verify-finalizer') return skipPackets[label]
     if (label === 'evidence-level-sampler' && skipAt === 'sample' || label === 'evidence-level-finalizer' && skipAt === 'finalize') {
-      return { date, report: `${out}/${date}-evidence-level.md`, skip_reason: skipReason }
+      return skipPackets[label]
     }
     if (label === 'evidence-level-due') return { date, due: true, last_success_date: null, days_since: null }
     if (label === 'evidence-level-sampler') return {
@@ -193,4 +212,26 @@ test('workflow accepts the RBA finalizer skip and omits the sample count', async
   assert.equal(result.channels.find(({ key }) => key === 'rba-verify')?.summary, skipReason)
   assert.equal(result.failed.includes('rba-verify'), false)
   assert.equal(calls.at(-1).options.schema.properties.skip_reason.type, 'string')
+})
+
+
+test('agent schemas keep flat required fields and accept all skip packet fields', async () => {
+  const evidence = await run({ withPass: true })
+  const rba = await run({ rba: true, skipAt: 'finalize' })
+  const schemas = new Map([...evidence.calls, ...rba.calls].map(({ options }) => [options.label, options.schema]))
+  for (const [label, schema] of schemas) {
+    if (!schema) continue
+    for (const keyword of ['anyOf', 'oneOf', 'allOf']) {
+      assert.equal(Object.hasOwn(schema, keyword), false, `${label} must have a flat schema`)
+    }
+  }
+  for (const [label, packet] of Object.entries(skipPackets)) {
+    const schema = schemas.get(label)
+    assert.deepEqual([...schema.required].sort(), Object.keys(packet).filter((key) => key !== 'skip_reason').sort(), label)
+    assert.equal(schema.properties.skip_reason.type, 'string', label)
+    assert.ok(Object.keys(packet).every((key) => Object.hasOwn(schema.properties, key)), label)
+  }
+  const batchSchema = schemas.get('evidence-level-sampler').properties.batches
+  assert.equal(skipPackets['evidence-level-sampler'].batches.length, batchSchema.minItems)
+  assert.equal(skipPackets['evidence-level-sampler'].batches.length, batchSchema.maxItems)
 })

@@ -186,7 +186,10 @@ class Channels(unittest.TestCase):
 
     def assert_skip(self, item, result):
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.report(item).read_text() if self.report(item) else result.stdout, SKIP)
+        if item == 'M10':
+            self.assertEqual(json.loads(result.stdout), {'eligible': 0, 'samples': [], 'skip_reason': SKIP.strip()})
+        else:
+            self.assertEqual(self.report(item).read_text() if self.report(item) else result.stdout, SKIP)
         self.assertEqual(self.checkpoint.read_text(), '2020-01-02 03:04:05\n')
         self.assertNotIn('fixture', self.ledger.read_text())
         self.assertEqual(self.previous.read_text(), 'previous report\n')
@@ -194,6 +197,15 @@ class Channels(unittest.TestCase):
         if len(self.recorded()) == 1:
             self.assertFalse(self.prompt.exists(), 'recap must not launch its model after initial exit 3')
         if item == 'M8':
+            packet = json.loads(result.stdout)
+            batches = packet.pop('batches', [])
+            self.assertEqual(packet, {'date': DATE, 'due': True, 'last_success_date': None, 'days_since': None,
+                                     'eligible': 0, 'sample_count': 0, 'audit_nonce': '0' * 64,
+                                     'attempt_nonce': '0' * 64, 'challenge': '0' * 64, 'skip_reason': SKIP.strip()})
+            self.assertEqual(batches, [
+                {'index': i, 'range': {'start': i * 2 - 1, 'end': i * 2}, 'path': '', 'audit_nonce': '0' * 64}
+                for i in range(1, 11)
+            ])
             self.assertEqual(sorted(p.name for p in self.out.glob(f'{DATE}-evidence-level*')), [f'{DATE}-evidence-level.md'])
         print(f'{item} skip body={SKIP.strip()!r}, checkpoint={self.checkpoint.read_text().strip()!r}', flush=True)
 
@@ -378,6 +390,13 @@ def evidence_publication_test(self):
     self.assertEqual(skipped.returncode, 0, skipped.stderr)
     self.assertEqual(self.recorded(), [self.args('M8', refresh=False)])
     self.assertEqual(self.report('M8').read_text(), SKIP)
+    self.assertEqual(json.loads(skipped.stdout), {
+        'date': DATE, 'ok': False, 'report_path': str(self.report('M8')),
+        'manifest_path': str(self.out / f'{DATE}-evidence-level-manifest.json'), 'eligible': None,
+        'sample_count': None, 'tp_style_violation_count': None, 'audit_nonce': None,
+        'reaudit_sample_count': 0, 'reaudit_nonce': None, 'top_violations': [], 'challenge': None,
+        'skip_reason': SKIP.strip(),
+    })
     self.assertFalse((self.out / f'{DATE}-evidence-level.verified.json').exists())
     self.assertFalse((self.out / f'{DATE}-evidence-level.publish.json').exists())
     recovered = self.invoke('M8', mode='finalize', extra_args=args)
