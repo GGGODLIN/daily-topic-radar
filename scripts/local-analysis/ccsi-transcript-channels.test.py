@@ -34,7 +34,13 @@ if code:
     print((os.environ['PYTHON_MISSING'] if python_check else os.environ['MISSING']) if code == 3 else 'fixture: index unavailable', file=sys.stderr)
 if refresh:
     # Even a faulty producer that emitted a partial list must not advance state on failure.
-    print(os.environ['TRANSCRIPTS'], end='')
+    vendors = {argv[i + 1] for i, arg in enumerate(argv) if arg == '--vendor'}
+    if 'VENDOR_PATHS' in os.environ:
+        for vendor, name in json.loads(os.environ['VENDOR_PATHS']):
+            if vendor in vendors:
+                print(name)
+    else:
+        print(os.environ['TRANSCRIPTS'], end='')
 raise SystemExit(code)
 '''
 
@@ -104,7 +110,7 @@ class Channels(unittest.TestCase):
         path.write_text(content)
         path.chmod(0o700)
 
-    def invoke(self, item, refresh=0, check=0, mode='sample', python_skip=False, extra_args=(), root_alias=None, python_check=0):
+    def invoke(self, item, refresh=0, check=0, mode='sample', python_skip=False, extra_args=(), root_alias=None, python_check=0, vendor_paths=None):
         if python_skip:
             (self.scripts / 'recap-user-batches.py').write_text(
                 'import sys\nfrom pathlib import Path\n'
@@ -128,6 +134,8 @@ class Channels(unittest.TestCase):
                    RECAP_WINDOW_END='2026-08-14T12:00:00Z', RECAP_CLAUDE_BIN=str(self.bin / 'claude'),
                    RECAP_LOG_DIR=str(self.base / 'logs'), PROMPT_CAPTURE=str(self.prompt),
                    RBA_LEDGER=str(self.rba_ledger), RBA_DATE=DATE)
+        if vendor_paths is not None:
+            env['VENDOR_PATHS'] = json.dumps([(vendor, str(path)) for vendor, path in vendor_paths])
         cmd = ['bash', str(path)]
         if root_alias is not None:
             env['RBA_PROJECTS_DIR'] = str(root_alias)
@@ -144,7 +152,10 @@ class Channels(unittest.TestCase):
 
     def args(self, item, refresh=True):
         args = ['ls', '--refresh', '--strict'] if refresh else ['ls', '--strict']
-        args += ['--vendor', 'cc', '--subagents', 'include' if item == 'M7' else 'exclude']
+        args += ['--vendor', 'cc']
+        if item == 'M7':
+            args += ['--vendor', 'codex']
+        args += ['--subagents', 'include' if item == 'M7' else 'exclude']
         cutoffs = {'M6': '2020-01-02T03:04:05+0000', 'M8': '2026-08-08T00:00:00.000Z',
                    'M9': WINDOW_START, 'M10': '2026-08-08T00:00:00.000Z'}
         if item == 'M7':
@@ -241,6 +252,46 @@ class Channels(unittest.TestCase):
 for item in SCRIPTS:
     globals()[item] = type(item, (Channels,), {'item': item})
 del Channels, item
+
+
+def distill_errors_codex_test(self):
+    def rollout(path, label):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'type': 'event_msg', 'timestamp': '2026-08-14T02:00:00Z', 'payload': {
+            'type': 'exec_command_end', 'stderr': label, 'command': ['fixture'], 'aggregated_output': 'x' * 1024,
+        }}) + '\n')
+        return path
+
+    shutil.copyfile(Path.home() / '.claude/scripts/extract-errors.py',
+                    self.home / '.claude/scripts/extract-errors.py')
+    mirror = self.home / '.claude/projects/codex/2026/08/14'
+    copy = rollout(mirror / 'rollout-copy.jsonl', 'stale mirror error')
+    native = rollout(self.home / '.codex/sessions/2026/08/14' / copy.name, 'native error')
+    unique = rollout(mirror / 'rollout-old.jsonl', 'mirror-only error')
+    cc = self.archived
+    with cc.open('a') as stream:
+        print(json.dumps({'type': 'user', 'timestamp': '2026-08-14T02:00:00Z', 'message': {'content': [
+            {'type': 'tool_result', 'is_error': True, 'content': 'Claude error'},
+        ]}}), file=stream)
+    inputs = [('cc', cc), ('codex', copy), ('codex', native), ('codex', unique)]
+    for paths in (inputs, inputs[::-1]):
+        result = self.invoke('M7', vendor_paths=paths)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sessions with errors: 3, total errors: 3', result.stdout)
+        digest = self.digest.read_text()
+        for path, label in ((cc, 'Claude error'), (native, 'native error'), (unique, 'mirror-only error')):
+            self.assertEqual(digest.count(f'=== session: {path} (errors: 1)'), 1, digest)
+            self.assertIn(label, digest)
+        self.assertNotIn('stale mirror error', digest)
+
+    native.unlink()
+    result = self.invoke('M7', vendor_paths=inputs)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('sessions with errors: 3, total errors: 3', result.stdout)
+    self.assertIn('stale mirror error', self.digest.read_text())
+
+
+M7.test_codex_mirror_recovers_errors_without_double_counting = distill_errors_codex_test
 
 
 def python_skip_test(self):

@@ -1,5 +1,5 @@
 #!/bin/bash
-# distill-errors.sh — distill-weekly C 線的確定性前濾：把近 7 天 CC session jsonl
+# distill-errors.sh — distill-weekly C 線的確定性前濾：把近 7 天 Claude Code 與 Codex session jsonl
 # 的失敗工具呼叫機械抽成一份 digest，LLM 只讀 digest 不翻 raw jsonl。
 # 抽取引擎 = ~/.claude/scripts/extract-errors.py（vendored 自 EveryInc/compound-engineering，2026-07-11 抽件）
 set -uo pipefail
@@ -25,7 +25,8 @@ handle_ccsi_failure() {
   exit "$status"
 }
 
-paths=$(ccsi ls --refresh --strict --vendor cc --subagents include --since "$SINCE" 2>"$CCSI_ERR") || handle_ccsi_failure "$?"
+paths=$("${CCSI_BIN:-ccsi}" ls --refresh --strict --vendor cc --vendor codex --subagents include --since "$SINCE" 2>"$CCSI_ERR") || handle_ccsi_failure "$?"
+paths=$(python3 -IB "$(dirname "${BASH_SOURCE[0]}")/session_jsonl.py" <<< "$paths") || exit "$?"
 mkdir -p "$OUT_DIR" || exit "$?"
 STAGED=$(mktemp "$OUT.XXXXXX") || exit "$?"
 
@@ -49,7 +50,7 @@ while IFS= read -r f; do
   } >> "$STAGED" || exit "$?"
 done <<< "$paths"
 
-ccsi ls --strict --vendor cc --subagents include --since "$SINCE" >/dev/null 2>"$CCSI_ERR" || handle_ccsi_failure "$?"
+"${CCSI_BIN:-ccsi}" ls --strict --vendor cc --vendor codex --subagents include --since "$SINCE" >/dev/null 2>"$CCSI_ERR" || handle_ccsi_failure "$?"
 mv "$STAGED" "$OUT" || exit "$?"
 
 echo "digest → $OUT (sessions with errors: $total_sessions, total errors: $total_errors)"

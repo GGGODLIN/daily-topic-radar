@@ -369,12 +369,12 @@ with tempfile.TemporaryDirectory() as td:
     check("M2 success overwrites old Markdown (negative assertion control)", True, out.read_bytes() != previous_report)
     check("M2 success overwrites old JSONL (negative assertion control)", True, data.read_bytes() != previous_data)
     calls = list(map(json.loads, log.read_text().splitlines())) if log.exists() else []
-    check("M2 single list then check, cc, no subagents", True,
-          len(calls) == 2 and calls[0][:6] == ["ls", "--refresh", "--strict", "--vendor", "cc", "--since"]
+    check("M2 single list then check, cc and codex, no subagents", True,
+          len(calls) == 2 and calls[0][:8] == ["ls", "--refresh", "--strict", "--vendor", "cc", "--vendor", "codex", "--since"]
           and calls[0][-2:] == ["--subagents", "exclude"] and calls[1] == calls[0][:1] + calls[0][2:])
     if calls:
         want_since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=180)
-        since = dt.datetime.fromisoformat(calls[0][6])
+        since = dt.datetime.fromisoformat(calls[0][calls[0].index("--since") + 1])
         check("M2 default start remains 180 days back", True, abs((since - want_since).total_seconds()) < 30)
 
     for phase in ("LIST", "CHECK"):
@@ -392,6 +392,27 @@ with tempfile.TemporaryDirectory() as td:
         check(f"M2 {phase} other failure exits nonzero", 7, run.returncode)
         check(f"M2 {phase} other failure leaves Markdown intact", previous_report, out.read_bytes())
         check(f"M2 {phase} other failure leaves JSONL intact", previous_data, data.read_bytes())
+
+with tempfile.TemporaryDirectory() as td:
+    home = Path(td)
+    mirror = home / ".claude/projects/codex/2026/12/19"
+    native = home / ".codex/sessions/2026/12/19"
+    cc = home / ".claude/projects/project/session.jsonl"
+    for directory in (mirror, native, cc.parent):
+        directory.mkdir(parents=True)
+    recent_ts = dt.datetime.now(dt.timezone.utc).isoformat()
+    mkfile(cc, [use("cc-tool", "Bash", recent_ts), result("cc-tool", True, recent_ts)])
+    for path in (mirror / "rollout-copy.jsonl", native / "rollout-copy.jsonl", mirror / "rollout-old.jsonl"):
+        mkfile(path, [{"type": "session_meta", "timestamp": recent_ts, "payload": {"id": path.stem}}])
+    inputs = [("cc", str(cc)), ("codex", str(mirror / "rollout-copy.jsonl")),
+              ("codex", str(native / "rollout-copy.jsonl")), ("codex", str(mirror / "rollout-old.jsonl"))]
+    run = subprocess.run([sys.executable, "-B", str(SCRIPT_PY), "--dry-run"], capture_output=True, text=True,
+                         env=dict(os.environ, HOME=str(home), CCSI_BIN=str(FAKE_CCSI),
+                                  CCSI_FIXTURE_VENDOR_PATHS=json.dumps(inputs)))
+    check("M2 dual-vendor dry run succeeds", 0, run.returncode)
+    # Native Codex rows contribute to the Scanned diagnostic, not Claude-shaped tool pairs.
+    check("M2 counts one duplicate rollout, one mirror-only rollout, and one Claude tool pair",
+          "DRY-RUN scanned=3 pairs=1 groups=1", run.stdout.split(" elapsed=")[0])
 
 print(f"\n---- {PASS} passed, {FAIL} failed ----")
 sys.exit(1 if FAIL else 0)

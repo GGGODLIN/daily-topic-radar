@@ -51,7 +51,7 @@ from pathlib import Path
 if sys.flags.safe_path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from session_jsonl import parse_iso_utc as _parse_ts_dt
+from session_jsonl import dedupe_codex_rollouts, parse_iso_utc as _parse_ts_dt
 
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts
@@ -482,14 +482,14 @@ def main():
     days = args.days if args.days is not None else 180
     cutoff = started - days * 86400
     since = dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat()
-    query = {"vendors": ["cc"], "since": since, "subagents": "exclude"}
+    query = {"vendors": ["cc", "codex"], "since": since, "subagents": "exclude"}
 
     try:
         files = list_transcripts(**query)
         if root is not None:
             roots = {root.absolute(), root.resolve()}
             files = [path for path in files if any(Path(path).is_relative_to(root) for root in roots)]
-        files.sort(key=lambda path: path.split(os.sep))
+        files = sorted(dedupe_codex_rollouts(files), key=lambda path: path.split(os.sep))
         agg = defaultdict(lambda: [0, 0])
         added = 0
         for wk, tool, err in _unique_pairs(_scan_parallel(files, cutoff), set()):

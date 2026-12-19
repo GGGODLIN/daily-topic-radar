@@ -2,8 +2,34 @@
 
 import datetime as dt
 import os
+import sys
 from functools import cache
 from pathlib import Path
+
+
+def dedupe_codex_rollouts(paths):
+    """Keep one path per Codex rollout basename; leave Claude paths untouched."""
+    mirror = Path.home() / ".claude/projects/codex"
+    mirror_roots = (mirror, mirror.resolve())
+
+    def priority(path):
+        # The original can have events not yet copied by rsync. A vanished original cannot win.
+        return path.is_file(), not any(path.is_relative_to(root) for root in mirror_roots)
+
+    result = []
+    positions = {}
+    for path in paths:
+        candidate = Path(path)
+        name = candidate.name
+        if name.startswith("rollout-") and name.endswith(".jsonl"):
+            if name in positions:
+                position = positions[name]
+                if priority(candidate) > priority(Path(result[position])):
+                    result[position] = path
+                continue
+            positions[name] = len(result)
+        result.append(path)
+    return result
 
 
 def transcript_relative_paths(paths, root):
@@ -114,3 +140,8 @@ def discover_session_jsonl_files(root, cutoff=None, *, check_dir_first):
             continue
     found.sort(key=lambda p: p.split(os.sep))
     return found
+
+
+if __name__ == "__main__":
+    paths = os.fsdecode(sys.stdin.buffer.read()).split("\n")
+    sys.stdout.buffer.writelines(os.fsencode(path) + b"\n" for path in dedupe_codex_rollouts(filter(None, paths)))

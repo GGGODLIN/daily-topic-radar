@@ -24,7 +24,12 @@ elif rc:
 if rc:
     sys.exit(rc)
 
-if "CCSI_FIXTURE_PATHS" in os.environ:
+if "CCSI_FIXTURE_VENDOR_PATHS" in os.environ:
+    vendors = {args[i + 1] for i, arg in enumerate(args) if arg == "--vendor"}
+    for vendor, path in json.loads(os.environ["CCSI_FIXTURE_VENDOR_PATHS"]):
+        if not vendors or vendor in vendors:
+            print(path)
+elif "CCSI_FIXTURE_PATHS" in os.environ:
     print(os.environ["CCSI_FIXTURE_PATHS"], end="\n")
 else:
     root = Path(os.environ["CCSI_FIXTURE_ROOT"])
