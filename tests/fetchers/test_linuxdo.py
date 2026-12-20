@@ -777,6 +777,7 @@ async def test_429_does_not_trigger_fallback(monkeypatch, tmp_path):
 
 def test_firecrawl_fallback_sends_max_age_zero(monkeypatch):
     import json
+
     from social_info.fetchers import linuxdo as linuxdo_mod
 
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
