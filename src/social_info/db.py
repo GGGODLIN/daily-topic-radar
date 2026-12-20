@@ -338,6 +338,19 @@ class Database:
             )
         return issues
 
+    def last_nonempty_ok_at(self, sources: list[str]) -> dict[str, str]:
+        """Latest started_at per source among successful runs that fetched at least one item."""
+        if not sources:
+            return {}
+        placeholders = ",".join("?" * len(sources))
+        cur = self.conn.execute(
+            "SELECT source, MAX(started_at) AS last_at FROM fetch_runs "
+            f"WHERE status = 'ok' AND items_fetched > 0 AND source IN ({placeholders}) "
+            "GROUP BY source",
+            sources,
+        )
+        return {row["source"]: row["last_at"] for row in cur.fetchall()}
+
     def recent_fetch_runs(self, days: int = 7) -> list[dict[str, Any]]:
         since = (utcnow() - timedelta(days=days)).isoformat()
         cur = self.conn.execute(

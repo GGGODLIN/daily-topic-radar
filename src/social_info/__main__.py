@@ -241,7 +241,10 @@ async def _main() -> int:
 
         enabled_ids = {s.id for s in config.enabled_sources()}
         issues = [i for i in db.current_known_issues() if i["source"] in enabled_ids]
-        issues_path = known_issues.write(issues, Path("."), now_tw)
+        empty_ids = [s.source_id for s in empty if s.source_id in enabled_ids]
+        last_data = db.last_nonempty_ok_at(empty_ids)
+        empty_entries = [{"source": sid, "last_data_at": last_data.get(sid)} for sid in empty_ids]
+        issues_path = known_issues.write(issues, Path("."), now_tw, empty_entries)
         db.compact()
 
         print(

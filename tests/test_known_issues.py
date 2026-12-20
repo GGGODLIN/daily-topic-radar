@@ -92,3 +92,42 @@ def test_twitter_poteto_uses_twitter_hint() -> None:
     assert "ScrapeBadger" in out
 
 
+
+
+def test_recently_empty_source_gets_own_section_and_suppresses_all_ok() -> None:
+    out = render([], NOW, empty=[{"source": "reddit_localllama", "last_data_at": "2026-05-07T20:00:00"}])
+    assert "## 🫥 Empty — HTTP 成功但解析 0 筆 (1)" in out
+    assert "✅ 所有 source 上次 fetch 都成功" not in out
+    [line] = [ln for ln in out.splitlines() if ln.startswith("- **reddit_localllama**")]
+    assert "最後有資料：2026-05-08 04:00 CST" in line
+    assert "7 天內還有資料" in line
+    assert "arctic-shift" in out
+
+
+def test_long_empty_and_never_had_data_sources_are_marked_and_sorted_after_recent() -> None:
+    out = render(
+        [],
+        NOW,
+        empty=[
+            {"source": "twitter_matt", "last_data_at": "2026-04-01T20:00:00"},
+            {"source": "brand_new_feed", "last_data_at": None},
+            {"source": "reddit_openai", "last_data_at": "2026-05-07T20:00:00"},
+        ],
+    )
+    bullets = [ln for ln in out.splitlines() if ln.startswith("- **")]
+    assert [b.split("**")[1] for b in bullets] == ["reddit_openai", "twitter_matt", "brand_new_feed"]
+    assert "超過 7 天" in bullets[1]
+    assert "（無紀錄）" in bullets[2] and "超過 7 天" in bullets[2]
+
+
+def test_empty_section_follows_failure_sections() -> None:
+    out = render(
+        [_issue("twitter_tier1", "persistent_error")],
+        NOW,
+        empty=[{"source": "reddit_claudeai", "last_data_at": "2026-05-07T20:00:00"}],
+    )
+    assert out.index("🛠 Persistent error") < out.index("🫥 Empty")
+
+
+def test_no_empty_sources_keeps_all_ok_line() -> None:
+    assert "✅ 所有 source 上次 fetch 都成功" in render([], NOW, empty=[])

@@ -340,3 +340,16 @@ def test_items_schema_creates_fetched_at_index(db):
     indexes = {row["name"] for row in db.conn.execute("PRAGMA index_list(items)")}
     assert "idx_items_fetched_at" in indexes
 
+
+
+def test_last_nonempty_ok_at_ignores_empty_and_failed_runs(db):
+    now = utcnow()
+    db.log_fetch_run("reddit_a", now - timedelta(days=2), now - timedelta(days=2), "ok", 12, "")
+    db.log_fetch_run("reddit_a", now - timedelta(days=1), now - timedelta(days=1), "failed", 9, "err")
+    db.log_fetch_run("reddit_a", now, now, "ok", 0, "")
+    db.log_fetch_run("never_had_data", now, now, "ok", 0, "")
+
+    last = db.last_nonempty_ok_at(["reddit_a", "never_had_data", "unknown"])
+
+    assert last == {"reddit_a": (now - timedelta(days=2)).isoformat()}
+    assert db.last_nonempty_ok_at([]) == {}
