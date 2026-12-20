@@ -31,6 +31,13 @@ _MAX_TOTAL_CHARGE_USD = 0.01
 
 # 避免 6 個 twitter_* source 同毫秒並發打爆 Apify concurrent-runs 上限（402）。
 MAX_CONCURRENT_REQUESTS = 2
+
+# 客戶端逾時不會中止 Apify 上的 run。ScrapeBadger 沒有可用 X session 時，actor 內部重試
+# 可拖約 20 分鐘，被放棄的 run 會留在 Apify 佔同時執行名額，累積到上限就連鎖觸發 402。
+# run timeout 必須比客戶端早到期，讓 Apify 自己中止 run，並回 400 run-failed（TIMED-OUT）。
+RUN_TIMEOUT_SECS = 165
+CLIENT_TIMEOUT_SECS = 180.0
+
 CONSECUTIVE_400_TRIP_THRESHOLD = 3
 _SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 _STOP_STATUS_CODES = frozenset({401, 402, 403})
@@ -228,7 +235,7 @@ async def _post(
     async with _get_semaphore():
         if breaker.tripped:
             raise _CircuitBreakerOpen("HTTP 400 circuit breaker")
-        resp = await http.post(url, params=params, json=payload, timeout=180.0)
+        resp = await http.post(url, params=params, json=payload, timeout=CLIENT_TIMEOUT_SECS)
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):
@@ -241,6 +248,7 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     # relay 模式 params 是 None（token 不進 URL）；cap 仍要帶上。
     query = dict(params or {})
     query["maxTotalChargeUsd"] = _MAX_TOTAL_CHARGE_USD
+    query["timeout"] = RUN_TIMEOUT_SECS
 
     handles = source.params.get("handles", [])
     per_handle_limit = source.params.get("per_handle_limit", 10)

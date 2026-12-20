@@ -11,8 +11,10 @@ from social_info.db import Database
 from social_info.fetchers.twitter import (
     MAX_CONCURRENT_REQUESTS,
     TwitterFetchError,
-    _to_items as twitter_to_items,
     fetch,
+)
+from social_info.fetchers.twitter import (
+    _to_items as twitter_to_items,
 )
 from social_info.pipeline import run_pipeline
 
@@ -334,6 +336,7 @@ async def test_fetch_twitter_partial_timeout_kept_in_pipeline_without_retry(tmp_
 async def test_fetch_twitter_global_concurrency_is_capped(monkeypatch):
     """多支 twitter source 同時執行時，全域併發請求數不得超過 MAX_CONCURRENT_REQUESTS。"""
     import asyncio
+
     from social_info.fetchers import twitter as twitter_mod
 
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
@@ -409,6 +412,27 @@ async def test_fetch_twitter_relay_mode_omits_token(httpx_mock, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relay", [None, "http://127.0.0.1:8317"])
+async def test_fetch_twitter_run_timeout_fires_before_client_gives_up(httpx_mock, monkeypatch, relay):
+    """Apify 只有在 run 自己的 timeout 到期才中止 run；客戶端先放棄的話 run 會留在 Apify 佔同時執行名額。"""
+    if relay:
+        monkeypatch.setenv("APIFY_RELAY_URL", relay)
+        monkeypatch.delenv("APIFY_TOKEN_TWITTER", raising=False)
+    else:
+        monkeypatch.delenv("APIFY_RELAY_URL", raising=False)
+        monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(json=json.loads(FIXTURE.read_text()))
+
+    async with httpx.AsyncClient() as client:
+        await fetch(_cfg(["sama"], per_handle_limit=10), client)
+
+    req = httpx_mock.get_requests()[0]
+    run_timeout = int(req.url.params["timeout"])
+    client_read_timeout = req.extensions["timeout"]["read"]
+    assert 0 < run_timeout < client_read_timeout
+
+
+@pytest.mark.asyncio
 async def test_fetch_twitter_scrapebadger_empty_sentinel_returns_empty(httpx_mock, monkeypatch):
     """ScrapeBadger 查無推文會回 status=empty/reason=no_results，應視為合法空集不報錯；未知非空列仍應報錯。"""
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
@@ -478,6 +502,7 @@ async def test_fetch_twitter_consecutive_400_trips_circuit_breaker(httpx_mock, m
 async def test_fetch_twitter_circuit_breaker_stops_sibling_sources_on_same_loop(monkeypatch):
     """同一個 event loop 內多支 twitter source 並行時，連續 400 熔斷應阻止後續 source 繼續轟炸。"""
     import asyncio
+
     from social_info.fetchers import twitter as twitter_mod
 
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
