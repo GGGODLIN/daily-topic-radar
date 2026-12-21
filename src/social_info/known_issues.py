@@ -21,10 +21,12 @@ from typing import Any
 TAIPEI = timezone(timedelta(hours=8))
 
 _REDDIT_HINT = (
-    "fetcher 抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、"
-    "官方公開 API 亦已關申請）。若回 422（ArcticShiftOverloadError，fetcher 已同頁退避重試最多 2 次仍過載；後面頁失敗時保留前面頁已抓到的項目）"
-    "或 429/5xx，多半是 Arctic Shift 上游限流、過載或維護，稍後跑 "
-    "`uv run python -m social_info --retry-failures` 補抓；若持續不可用需改評估 Apify 備援或停用來源。"
+    "fetcher 先抓 arctic-shift.photon-reddit.com/api/posts/search（Reddit 已於 2026-11-13 永久終止原生 RSS、"
+    "官方公開 API 亦已關申請）；Arctic Shift 回 0 則或第一頁前就失敗時，改跑一次付費的 Apify "
+    "automation-lab~reddit-scraper 補抓（每版約 US$0.015）。若回 422（ArcticShiftOverloadError，fetcher 已同頁退避重試最多 2 次仍過載；"
+    "後面頁失敗時保留前面頁已抓到的項目，不叫 Apify）或 429/5xx，多半是 Arctic Shift 上游限流、過載或維護，稍後跑 "
+    "`uv run python -m social_info --retry-failures` 補抓。RedditFallbackError = Arctic Shift 與 Apify 都失敗，"
+    "先查 relay `/status` 額度與 actor 狀態，不要盲目重跑整包（每次重跑都會再付一次 Apify）。"
 )
 
 _TWITTER_HINT = (

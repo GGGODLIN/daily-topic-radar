@@ -1,13 +1,19 @@
+import json
 import re
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 import pytest
 
 from social_info.config import SourceConfig
 from social_info.fetchers import reddit
-from social_info.fetchers.reddit import ArcticShiftOverloadError, fetch
+from social_info.fetchers.reddit import ArcticShiftOverloadError, RedditFallbackError, fetch
 from social_info.pipeline import classify_error
+
+APIFY_FIXTURE = Path("tests/fixtures/apify_reddit_posts.json")
+APIFY_PATH = "/v2/acts/automation-lab~reddit-scraper/run-sync-get-dataset-items"
+RELAY = "http://127.0.0.1:8788"
 
 
 @pytest.fixture(autouse=True)
@@ -17,6 +23,21 @@ def _no_throttle(monkeypatch):
     monkeypatch.setattr(reddit, "THROTTLED_RETRY_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(reddit, "_last_request_finished_at", None)
     monkeypatch.setattr(reddit, "_first_request_started_at", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_apify(monkeypatch):
+    """預設沒有 Apify 設定，備援不會啟動；要測備援的 test 自己呼叫 _enable_apify。"""
+    monkeypatch.delenv("APIFY_RELAY_URL", raising=False)
+    monkeypatch.delenv("APIFY_TOKEN_TWITTER", raising=False)
+
+
+def _enable_apify(monkeypatch):
+    monkeypatch.setenv("APIFY_RELAY_URL", RELAY)
+
+
+def _add_apify(httpx_mock, **kwargs):
+    httpx_mock.add_response(url=re.compile(re.escape(RELAY) + r"/v2/acts/.*"), **kwargs)
 
 
 def _cfg(limit: int = 10, **extra) -> SourceConfig:
@@ -138,7 +159,8 @@ async def test_fetch_reddit_parses_arctic_shift_ranks_and_filters_removed(httpx_
     assert self_post.source == "reddit"
     assert self_post.source_handle == "r/LocalLLaMA"
     assert self_post.source_tier == 1
-    assert self_post.url == "https://www.reddit.com/r/LocalLLaMA/comments/aaa/qwen36_q6_is_finally_usable/"
+    # 只用貼文 ID 組網址：Apify 備援回的 slug 截斷位置不同，帶 slug 會讓跨天去重失效。
+    assert self_post.url == "https://www.reddit.com/r/LocalLLaMA/comments/aaa/"
     assert self_post.author == "alice_dev"
     assert self_post.language == "en"
     assert self_post.posted_at == datetime(2026, 8, 10, 13, 0, 29)
@@ -325,3 +347,127 @@ async def test_422_on_later_page_keeps_items_from_earlier_pages(httpx_mock, monk
 
     assert [item.title for item in exc.value.kept] == ["Page 1 post 99", "Page 1 post 98"]
     assert "before" in httpx_mock.get_requests()[-1].url.params
+
+
+@pytest.mark.asyncio
+async def test_empty_arctic_shift_falls_back_to_apify(httpx_mock, monkeypatch):
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, json={"data": []})
+    _add_apify(httpx_mock, json=json.loads(APIFY_FIXTURE.read_text()))
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(limit=10), client)
+
+    arctic, apify = httpx_mock.get_requests()
+    assert "arctic-shift" in str(arctic.url)
+    assert apify.url.path == APIFY_PATH
+    assert "token" not in apify.url.params
+    assert float(apify.url.params["maxTotalChargeUsd"]) <= 0.05
+    assert 0 < int(apify.url.params["timeout"]) < apify.extensions["timeout"]["read"]
+    payload = json.loads(apify.content)
+    assert payload == {
+        "urls": ["https://www.reddit.com/r/LocalLLaMA/"],
+        "sort": "top",
+        "timeFilter": "day",
+        "maxPostsPerSource": 10,
+        "includeComments": False,
+    }
+
+    # comment 列與 [removed] 貼文丟掉，其餘照分數排序
+    assert [it.metadata["id"] for it in items] == ["1yp6p2z", "1ypebvq", "1ypiq8v"]
+    link_post, self_post, image_post = items
+    assert link_post.url == "https://www.reddit.com/r/LocalLLaMA/comments/1yp6p2z/"
+    assert link_post.engagement == {"score": 3107, "comments": 571}
+    assert link_post.author == "citrusalex"
+    assert link_post.posted_at == datetime(2026, 12, 20, 5, 0, 52)
+    assert link_post.excerpt == (
+        "src [https://x.com/coldniko/status/2134318279757865235]"
+        "(https://x.com/coldniko/status/2134318279757865235)"
+    )
+    assert self_post.excerpt == (
+        "Following this post from Niko, Strata's developer, I wanted to share my experience."
+    )
+    assert image_post.excerpt == ""
+    assert all(it.source == "reddit" and it.source_handle == "r/LocalLLaMA" for it in items)
+
+
+@pytest.mark.asyncio
+async def test_arctic_shift_error_falls_back_to_apify(httpx_mock, monkeypatch):
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, status_code=429, text="", is_reusable=True)
+    _add_apify(httpx_mock, json=json.loads(APIFY_FIXTURE.read_text()))
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(limit=2), client)
+
+    assert [it.metadata["id"] for it in items] == ["1yp6p2z", "1ypebvq"]
+    assert json.loads(httpx_mock.get_requests()[-1].content)["maxPostsPerSource"] == 2
+
+
+@pytest.mark.asyncio
+async def test_both_paths_failing_reports_both_and_is_not_retried(httpx_mock, monkeypatch):
+    """兩條都失敗時不交給 pipeline 重試：重試會再跑一次付費的 Apify run。"""
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, status_code=429, text="", is_reusable=True)
+    _add_apify(httpx_mock, status_code=502, json={"error": "bad gateway"})
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(RedditFallbackError) as exc:
+            await fetch(_cfg(), client)
+
+    message = str(exc.value)
+    assert "Arctic Shift" in message and "429" in message
+    assert "Apify" in message and "502" in message
+    assert classify_error(exc.value) == "persistent_error"
+
+
+@pytest.mark.asyncio
+async def test_empty_arctic_shift_and_empty_apify_returns_empty(httpx_mock, monkeypatch):
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, json={"data": []})
+    _add_apify(httpx_mock, json=[])
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(), client)
+
+    assert items == []
+    assert len(httpx_mock.get_requests()) == 2
+
+
+@pytest.mark.asyncio
+async def test_partial_overload_keeps_arctic_items_without_apify(httpx_mock, monkeypatch):
+    """前面頁已抓到貼文就走原本的部分失敗路徑，不花錢叫 Apify。"""
+    _enable_apify(monkeypatch)
+    now_ts = int(datetime(2026, 12, 13, 4, 0, 0).timestamp())
+    monkeypatch.setattr(reddit, "utcnow", lambda: datetime(2026, 12, 13, 4, 0, 0))
+    page1 = [
+        {
+            "id": f"p1_{i}",
+            "title": f"Page 1 post {i}",
+            "permalink": f"/r/LocalLLaMA/comments/p1_{i}/a/",
+            "created_utc": now_ts - 600 - i * 60,
+            "score": i,
+            "num_comments": 1,
+        }
+        for i in range(100)
+    ]
+    _add_search(httpx_mock, json={"data": page1})
+    _add_search(httpx_mock, status_code=422, text="{}", is_reusable=True)
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ArcticShiftOverloadError) as exc:
+            await fetch(_cfg(limit=2), client)
+
+    assert len(exc.value.kept) == 2
+    assert all("arctic-shift" in str(r.url) for r in httpx_mock.get_requests())
+
+
+@pytest.mark.asyncio
+async def test_no_apify_config_keeps_empty_result(httpx_mock):
+    _add_search(httpx_mock, json={"data": []})
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(), client)
+
+    assert items == []
+    assert len(httpx_mock.get_requests()) == 1

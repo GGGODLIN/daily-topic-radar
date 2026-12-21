@@ -15,6 +15,12 @@ and outbound `url`. Its API caps `limit` at 100 and does not support server-side
 score sorting, so we paginate backwards with `before` over a 30-hour window
 (absorbing the ~2.5-4h score refresh lag on brand-new posts), filter removed
 submissions, and rank client-side by `(score, num_comments, created_utc)`.
+
+Apify fallback: Arctic Shift stopped ingesting on 2026-12-17 after Reddit
+started blocking it. When it returns no posts, or fails before any page
+arrived, we pay for one `automation-lab~reddit-scraper` run (top of the day)
+instead of rendering the subreddit empty. Free Arctic Shift stays first so the
+Apify bill only accrues while it is down.
 """
 import asyncio
 import html
@@ -28,6 +34,7 @@ import httpx
 from social_info._time import safe_utcfromtimestamp, utcnow
 from social_info.config import SourceConfig
 from social_info.fetchers.base import Item
+from social_info.fetchers.relay import apify_post_url
 from social_info.url_utils import canonical_url
 
 ARCTIC_SHIFT_SEARCH_URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
@@ -51,6 +58,17 @@ TOTAL_BUDGET_SECONDS = 120.0
 EXCERPT_MAX_CHARS = 200
 ERROR_BODY_PREVIEW_CHARS = 200
 
+APIFY_ACTOR_ID = "automation-lab~reddit-scraper"
+APIFY_API_URL = f"https://api.apify.com/v2/acts/{APIFY_ACTOR_ID}/run-sync-get-dataset-items"
+# 跟 X 用同一個 Apify 帳號；排程走 relay，不會讀這個 token。
+APIFY_TOKEN_ENV = "APIFY_TOKEN_TWITTER"
+# 每版一次約 US$0.015（啟動 0.003＋10 則 × 0.00115）。只封頂 actor 費，不含平台費。
+APIFY_MAX_TOTAL_CHARGE_USD = 0.05
+# run timeout 要比客戶端早到期，Apify 才會自己中止 run，不留著佔同時執行名額。
+APIFY_RUN_TIMEOUT_SECS = 165
+APIFY_CLIENT_TIMEOUT_SECS = 180.0
+_APIFY_TIME_FILTERS = frozenset({"hour", "day", "week", "month", "year", "all"})
+
 
 class ArcticShiftOverloadError(TimeoutError):
     """Arctic Shift returns HTTP 422 for query timeouts and server overload
@@ -63,6 +81,14 @@ class ArcticShiftOverloadError(TimeoutError):
     def __init__(self, message: str, *, kept: list[Item] | None = None) -> None:
         super().__init__(message)
         self.kept = list(kept or [])
+
+
+class RedditFallbackError(RuntimeError):
+    """Both Arctic Shift and the Apify fallback failed.
+
+    Deliberately not a transient type: a pipeline retry would start another
+    paid Apify run for the same subreddit.
+    """
 
 
 _REDDIT_INTERNAL_PREFIXES = (
@@ -109,14 +135,16 @@ def _is_removed_post(post: dict[str, Any]) -> bool:
 
 
 def _post_url(post: dict[str, Any], subreddit: str) -> str:
+    # ID 優先：Apify 回的 slug 截斷位置跟 Reddit 原本的不同，帶 slug 時同一則貼文
+    # 換來源抓就變成另一個網址，跨天去重會失效。
+    post_id = str(post.get("id") or "").strip()
+    if post_id:
+        return f"https://www.reddit.com/r/{subreddit}/comments/{post_id}/"
     permalink = (post.get("permalink") or "").strip()
     if permalink.startswith("/"):
         return f"https://www.reddit.com{permalink}"
     if permalink.startswith(("http://", "https://")):
         return permalink
-    post_id = (post.get("id") or "").strip()
-    if post_id:
-        return f"https://www.reddit.com/r/{subreddit}/comments/{post_id}/"
     return ""
 
 
@@ -231,7 +259,103 @@ async def _fetch_search_page(
     return [row for row in data if isinstance(row, dict)]
 
 
+def _describe_error(exc: BaseException) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail[:120]}" if detail else type(exc).__name__
+
+
+def _iso_to_ts(value: Any) -> int:
+    if not isinstance(value, str) or not value:
+        return 0
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp())
+
+
+def _from_apify_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Map an Apify post row onto the Arctic Shift shape `_build_items` expects."""
+    if row.get("type") != "post":
+        return None
+    return {
+        "id": str(row.get("id") or ""),
+        "title": row.get("title") or "",
+        "permalink": row.get("permalink") or "",
+        "author": row.get("author") or "",
+        "created_utc": _iso_to_ts(row.get("createdAt")),
+        "score": row.get("score"),
+        "num_comments": row.get("numComments"),
+        "is_self": bool(row.get("isSelf")),
+        "selftext": row.get("selfText") or "",
+        "url": row.get("link") or "",
+    }
+
+
+async def _fetch_apify(
+    source: SourceConfig,
+    http: httpx.AsyncClient,
+    url: str,
+    params: dict | None,
+) -> list[Item]:
+    subreddit = source.params["subreddit"]
+    time_window = str(source.params.get("time_window", "day"))
+    limit = int(source.params.get("limit", 10))
+    query = dict(params or {})
+    query["maxTotalChargeUsd"] = APIFY_MAX_TOTAL_CHARGE_USD
+    query["timeout"] = APIFY_RUN_TIMEOUT_SECS
+    payload = {
+        "urls": [f"https://www.reddit.com/r/{subreddit}/"],
+        "sort": "top",
+        "timeFilter": time_window if time_window in _APIFY_TIME_FILTERS else "day",
+        "maxPostsPerSource": limit,
+        "includeComments": False,
+    }
+    resp = await http.post(url, params=query, json=payload, timeout=APIFY_CLIENT_TIMEOUT_SECS)
+    resp.raise_for_status()
+    rows = resp.json()
+    if not isinstance(rows, list):
+        raise ValueError("Apify response is not a list")
+    posts = [p for p in (_from_apify_row(r) for r in rows if isinstance(r, dict)) if p]
+    return _build_items(posts, subreddit, limit, source.tier, utcnow())
+
+
 async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
+    primary_error: Exception | None = None
+    try:
+        items = await _fetch_arctic_shift(source, http)
+    except ArcticShiftOverloadError as exc:
+        if exc.kept:
+            raise
+        primary_error = exc
+    except httpx.HTTPError as exc:
+        primary_error = exc
+    else:
+        if items:
+            return items
+
+    try:
+        url, params = apify_post_url(APIFY_API_URL, APIFY_TOKEN_ENV)
+    except RuntimeError:
+        # 沒有 relay 也沒有 token（測試或手動跑）：維持原本只走 Arctic Shift 的結果。
+        if primary_error is not None:
+            raise primary_error from None
+        return []
+
+    try:
+        return await _fetch_apify(source, http, url, params)
+    except (httpx.HTTPError, ValueError) as exc:
+        arctic = _describe_error(primary_error) if primary_error else "no posts in window"
+        raise RedditFallbackError(
+            f"Arctic Shift: {arctic}; Apify fallback: {_describe_error(exc)}"
+        ) from exc
+
+
+async def _fetch_arctic_shift(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     subreddit = source.params["subreddit"]
     time_window = str(source.params.get("time_window", "day"))
     limit = int(source.params.get("limit", 10))
