@@ -40,11 +40,12 @@ word_st = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=3, m
     limit=st.integers(min_value=-5, max_value=100),
 )
 def test_twitter_handle_payload_clamps_min_limit_and_isolates_single_handle(handle, limit):
-    """Contract (6494859, f61022c, twitter.py:54-66): max_results >= 1, single handle per query, no OR."""
+    """Contract (6494859, f61022c): maxItems >= 1, single handle per query, no OR."""
     payload = twitter._handle_payload(handle, limit, "2026-11-04_00:00:00_UTC", "2026-11-05_00:00:00_UTC")
-    assert payload["max_results"] == max(1, limit)
-    assert payload["query"].startswith(f"from:{handle} since:")
-    assert " OR " not in payload["query"]
+    assert payload["maxItems"] == max(1, limit)
+    assert len(payload["searchTerms"]) == 1
+    assert payload["searchTerms"][0].startswith(f"from:{handle} since:")
+    assert " OR " not in payload["searchTerms"][0]
 
 
 @SETTINGS
@@ -55,22 +56,24 @@ def test_twitter_handle_payload_clamps_min_limit_and_isolates_single_handle(hand
     extra_text=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=20, max_size=120).filter(lambda s: bool(s.strip())),
     n_mocks=st.integers(min_value=0, max_value=4),
 )
-def test_twitter_to_items_preserves_full_text_and_filters_mock_tweets(handle, tweet_id, short_text, extra_text, n_mocks):
-    """Contract (5ddc8ab, b564c0f, twitter.py:84-118):
+def test_twitter_to_items_keeps_full_text_and_filters_mock_tweets(handle, tweet_id, short_text, extra_text, n_mocks):
+    """Contract (5ddc8ab, b564c0f):
     - mock_tweet rows and negative IDs are always dropped.
-    - full_text is preserved in Item.content even when `text` is shorter.
+    - the whole `text` (Note Tweets included) is preserved in Item.content.
     - title <= 121 chars, excerpt <= 200 chars."""
     full_text = f"{short_text.strip()} {extra_text.strip()}"
-    rows = [{"type": "mock_tweet", "id": -i - 1, "username": handle, "text": "mock"} for i in range(n_mocks)]
+    rows = [
+        {"type": "mock_tweet", "id": -i - 1, "author": {"username": handle}, "text": "mock"}
+        for i in range(n_mocks)
+    ]
     rows.append({
         "id": str(tweet_id),
-        "username": f"@{handle}",
-        "text": short_text,
-        "full_text": full_text,
-        "created_at": "2026-11-05T01:00:00Z",
-        "favorite_count": 5,
-        "reply_count": 2,
-        "retweet_count": 1,
+        "author": {"username": f"@{handle}"},
+        "text": full_text,
+        "createdAt": "2026-11-05T01:00:00Z",
+        "likeCount": 5,
+        "replyCount": 2,
+        "retweetCount": 1,
     })
     cfg = SourceConfig(id="twitter_tier1", type="twitter", enabled=True, tier=1, params={})
     items = twitter._to_items(rows, cfg, FIXED_NOW)

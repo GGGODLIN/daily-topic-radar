@@ -861,8 +861,9 @@ def test_twitter_non_string_text_and_non_dict_rows_guarded():
     now = datetime(2026, 11, 21, 0, 0, 0)
     rows = [
         "not-a-dict",
-        {"id": "1", "text": ["list-not-str"], "username": "u"},
-        {"id": "2", "text": "valid tweet", "full_text": 123, "username": "u"},
+        {"id": "1", "text": ["list-not-str"], "author": {"username": "u"}},
+        {"id": "2", "text": "valid tweet", "author": {"username": "u"}},
+        {"id": "3", "text": "author not a dict", "author": "u"},
     ]
     items = twitter._to_items(rows, _src("x", "twitter"), now)
     assert len(items) == 1

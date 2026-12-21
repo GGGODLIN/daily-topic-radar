@@ -1,8 +1,8 @@
-"""X / Twitter fetcher via Apify ScrapeBadger.
+"""X / Twitter fetcher via Apify xquik X Tweet Scraper.
 
-每個 handle 各打一發：這個 actor 只有一條 query，把多個 handle OR 在一起時，
-吵的帳號會吃掉其他帳號的 max_results。所有 twitter source 共用全域併發上限，
-避免多個 source 同毫秒啟動打爆 Apify concurrent-runs 上限（HTTP 402）。
+每個 handle 各打一發：把多個 handle OR 成一條 query 時，吵的帳號會吃掉其他帳號
+的筆數上限；逐 handle 也讓單一 handle 失敗只影響自己。所有 twitter source 共用
+全域併發上限，避免多個 source 同毫秒啟動打爆 Apify concurrent-runs 上限（HTTP 402）。
 
 不打第二種 shape，單一 handle 失敗也不重送；多 handle 裡單一 handle 逾時或
 5xx 會保留其他已抓完的推文並以 TwitterFetchError 回報，避免 pipeline 整包
@@ -22,7 +22,7 @@ from social_info.fetchers.base import Item
 from social_info.fetchers.relay import apify_post_url
 from social_info.url_utils import canonical_url
 
-ACTOR_ID = "scrape.badger~twitter-tweets-scraper"
+ACTOR_ID = "xquik~x-tweet-scraper"
 API_URL = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
 
 # 現行最大 per_handle_limit 50 * $0.00015 = $0.0075，cap 留一點餘裕。
@@ -32,8 +32,8 @@ _MAX_TOTAL_CHARGE_USD = 0.01
 # 避免 6 個 twitter_* source 同毫秒並發打爆 Apify concurrent-runs 上限（402）。
 MAX_CONCURRENT_REQUESTS = 2
 
-# 客戶端逾時不會中止 Apify 上的 run。ScrapeBadger 沒有可用 X session 時，actor 內部重試
-# 可拖約 20 分鐘，被放棄的 run 會留在 Apify 佔同時執行名額，累積到上限就連鎖觸發 402。
+# 客戶端逾時不會中止 Apify 上的 run。actor 內部重試可能拖很久（前一家 ScrapeBadger 實測約
+# 20 分鐘），被放棄的 run 會留在 Apify 佔同時執行名額，累積到上限就連鎖觸發 402。
 # run timeout 必須比客戶端早到期，讓 Apify 自己中止 run，並回 400 run-failed（TIMED-OUT）。
 RUN_TIMEOUT_SECS = 165
 CLIENT_TIMEOUT_SECS = 180.0
@@ -123,15 +123,6 @@ def _format_handle_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _is_empty_result_row(tw: object) -> bool:
-    """ScrapeBadger 查無推文時回傳單筆 status=empty/reason=no_results，屬合法空集而非 schema 錯誤。"""
-    return (
-        isinstance(tw, dict)
-        and tw.get("status") == "empty"
-        and tw.get("reason") == "no_results"
-    )
-
-
 def _format_window(window_hours: int) -> tuple[str, str]:
     now = utcnow()
     since = (now - timedelta(hours=window_hours)).strftime("%Y-%m-%d_%H:%M:%S_UTC")
@@ -160,15 +151,14 @@ def _parse_tweet_time(value: object) -> datetime | None:
 def _handle_payload(
     handle: str, per_handle_limit: int, since: str, until: str
 ) -> dict:
-    # actor 下限是 1。10 維持 10，不要把 Kaito 的 20 筆底數加回來。
+    # 下限是 1。10 維持 10，不要把 Kaito 的 20 筆底數加回來。
     limit = int(per_handle_limit)
     if limit < 1:
         limit = 1
     return {
-        "mode": "Advanced Search",
-        "query": f"from:{handle} since:{since} until:{until}",
-        "query_type": "Latest",
-        "max_results": limit,
+        "searchTerms": [f"from:{handle} since:{since} until:{until}"],
+        "queryType": "Latest",
+        "maxItems": limit,
     }
 
 
@@ -179,8 +169,13 @@ def _count_mocks(data: list) -> int:
     )
 
 
+def _author(tw: dict) -> dict:
+    author = tw.get("author")
+    return author if isinstance(author, dict) else {}
+
+
 def _tweet_url(tw: dict) -> str:
-    username = str(tw.get("username") or "").strip().lstrip("@")
+    username = str(_author(tw).get("username") or "").strip().lstrip("@")
     tweet_id = str(tw.get("id") or "").strip()
     if not username or not tweet_id or tweet_id.startswith("-"):
         return ""
@@ -190,21 +185,20 @@ def _tweet_url(tw: dict) -> str:
 def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
     items: list[Item] = []
     for tw in data:
-        # 新 actor 不帶 type=tweet。mock / 缺 id 或 username 仍丟，其餘留下。
+        # mock / 缺 id 或 author.username 的列丟掉，其餘留下。
         if not isinstance(tw, dict) or tw.get("type") == "mock_tweet":
             continue
         raw_text = tw.get("text")
         if not isinstance(raw_text, str):
             continue
+        # 長推文（Note Tweet）的 text 就是全文，沒有另外的 full_text 欄。
         text = raw_text.strip()
-        raw_full_text = tw.get("full_text")
-        full_text = (raw_full_text.strip() if isinstance(raw_full_text, str) else "") or text
         tweet_url = _tweet_url(tw)
         if not text or not tweet_url:
             continue
-        username = str(tw.get("username") or "").strip().lstrip("@")
-        posted_at = _parse_tweet_time(tw.get("created_at")) or now
-        author = str(tw.get("user_name") or username).strip()
+        username = str(_author(tw).get("username") or "").strip().lstrip("@")
+        posted_at = _parse_tweet_time(tw.get("createdAt")) or now
+        author = str(_author(tw).get("name") or username).strip()
         items.append(Item(
             title=text[:120] + ("…" if len(text) > 120 else ""),
             url=tweet_url,
@@ -217,12 +211,12 @@ def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
             author=author,
             excerpt=text[:200],
             language="en",
-            content=full_text,
+            content=text,
             metadata={"content_kind": "post_text"},
             engagement={
-                "likes": int(tw.get("favorite_count") or 0),
-                "comments": int(tw.get("reply_count") or 0),
-                "retweets": int(tw.get("retweet_count") or 0),
+                "likes": int(tw.get("likeCount") or 0),
+                "comments": int(tw.get("replyCount") or 0),
+                "retweets": int(tw.get("retweetCount") or 0),
             },
         ))
     return items
@@ -291,13 +285,12 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
             failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
             continue
         breaker.record_success()
-        non_empty_rows = [row for row in data if not _is_empty_result_row(row)]
-        if not non_empty_rows:
+        if not data:
             continue
         saw_rows = True
-        mock_rows += _count_mocks(non_empty_rows)
-        batch = _to_items(non_empty_rows, source, now)
-        invalid_rows += len(non_empty_rows) - len(batch)
+        mock_rows += _count_mocks(data)
+        batch = _to_items(data, source, now)
+        invalid_rows += len(data) - len(batch)
         for item in batch:
             # 只避免同一個 source 輸出兩筆相同 URL。前一發已經計費，這裡退不了。
             key = item.canonical_url or item.url
