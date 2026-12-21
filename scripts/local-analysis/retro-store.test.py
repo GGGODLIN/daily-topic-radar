@@ -1287,6 +1287,27 @@ class StoreCLI(unittest.TestCase):
     self.assertEqual(third["observations"]["supplemented"], 0)
     self.assertEqual(third["observations"]["replayed"], 1)
 
+  def test_an_automatic_unreviewed_destination_does_not_overturn_an_earlier_run(self):
+    # Advisor review 2026-12-21 (Codex 12): cross-prep marks readings that disagree inside one run as automatic
+    # unreviewed. That says this run could not judge; it is no evidence against what an earlier run settled.
+    self.ready()
+    observations, dispositions, _expected = self.cases()
+    first, _ = self.observation_packet("run-obs", observations, dispositions)
+    self.cli("ingest", "--packet", first, "--apply")
+    original = self.observation_rows()["toolu_A|fix-1"]
+    recurrences = self.cli("list", "--issue", "issue-1")["issues"][0]["observations"]["recurrence"]
+    event = self.event("toolu_A", "fix-1", "2026-10-20T03:00:00Z")
+    doubtful = [self.tracked("fix-1", "unreviewed", (event, "grep again"))]
+    automatic = [{"observation_key": "toolu_A|fix-1", "disposition": "reclassified", "to_outcome": "unreviewed",
+                  "automatic": True, "reason": "來源判讀衝突，程式不代判，留待核：u1 判 recurrence; u2 判 opportunity_met"}]
+    path, _ = self.observation_packet("run-two", doubtful, automatic)
+    summary = self.cli("ingest", "--packet", path, "--apply")
+    self.assertEqual(summary["observations"]["corrected"], 0)
+    self.assertFalse(any(row["type"] == "observation_correction" for row in self.rows()))
+    self.assertEqual(self.observation_rows()["toolu_A|fix-1"], original)
+    self.assertEqual(self.cli("list", "--issue", "issue-1")["issues"][0]["observations"]["recurrence"], recurrences)
+    self.assertEqual(self.cli("ingest", "--packet", path, "--apply")["appended"], 0)
+
   def test_reclassification_is_an_appended_correction_with_a_reason(self):
     self.ready()
     observations, dispositions, _expected = self.cases()
@@ -1880,6 +1901,22 @@ class StoreCLI(unittest.TestCase):
     # Control: the same rules/ path without a backfill has no kind at all.
     self.assertEqual((found["c-plain"].get("kind"), found["c-plain"]["kind_source"]), (None, None))
 
+  def test_tracking_context_leaves_out_credential_and_redaction_changes(self):
+    # Retro does not handle credential or redaction findings, yet 19 of the first run's 38 recurrences came from
+    # session-audit redaction changes in the readers' background (advisor review 2026-12-21, Codex 14). The match
+    # reads change ids only: titles and conditions caught a pipefail fix and two blind-packet fixes by accident.
+    self.ready(changes=())
+    for change_id in ("session-audit-otp-window", "chg:2026-11-21:session-audit-non-literal-assignment",
+                      "secret-output-rule", "chg-20261111-pipestatus-masking", "chg:2026-11-28:token-burn-lab-blind-packet-preflight"):
+      self.change_at(change_id, f"rules/common/{len(change_id)}.md", "text of " + change_id)
+    result = self.cli("tracking-context")
+    self.assertEqual({item["id"] for item in result["changes"]},
+                     {"chg-20261111-pipestatus-masking", "chg:2026-11-28:token-burn-lab-blind-packet-preflight"})
+    self.assertEqual(sorted(result["excluded_credential_changes"]),
+                     sorted(["session-audit-otp-window", "chg:2026-11-21:session-audit-non-literal-assignment", "secret-output-rule"]))
+    issue = next(item for item in result["issues"] if item["id"] == "issue-1")
+    self.assertNotIn("secret-output-rule", issue["change_ids"])
+
   def test_tracking_context_carries_issue_background_and_filters_by_issue(self):
     self.ready(changes=())
     self.change_at("c-rule", "rules/common/search.md", "rule text")
@@ -1953,10 +1990,11 @@ class StoreCLI(unittest.TestCase):
     self.change_at("c-rule", "rules/common/search.md", new_text, effective="2026-10-20T00:30:00Z")
     self.backfill("c-rule", "always_on_rule", self.put("rules/common/search.md", new_text))
     change = self.contexts()["c-rule"]
+    # session-retro now checks that the loaded instruction file is the change's own source, not only its text.
     session = self.root / "sess-ctx.jsonl"
     rows = [
       {"type": "attachment", "timestamp": "2026-10-20T00:50:00Z", "attachment": {
-        "type": "instructions", "files": [{"path": "/fixture/RULES.md", "type": "User", "content": new_text}]}},
+        "type": "instructions", "files": [{"path": change["source"]["path"], "type": "User", "content": new_text}]}},
       {"type": "assistant", "timestamp": "2026-10-20T01:05:00Z", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": "toolu_ctx", "name": "Bash", "input": {"command": "ls"}}]}},
     ]
@@ -1979,10 +2017,11 @@ class StoreCLI(unittest.TestCase):
     self.backfill("c-fill", "always_on_rule", anchor)
     change = self.contexts()["c-fill"]
     self.assertEqual((change["new_text"], change["source"]), (rule_text, {**anchor}))
+    # session-retro now checks that the loaded instruction file is the change's own source, not only its text.
     session = self.root / "sess-fill.jsonl"
     rows = [
       {"type": "attachment", "timestamp": "2026-10-20T00:50:00Z", "attachment": {
-        "type": "instructions", "files": [{"path": "/fixture/RULES.md", "type": "User", "content": rule_text}]}},
+        "type": "instructions", "files": [{"path": change["source"]["path"], "type": "User", "content": rule_text}]}},
       {"type": "assistant", "timestamp": "2026-10-20T01:05:00Z", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": "toolu_fill", "name": "Bash", "input": {"command": "ls"}}]}},
     ]
@@ -2446,6 +2485,23 @@ class StoreCLI(unittest.TestCase):
       "--line", 1, "--quote", "progress after rejection", "--apply", code=2,
     )
     self.assertIn("not approved", error["error"])
+
+  def test_a_recurrence_resting_only_on_the_effective_time_does_not_ask_for_a_rejudge(self):
+    # Advisor review 2026-12-21 (Codex 4): hook and script events after the effective time were stored as loaded with
+    # basis effective_time, and 36 of the first run's 38 recurrences rested on that alone. session-retro now records
+    # them as unchecked; records already in the store are read the same way here instead of being rewritten.
+    self.ready(changes=("c-hook", "c-rule"))
+    self.judge("c-hook", "effective", level=2, at="2026-10-21T00:00:00Z")
+    self.judge("c-rule", "effective", level=2, at="2026-10-21T00:00:00Z")
+    later = "2026-10-21T08:00:00Z"
+    observations = [
+      self.tracked("c-hook", "recurrence", (self.event("toolu_H", "c-hook", later, basis="effective_time"), "ran the hook path")),
+      self.tracked("c-rule", "recurrence", (self.event("toolu_R", "c-rule", later), "broke the rule again")),
+    ]
+    path, _ = self.observation_packet("run-obs", observations, [self.kept("toolu_H|c-hook"), self.kept("toolu_R|c-rule")])
+    self.cli("ingest", "--packet", path, "--apply")
+    self.assertFalse(self.change_view("c-hook")["needs_rejudge"])
+    self.assertTrue(self.change_view("c-rule")["needs_rejudge"])
 
   def test_pending_list_names_ineffective_harmful_and_rejudge(self):
     self.ready(changes=("c-no", "c-harm", "c-eff", "c-again"))
@@ -3036,7 +3092,7 @@ class StoreCLI(unittest.TestCase):
     # M-S11: violating_sessions == 3 (exact threshold) triggers make_hook proposal.
     seen_since = []
 
-    def fake_audit(_state, _repo, _item, since):
+    def fake_audit(_state, _repo, _item, since, _store=None):
       seen_since.append(since)
       return {
         "found": True, "status": "ok", "violating_sessions": 3, "coverage": {"sessions": 10},

@@ -6,11 +6,13 @@ content, and never promotes a source verdict onto a discovery.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -42,6 +44,7 @@ def require(condition, message):
 
 
 def load_json(path, label):
+  path = os.fspath(path)
   require(os.path.isfile(path) and not os.path.islink(path), "missing " + label + ": " + path)
   try:
     with open(path, encoding="utf-8") as stream:
@@ -78,15 +81,23 @@ def list_field(record, key):
   return value
 
 
-def pattern_records(cross):
+def pattern_records(cross, *, validated=False):
   patterns = list_field(cross, "patterns")
   if "secondary_patterns" in cross:
-    secondary_key = "secondary_patterns"
+    secondary = list_field(cross, "secondary_patterns")
   elif "secondary_findings" in cross:
-    secondary_key = "secondary_findings"
+    secondary = list_field(cross, "secondary_findings")
   else:
-    reject("cross has neither secondary_patterns nor secondary_findings")
-  secondary = list_field(cross, secondary_key)
+    require(validated, "cross has neither secondary_patterns nor secondary_findings")
+    # Retained primary-only reports can omit both lists. An unknown field could carry undisposed candidates.
+    unhandled = cross.keys() - {
+      "session", "unit", "status", "source_document", "coverage", "patterns", "findings", "incidents",
+      "low_harm_deferred", "dispositions", "tracking_observations", "tracking_dispositions", "rejected", "limitations",
+    }
+    if cross.get("findings", []) != []:
+      unhandled.add("findings")
+    require(not unhandled, "cross omits both secondary lists and has unrecognized fields: " + ", ".join(sorted(unhandled)))
+    secondary = []
   deferred = cross.get("low_harm_deferred", [])
   require(isinstance(deferred, list), "low_harm_deferred must be a list")
   records = (
@@ -186,11 +197,12 @@ def issue_binding(pattern_id, record, issue_map, store_issues=None, limitations=
   return issue_id, title, related_to
 
 
-def review_files(run):
+def review_files(run, retained_paths=None):
   available = []
   limitations = []
-  for relative in REVIEW_NAMES:
-    path = os.path.join(run, relative)
+  paths = [os.path.join(run, relative) for relative in REVIEW_NAMES] if retained_paths is None else retained_paths
+  for path in paths:
+    relative = os.path.relpath(path, run)
     if not os.path.lexists(path):
       limitations.append("review file absent: " + relative)
       continue
@@ -207,7 +219,11 @@ def copied_review(finding, path, line):
   return {"finding": dict(finding), "path": path, "line": line}
 
 
-def review_anchors(lines):
+def review_rows_key(review):
+  return "verdicts" if "verdicts" in review else "findings"
+
+
+def review_anchors(lines, rows_key):
   # The decoded report has no offsets. Walk the original fields to keep each quote on its own file line.
   text = "\n".join(lines)
   decode = json.JSONDecoder().raw_decode
@@ -237,7 +253,7 @@ def review_anchors(lines):
   anchors = {}
   root = fields(skip_ws(0))
   keep_anchor(root, None)
-  findings, start, _ = root.get("findings", (None, 0, 0))
+  findings, start, _ = root.get(rows_key, (None, 0, 0))
   if isinstance(findings, list):
     pos = skip_ws(start + 1)
     for index, finding in enumerate(findings):
@@ -252,7 +268,7 @@ def matching_reviews(review, pattern_id):
   matches = []
   if review.get("pattern_id") == pattern_id:
     matches.append((None, review))
-  findings = review.get("findings")
+  findings = review.get(review_rows_key(review))
   if isinstance(findings, list):
     matches.extend(
       (index, finding)
@@ -270,7 +286,7 @@ def review_hits(files, pattern_id):
     matches = matching_reviews(review, pattern_id)
     if not matches:
       continue
-    anchors = review_anchors(lines)
+    anchors = review_anchors(lines, review_rows_key(review))
     for index, finding in matches:
       if index not in anchors:
         limitations.append("review has no pattern id line: " + relative + " " + pattern_id)
@@ -289,24 +305,24 @@ def dispositions(cross):
     return None
   require(isinstance(rows, list), "dispositions must be a list")
   counts = {"kept": 0, "merged": 0, "rejected": 0}
-  seen = set()
+  seen = {}
   for row in rows:
     require(isinstance(row, dict), "disposition must be an object")
-    item_id = string_field(row, "id")
-    verdict = string_field(row, "verdict")
+    item_id = string_field(row, "id" if "id" in row else "source_record_id")
+    verdict = string_field(row, "verdict" if "verdict" in row else "disposition")
     require(item_id not in seen, "duplicate disposition id: " + item_id)
-    seen.add(item_id)
     require(verdict in counts, "unknown disposition verdict: " + verdict)
+    seen[item_id] = verdict
     counts[verdict] += 1
   referenced = set()
   for key in ("patterns", "secondary_patterns", "secondary_findings", "low_harm_deferred"):
     for record in cross.get(key) or []:
       if isinstance(record, dict):
-        for item_id in record.get("source_finding_ids") or []:
-          require(isinstance(item_id, str), "source finding id must be a string")
+        for item_id in record.get("source_record_ids", record.get("source_finding_ids")) or []:
+          require(isinstance(item_id, str), "source record id must be a string")
           referenced.add(item_id)
-  retained = {row["id"] for row in rows if row["verdict"] != "rejected"}
-  rejected = sorted(row["id"] for row in rows if row["verdict"] == "rejected")
+  retained = {item_id for item_id, verdict in seen.items() if verdict != "rejected"}
+  rejected = sorted(item_id for item_id, verdict in seen.items() if verdict == "rejected")
   return {
     "counts": counts,
     "total": len(seen),
@@ -367,7 +383,37 @@ def select_plan(run):
     if os.path.isfile(os.path.join(run, name)) and not os.path.islink(os.path.join(run, name))
   ]
   require(len(found) == 1, "plan.json or input-plan.json must exist exactly once")
-  return found[0]
+  supplement = os.path.join(run, "supplement-plan.json")
+  return supplement if os.path.lexists(supplement) else found[0]
+
+
+def retained_material(run, plan_path, cross_path):
+  spec = importlib.util.spec_from_file_location("session_retro", Path(__file__).with_name("session-retro.py"))
+  retro = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(retro)
+  plan, root = retro.plan_context(plan_path)
+  plan, plan_path = retro.retained_cross_plan(plan, root, Path(plan_path))
+  require(root == Path(run) and retro.retained_cross(plan, root) == Path(cross_path),
+          "validated cross is outside this run")
+  reviews = retro.retained_critics(plan, root)
+  complete = retro.retained_completion(plan, root)
+  rule_reviews = []
+  if complete:
+    require({"verify-source", "verify-current"} <= reviews.keys(), "completed run lacks both retained critic reports")
+    reading = retro.prior_validation(plan, root, "reading", retained=True)
+    retro.prior_validation(plan, root, "session-merge", retained=True)
+    units = {u["unit"]: u for u in reading["units"]}
+    for session in plan["sessions"]:
+      basis = session.get("rule_basis")
+      if not basis or session.get("origin_category") != "human":
+        continue
+      for shard in session["shards"]:
+        unit = units[shard["id"]]
+        review = unit.get("rule_review", {})
+        require(unit["pass"] is True and all(review.get(k) == v for k, v in basis.items() if k != "reason"),
+                "reading rule review does not match the session")
+        rule_reviews.append({"session": session["session"], "unit": unit["unit"], **review})
+  return list(reviews.values()), "complete" if complete else "partial", str(plan_path), rule_reviews
 
 
 def run_identity(run, plan, plan_path):
@@ -391,13 +437,22 @@ def build_packet(run, issue_map, store_issues=None):
   plan_path = select_plan(run)
   cross = load_json(cross_path, "cross")
   plan = load_json(plan_path, "plan")
+  managed = plan.get("schema_version") == 1 and isinstance(plan.get("sessions"), list)
+  retained_paths, status = None, "partial"
+  if managed:
+    retained_paths, status, bound_path, rule_reviews = retained_material(run, plan_path, cross_path)
+    if bound_path != plan_path:
+      plan_path = bound_path
+      plan = load_json(plan_path, "plan bound to validated cross")
   run_id, cutoff, plan_path = run_identity(run, plan, plan_path)
   lines = text_lines(cross_path)
   issues = []
   discoveries = []
   seen_issues = {}
-  reviews_available, limitations = review_files(run)
-  for role, record in pattern_records(cross):
+  reviews_available, limitations = review_files(run, retained_paths)
+  if not managed:
+    limitations.append("legacy review provenance is unknown; archived quotes are candidates only")
+  for role, record in pattern_records(cross, validated=managed):
     pattern_id = record["id"]
     line, quote = locate_id(lines, pattern_id)
     mapped_id, title, related_to = issue_binding(
@@ -474,13 +529,13 @@ def build_packet(run, issue_map, store_issues=None):
     "run": {
       "id": run_id,
       "source": os.path.realpath(cross_path),
-      "status": "partial",
+      "status": status,
       "cutoff": cutoff,
     },
     "issues": issues,
     "discoveries": discoveries,
     "events": [],
-    "event_proposals": event_proposals(run, run_id),
+    "event_proposals": event_proposals(reviews_available, run_id),
     "run_metadata": {
       "plan": os.path.realpath(plan_path),
       "cross_status": cross.get("status"),
@@ -494,19 +549,22 @@ def build_packet(run, issue_map, store_issues=None):
     "tracking_dispositions": destinations,
     "import_report": report,
   }
+  if managed:
+    packet["ingest_version"] = 1
+    if rule_reviews:
+      packet["run_metadata"]["rule_reviews"] = rule_reviews
   return packet
 
 
-def event_proposals(run, run_id):
+def event_proposals(reviews, run_id):
   proposals = []
-  for relative in ("reports/verify-source.json", "reports/verify-current.json"):
-    path = os.path.join(run, relative)
-    if not os.path.isfile(path) or os.path.islink(path):
+  for relative, path, lines, review in reviews:
+    if relative.endswith("-addendum.json"):
       continue
-    review = load_json(path, relative)
-    findings = review.get("findings")
-    require(isinstance(findings, list), relative + " findings must be a list")
-    anchors = review_anchors(text_lines(path))
+    rows_key = review_rows_key(review)
+    findings = review.get(rows_key)
+    require(isinstance(findings, list), relative + " " + rows_key + " must be a list")
+    anchors = review_anchors(lines, rows_key)
     for index, finding in enumerate(findings):
       require(isinstance(finding, dict), "critic finding must be an object")
       if finding.get("verdict") != "CONFIRMED":
@@ -526,6 +584,48 @@ def event_proposals(run, run_id):
         }
       )
   return proposals
+
+
+def validate_retained_packet(packet):
+  """Check the archived material again when a packet is applied after export."""
+  metadata = packet["run_metadata"]
+  plan_path = metadata["plan"]
+  plan = load_json(plan_path, "plan")
+  run = os.path.dirname(os.path.realpath(plan_path))
+  source = select_cross(run)
+  identity = packet["run"]
+  run_id, cutoff, _ = run_identity(run, plan, plan_path)
+  require((identity["id"], identity["cutoff"], identity["source"]) == (run_id, cutoff, source),
+          "packet does not identify its retained run")
+  paths, status, bound_path, rule_reviews = retained_material(run, plan_path, source)
+  require(metadata.get("rule_reviews", []) == (rule_reviews if identity["status"] == "complete" else []),
+          "packet rule reviews differ from the verified reading receipts")
+  require(plan_path == bound_path, "packet plan does not match the verified cross report")
+  complete = identity["status"] == "complete"
+  require(not complete or status == "complete", "packet completion is not verified")
+  cross = load_json(source, "validated cross")
+  records = pattern_records(cross, validated=True)
+  require(len(records) == len(packet["discoveries"]), "packet discoveries differ from the verified cross report")
+  reviews, _ = review_files(run, paths)
+  for (role, record), discovery in zip(records, packet["discoveries"], strict=True):
+    require(discovery["id"] == run_id + ":" + record["id"] and discovery.get("raw") == record
+            and discovery["verification"] == "pending", "packet discovery differs from the verified cross record")
+    points, copies, _ = review_hits(reviews, record["id"])
+    archived = discovery.get("raw_reviews", {})
+    require(archived.get("role") == role and all(point in points for point in discovery["review_sources"])
+            and all(review in copies for review in archived.get("reviews", [])), "packet has an unverified critic result")
+    if complete:
+      require(discovery["review_sources"] == points and archived.get("reviews") == copies,
+              "completed packet omits verified critic results")
+  observations = cross.get("tracking_observations", [])
+  require(packet.get("observation_proposals") == observations == metadata.get("tracking_observations")
+          and packet.get("tracking_dispositions") == cross.get("tracking_dispositions", [])
+          and all(metadata.get("raw_" + name) == cross.get(name) for name in ("dispositions", "rejected", "coverage")),
+          "packet observations or dispositions differ from the verified cross report")
+  proposals = event_proposals(reviews, run_id)
+  supplied = packet.get("event_proposals", [])
+  require(not packet["events"] and (supplied == proposals if complete else all(item in proposals for item in supplied)),
+          "packet event proposals differ from verified evidence")
 
 
 def load_issue_map(path):
@@ -588,7 +688,7 @@ def main(argv):
   try:
     packet = build_packet(args.run, load_issue_map(args.issue_map), store_issues=load_store_issues(args.store))
     write_packet(packet, args.out)
-  except (Reject, OSError, ValueError, TypeError) as error:
+  except (OSError, ValueError, KeyError, TypeError) as error:
     print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
     return 2
   report = packet["import_report"]

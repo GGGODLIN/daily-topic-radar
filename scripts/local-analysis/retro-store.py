@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -50,6 +50,13 @@ SIDE_EFFECTS = ("checked", "unchecked")
 CHANGE_KINDS = ("always_on_rule", "skill", "command", "hook", "script")
 PROPOSAL_KINDS = ("make_hook", "retract", "modify")
 PROPOSAL_DECISIONS = ("accepted", "rejected")
+TRACKING_FIELDS = {
+  "observation": ("condition",),
+  "workflow_intent": ("purpose", "non_negotiable_goals", "known_issues", "acceptance_criteria"),
+}
+TRACKING_RECORDS = {"tracking_proposal", "tracking_decision"}
+TRACKING_PROPOSAL_PREFIX = "tracking-proposal:"
+TRACKING_REPLIES = {"approve": "核准追蹤", "decline": "拒絕追蹤"}
 # 這兩種提議的對象一定是改動；拒絕或接受其中之一就處理掉待決定清單裡的那一項。
 CHANGE_PROPOSALS = ("retract", "modify")
 # 使用者定的值：同一條規則在改動生效後於 3 個以上不同 session 被違反，才提出「要不要做成 hook」。
@@ -203,6 +210,16 @@ def user_texts(message):
   return texts
 
 
+def tracking_only_reply(body):
+  reply, _, target = body.strip().partition(" ")
+  if reply not in TRACKING_REPLIES.values() or not target.startswith(TRACKING_PROPOSAL_PREFIX):
+    return False
+  kind, _, item = target.removeprefix(TRACKING_PROPOSAL_PREFIX).partition(":")
+  key, _, version = item.rpartition(":")
+  return (kind in TRACKING_FIELDS and bool(key) and key == key.strip() and "\n" not in key and "\r" not in key
+          and re.fullmatch(r"[1-9][0-9]*", version) is not None)
+
+
 def human_row(path, line, quote):
   require(os.path.splitext(path)[1].lower() == ".jsonl", "decision source must be a jsonl file")
   matched = None
@@ -225,6 +242,8 @@ def human_row(path, line, quote):
     body = texts[0]
     stripped = body.lstrip()
     require(not stripped.startswith(NOTICE), "decision source is a wrapped notification")
+    # A tracking reply does not authorize legacy decisions, even if the caller selects a fragment.
+    require(not tracking_only_reply(body), "this reply is reserved for tracking-decide")
     require(quote in body, "decision quote is not in the user text")
     matched = row
   require(matched is not None, "decision source line is out of range")
@@ -453,7 +472,7 @@ def latest(rows, kind, issue):
   )
 
 
-def open_store(path, create):
+def open_store(path, create, *, writable=True):
   path = os.path.abspath(os.path.expanduser(path))
   if os.path.lexists(path):
     require(
@@ -468,8 +487,6 @@ def open_store(path, create):
     )
   else:
     raise Invalid("store does not exist: " + path)
-  if os.path.isdir(path) and not os.path.islink(path):
-    os.chmod(path, 0o700)
   target = os.path.join(path, RECORDS)
   if os.path.lexists(target):
     info = os.lstat(target)
@@ -477,23 +494,28 @@ def open_store(path, create):
       not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode),
       "store file must be a regular file",
     )
-    flags = os.O_RDWR | os.O_NOFOLLOW
+    flags = (os.O_RDWR if writable else os.O_RDONLY) | os.O_NOFOLLOW
   else:
-    require(create, "store file does not exist")
+    require(create and writable, "store file does not exist")
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
   handle = os.open(target, flags, 0o600)
-  os.chmod(target, 0o600)
+  if writable:
+    os.chmod(path, 0o700)
+    os.fchmod(handle, 0o600)
   return path, handle
 
 
 @contextmanager
-def locked(path, create=False):
-  folder, handle = open_store(path, create)
-  stream = os.fdopen(handle, "r+", encoding="utf-8")
+def locked(path, create=False, *, writable=None):
+  if writable is None:
+    writable = create
+  folder, handle = open_store(path, create, writable=writable)
+  stream = os.fdopen(handle, "r+" if writable else "r", encoding="utf-8")
   try:
-    fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    fcntl.flock(stream.fileno(), fcntl.LOCK_EX if writable else fcntl.LOCK_SH)
     yield folder, stream
-    stream.flush()
+    if writable:
+      stream.flush()
   finally:
     try:
       fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
@@ -504,6 +526,8 @@ def locked(path, create=False):
 def packet_entries(packet):
   require(isinstance(packet, dict), "packet must be an object")
   require(type(packet.get("schema_version")) is int and packet.get("schema_version") == 1, "unsupported packet schema")
+  if "ingest_version" in packet:
+    require(type(packet["ingest_version"]) is int and packet["ingest_version"] == 1, "unsupported ingest version")
   run = packet.get("run")
   require(isinstance(run, dict), "run is required")
   run_id = ident(run.get("id"), "run.id")
@@ -556,7 +580,19 @@ def packet_entries(packet):
     for key in ("note", "candidate", "counterevidence", "raw", "raw_reviews"):
       if key in item:
         body[key] = item[key]
-    rows.append(entry("discovery", "discovery:" + discovery, body))
+    discovery_id = "discovery:" + discovery
+    if "ingest_version" in packet and isinstance(body.get("raw_reviews"), dict):
+      # A partial run and its later completion share the discovery; newly passed checks attach to it.
+      raw_reviews = dict(body["raw_reviews"])
+      copied = raw_reviews.pop("reviews", [])
+      if verification != "confirmed":
+        body["review_sources"] = []
+      body["raw_reviews"] = raw_reviews
+      for point, review in zip(reviews, copied, strict=True):
+        entry_id = f"discovery-review:{discovery}:{point['path']}:{point['line']}"
+        rows.append(entry("discovery_review", entry_id,
+                          {"discovery_id": discovery_id, "issue_id": issue, "source": point, "review": review}))
+    rows.append(entry("discovery", discovery_id, body))
   for item in events:
     require(isinstance(item, dict), "event must be an object")
     event = ident(item.get("id"), "event.id")
@@ -592,8 +628,13 @@ def packet_entries(packet):
     "cutoff": run["cutoff"],
   }
   if "run_metadata" in packet:
-    run_body["run_metadata"] = packet.get("run_metadata")
-  rows.append(entry("run", "run:" + run_id, run_body))
+    metadata = packet["run_metadata"]
+    if isinstance(metadata, dict) and "rule_reviews" in metadata:
+      require("ingest_version" in packet and "plan" in metadata and run["status"] == "complete",
+              "rule reviews require a verified complete run")
+    run_body["run_metadata"] = metadata
+  entry_id = "run-batch:" + batch_key(run_id, run["status"]) if "ingest_version" in packet else "run:" + run_id
+  rows.append(entry("run", entry_id, run_body))
   return rows
 
 
@@ -671,7 +712,7 @@ def proposal_events(item, label, destinations):
     return legacy_events(item, label, issue, change_id, outcome)
   for position, role in enumerate(roles):
     require(role in EVIDENCE_ROLES, label + ".evidence[" + str(position) + "].role must be action or context")
-  actions = [point for point, role in zip(evidence, roles) if role == "action"]
+  actions = [point for point, role in zip(evidence, roles, strict=False) if role == "action"]
   require(actions, label + ".evidence needs at least one action")
   # events[] 由驗收器逐筆從 action 證據產生；缺少或對不上，代表它沒走過驗收，不當舊格式收。
   require(
@@ -679,9 +720,10 @@ def proposal_events(item, label, destinations):
     label + ".events must match the action evidence one to one",
   )
   found = []
-  for position, (event, point) in enumerate(zip(events, actions)):
+  for position, (event, point) in enumerate(zip(events, actions, strict=False)):
     where = label + ".events[" + str(position) + "]"
     require(isinstance(event, dict), where + " must be an object")
+    require(event.get("synthetic_evaluation") is not True, where + " is a synthetic evaluation, not a tracking observation")
     key = ident(event.get("observation_key"), where + ".observation_key")
     event_key = ident(event.get("event_key"), where + ".event_key")
     require(
@@ -734,7 +776,7 @@ def proposal_events(item, label, destinations):
       }
     )
   by_event = {entry["event"]["event_key"]: entry for entry in found}
-  for position, (point, role) in enumerate(zip(evidence, roles)):
+  for position, (point, role) in enumerate(zip(evidence, roles, strict=False)):
     if role != "context":
       continue
     where = label + ".evidence[" + str(position) + "]"
@@ -1010,6 +1052,19 @@ def plan_observations(rows, built):
           )
         )
       runs.setdefault(key, set()).add(body["run_id"])
+    elif (item["destination"] or {}).get("automatic") is True and body.get("outcome") == "unreviewed":
+      # cross-prep marks readings that disagreed inside one run as automatic unreviewed. That run could not judge;
+      # it is no evidence against an outcome an earlier run settled, so it is recorded as seen, not as a correction
+      # (advisor review 2026-12-21, Codex 12).
+      if not settle(key, body, bucket):
+        fresh.append(
+          entry(
+            "observation_run",
+            "observation-run:" + key + ":" + body["run_id"],
+            {"observation_id": key, "run_id": body["run_id"]},
+          )
+        )
+      runs.setdefault(key, set()).add(body["run_id"])
     else:
       destination = item["destination"] or {}
       reason = destination.get("reason") if destination.get("disposition") == "reclassified" else None
@@ -1028,41 +1083,144 @@ def plan_observations(rows, built):
   return fresh, tally
 
 
+BATCH_STATES = ("partial", "complete")
+
+
+def batch_key(run_id, status):
+  return status + ":" + run_id
+
+
+def batch_state(index, run_id, status):
+  key = batch_key(run_id, status)
+  started = index.get("ingest-start:" + key)
+  receipt = index.get("ingest-receipt:" + key)
+  run_entry = index.get("run-batch:" + key)
+  if not (started or receipt or run_entry):
+    if "run:" + run_id in index:
+      return {"state": "unknown", "reason": "legacy run has no batch receipt"}
+    return {"state": "absent"}
+  if not started or started.get("type") != "ingest_start" or not isinstance(started.get("rows"), dict):
+    return {"state": "unknown", "reason": "missing or invalid batch start"}
+  missing = sorted(row_id for row_id, kind in started["rows"].items() if index.get(row_id, {}).get("type") != kind)
+  result = {"event_keys": started.get("event_keys", [])}
+  if not receipt or receipt.get("type") != "ingest_receipt" or receipt.get("start_id") != started["id"] or not run_entry:
+    return {**result, "state": "unknown", "reason": "batch has no matching final receipt", "missing_ids": missing}
+  if missing or run_entry.get("run_id") != run_id or run_entry.get("status") != status:
+    return {**result, "state": "unknown", "reason": "batch receipt disagrees with stored rows", "missing_ids": missing}
+  return {**result, "state": "applied", "receipt_id": receipt["id"], "cutoff": run_entry["cutoff"],
+          "source": run_entry["source"]}
+
+
+def plan_ingest(existing, proposed, proposals, run_id, status, recoverable):
+  fresh, skipped = plan_append(existing, proposed)
+  extra, tally = plan_observations(existing, observation_bodies(existing, run_id, proposals))
+  fresh += extra
+  starts = [row for row in existing if row["type"] == "ingest_start"]
+  if not recoverable and not starts:
+    return fresh, skipped, tally, [], None
+  index = by_id(existing)
+  event_keys = sorted({row["id"].removeprefix("event:") for row in proposed if row["type"] == "event"}
+                      | {item["event"]["event_key"] for item in proposals if item["kind"] == "action"})
+  required = {row["id"]: row["type"] for row in (*proposed, *fresh)}
+  required.update(("observation:" + item["key"], "observation") for item in proposals)
+  required.update(("change:" + item["change_id"], "change") for item in proposals)
+  for start in starts:
+    if (start["run_id"] == run_id or required.keys() & set(start["written_ids"])
+        or any(key in event_keys for key in start["event_keys"])):
+      prior = batch_state(index, start["run_id"], start["status"])
+      require(prior["state"] == "applied", "overlapping batch state unknown; look up the original events")
+  if not recoverable:
+    require(not fresh or not any(start["run_id"] == run_id for start in starts),
+            "run already has a recoverable batch; look up the original events")
+    return fresh, skipped, tally, [], None
+  state = batch_state(index, run_id, status)
+  require(state["state"] != "unknown", "batch state unknown; look up the run and its original events before retrying")
+  other = "partial" if status == "complete" else "complete"
+  other_state = batch_state(index, run_id, other)["state"]
+  require(other_state != "unknown", "prior batch state unknown; look up the run before retrying")
+  proposed_ids = sorted(row["id"] for row in proposed)
+  key = batch_key(run_id, status)
+  if state["state"] == "applied":
+    started = index["ingest-start:" + key]
+    require(not fresh and proposed_ids == started.get("proposed_ids") and event_keys == state["event_keys"],
+            "packet disagrees with applied batch; look up the original events")
+    return fresh, skipped, tally, [], state
+  require(status != "partial" or other_state != "applied", "the completed run is already applied; look up the original events")
+  started = entry("ingest_start", "ingest-start:" + key, {"run_id": run_id, "status": status,
+                  "proposed_ids": proposed_ids, "event_keys": event_keys, "rows": required,
+                  "written_ids": [row["id"] for row in fresh]})
+  receipt = entry("ingest_receipt", "ingest-receipt:" + key, {"start_id": started["id"]})
+  return fresh, skipped, tally, [started, *fresh, receipt], state
+
+
 def ingest(store, packet_path, apply):
   packet = json.loads(read_regular(packet_path))
   proposed = packet_entries(packet)
   proposals, rejected, tracked = packet_observations(packet)
-  unkeyed = unkeyed_observations(packet)
   run_id = packet["run"]["id"]
+  status = packet["run"]["status"]
+  recoverable = "ingest_version" in packet
 
-  def summary(fresh, noop, tally):
-    out = {
-      "ok": True,
-      "command": "ingest",
-      "apply": apply,
-      "appended": len(fresh),
-      "noop": noop,
-      "ids": [row["id"] for row in fresh],
-    }
+  def process(existing, handle=None):
+    fresh, skipped, tally, committed, state = plan_ingest(existing, proposed, proposals, run_id, status, recoverable)
+    if committed and "plan" in packet.get("run_metadata", {}):
+      spec = importlib.util.spec_from_file_location("retro_import", Path(__file__).with_name("retro-import.py"))
+      importer = importlib.util.module_from_spec(spec)
+      spec.loader.exec_module(importer)
+      try:
+        importer.validate_retained_packet(packet)
+      except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Invalid(str(error)) from error
+    if apply and fresh:
+      append_rows(handle, committed or fresh)
+    out = {"ok": True, "command": "ingest", "apply": apply, "appended": len(fresh),
+           "noop": len(skipped) + tally["replayed"] + tally["legacy"]["replayed"],
+           "ids": [row["id"] for row in fresh]}
     if tracked:
-      out["observations"] = {**tally, "rejected": rejected, "unkeyed": unkeyed}
+      out["observations"] = {**tally, "rejected": rejected, "unkeyed": unkeyed_observations(packet)}
+    if recoverable:
+      out["events"] = {"new": sum(row["type"] == "event" for row in fresh),
+                       "replayed": sum(row_id.startswith("event:") for row_id in skipped),
+                       "supplemented": sum(row["type"] in ("event_evidence", "event_link") for row in fresh)}
+      out["batch"] = {"run_id": run_id, "status": status,
+                      "state": "applied" if apply else state["state"],
+                      "receipt_id": "ingest-receipt:" + batch_key(run_id, status) if apply else state.get("receipt_id")}
     return out
 
   # 驗證先於開檔。全新 dry-run 不建立空 records。
-  if not apply and not os.path.lexists(
-    os.path.join(os.path.abspath(os.path.expanduser(store)), RECORDS)
-  ):
-    fresh, skipped = plan_append([], proposed)
-    extra, tally = plan_observations([], observation_bodies([], run_id, proposals))
-    return summary(fresh + extra, len(skipped) + tally["replayed"] + tally["legacy"]["replayed"], tally)
+  if not apply and not os.path.lexists(os.path.join(os.path.abspath(os.path.expanduser(store)), RECORDS)):
+    return process([])
   with locked(store, create=apply) as (_folder, handle):
-    existing = load_entries(handle)
-    fresh, skipped = plan_append(existing, proposed)
-    extra, tally = plan_observations(existing, observation_bodies(existing, run_id, proposals))
-    fresh = fresh + extra
-    if apply and fresh:
-      append_rows(handle, fresh)
-  return summary(fresh, len(skipped) + tally["replayed"] + tally["legacy"]["replayed"], tally)
+    return process(load_entries(handle), handle)
+
+
+def lookup_ingest(store, run_id, events):
+  ident(run_id, "run")
+  for key in events:
+    ident(key, "event")
+  rows = []
+  try:
+    if os.path.lexists(os.path.join(os.path.expanduser(store), RECORDS)):
+      with locked(store) as (_folder, handle):
+        rows = load_entries(handle)
+    index = by_id(rows)
+    batches = {status: batch_state(index, run_id, status) for status in BATCH_STATES}
+  except (OSError, ValueError) as error:
+    index = {}
+    rows = []
+    batches = {status: {"state": "unknown", "reason": str(error)} for status in BATCH_STATES}
+  unknown = any(batch["state"] == "unknown" for batch in batches.values())
+  resolved = []
+  for key in events:
+    event_id = "event:" + key
+    record = index.get(event_id)
+    history = [row for row in rows if row["type"] in OBSERVATION_STATES and row.get("event_key") == key]
+    resolved.append({"event_key": key, "state": "present" if record or history else "unknown" if unknown else "absent",
+                     "record": record, "observation_history": history,
+                     "supplements": [row for row in rows if row.get("event_id") == event_id],
+                     "batches": [status for status, batch in batches.items()
+                                 if batch["state"] == "applied" and key in batch["event_keys"]]})
+  return {"ok": True, "command": "lookup", "run_id": run_id, "batches": batches, "events": resolved}
 
 
 def read_regular(path):
@@ -1582,7 +1740,7 @@ def proposal(args):
     if auto_source is not None:
       # Records have no timestamp. Anchor to the first ledger write, including on replay.
       previous = next((row for row in existing if row["id"] == entry_id), None)
-      body["decided_at"] = previous["decided_at"] if previous else datetime.now(timezone.utc).isoformat()
+      body["decided_at"] = previous["decided_at"] if previous else datetime.now(UTC).isoformat()
     return entry("proposal_decision", entry_id, body)
 
   return append_one(args, build)
@@ -1668,11 +1826,14 @@ def change_views(rows, now):
     latest_verdict = verdicts.get(change_id)
     if latest_verdict is not None and change_id not in later_by_change:
       cut = moment(latest_verdict["at"], "verdict.at")
-      # 只有已載入新版的再犯（outcome 為 recurrence）算判定之後的新證據。
+      # 只有已載入新版的再犯（outcome 為 recurrence）算判定之後的新證據。basis 為 effective_time 的舊紀錄只憑
+      # 事件晚於生效時間就記成已載入，沒有這次事件執行新版的證據；session-retro 現在記成未查，庫裡舊列照同樣讀法
+      # 不算再犯（顧問覆盤 2026-12-21，Codex 4：首跑 38 筆再犯有 36 筆只靠這一點）。
       later_by_change[change_id] = sum(
         1
         for obs in observations.get(change_id, ())
         if obs["outcome"] == "recurrence"
+        and obs.get("basis") != "effective_time"
         and isinstance(obs.get("event_time"), str)
         and moment(obs["event_time"], "event_time") > cut
       )
@@ -1732,7 +1893,7 @@ def pending_decisions(proposals, views):
     "make_hook_unchecked": [],
   }
   for view in views:
-    if view["verdict_id"] is None:
+    if view["verdict_id"] is None or credential_or_redaction_change(view["id"]):
       continue
     core = {
       "change_id": view["id"],
@@ -1780,19 +1941,33 @@ def rule_anchor_list(rows):
   return list(found.values())
 
 
-def rule_anchors(store):
+def rule_anchors(store, include_observations=False):
   target = os.path.join(os.path.abspath(os.path.expanduser(store)), RECORDS)
-  if not os.path.lexists(target):
-    return {"ok": True, "command": "rule-anchors", "anchors": []}
-  with locked(store) as (_folder, handle):
-    rows = load_entries(handle, kinds={"change", "backfill"})
-  return {"ok": True, "command": "rule-anchors", "anchors": rule_anchor_list(rows)}
+  rows = []
+  if os.path.lexists(target):
+    with locked(store) as (_folder, handle):
+      rows = load_entries(handle, kinds=None if include_observations else {"change", "backfill"})
+  anchors = rule_anchor_list(rows)
+  out = {"ok": True, "command": "rule-anchors", "anchors": anchors}
+  if include_observations:
+    changes = {anchor["change_id"] for anchor in anchors}
+    history, _points, _runs = observation_history(rows)
+    out["observations"] = [states for states in history.values() if states[-1]["change_id"] in changes]
+    index = by_id(rows)
+    out["incomplete_batches"] = [row["run_id"] for row in rows if row["type"] == "ingest_start"
+                                 and batch_state(index, row["run_id"], row["status"])["state"] != "applied"]
+    out["rule_reviews"] = [review for row in rows if row["type"] == "run" and row["status"] == "complete"
+                           and row["id"] == "run-batch:" + batch_key(row["run_id"], "complete")
+                           and batch_state(index, row["run_id"], "complete")["state"] == "applied"
+                           for review in (row.get("run_metadata") or {}).get("rule_reviews", [])]
+  return out
 
 
-def audit_query(audit_state, rules_repo, anchor_item, since):
+def audit_query(audit_state, rules_repo, anchor_item, since, store):
   command = [
     sys.executable, "-I", AUDIT, "rule-violations", "--state", audit_state,
     "--rule-path", anchor_item["path"], "--rule-quote", anchor_item["quote"], "--since", since,
+    "--retro-store", store,
   ]
   if rules_repo:
     command += ["--rules-repo", rules_repo]
@@ -1804,7 +1979,7 @@ def audit_query(audit_state, rules_repo, anchor_item, since):
   return result if isinstance(result, dict) else None
 
 
-def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None):
+def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None, store=DEFAULT_STORE):
   """Rules with a change anchor that were broken in >= 3 distinct sessions since the change (or the last refusal).
 
   Only proposes. A rule the audit could not resolve or has not analyzed is listed as unchecked, never as zero.
@@ -1835,11 +2010,14 @@ def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None):
       if moment(decision["decided_at"], "decided_at") > moment(since, "since"):
         since = decision["decided_at"]
     rule = {"path": path, "quote": quote}
-    result = audit_query(audit_state, rules_repo, item, since)
+    result = audit_query(audit_state, rules_repo, item, since, store)
     if result is None:
       unchecked.append({"rule": rule, "change_id": item["change_id"], "reason": "query-failed"})
     elif not result.get("found"):
       unchecked.append({"rule": rule, "change_id": item["change_id"], "reason": result.get("reason", "rule-not-found")})
+    elif result.get("status") == "needs_review":
+      unchecked.append({"rule": rule, "change_id": item["change_id"], "reason": "needs_review",
+                        **{key: result[key] for key in ("retro_evidence", "legacy_pending") if key in result}})
     elif result.get("status") == "not_analyzed":
       unchecked.append({"rule": rule, "change_id": item["change_id"], "reason": "not-analyzed"})
     elif (
@@ -1865,6 +2043,7 @@ def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None):
           "violating_sessions": result["violating_sessions"],
           "evidence": evidence,
           "coverage": result["coverage"],
+          **({"retro_evidence": result["retro_evidence"]} if "retro_evidence" in result else {}),
         }
       )
   return {"make_hook": proposed, "make_hook_unchecked": unchecked}
@@ -1931,6 +2110,7 @@ DETAIL_FIELDS = {
   "proposal_decisions": "proposal_decision",
   "observation_entries": "observation",
   "observation_corrections": "observation_correction",
+  "discovery_reviews": "discovery_review",
 }
 
 
@@ -1944,8 +2124,92 @@ def detail(rows, records, event_ids, current):
   return out
 
 
+def retro_progress(reports_root, index):
+  root = Path(reports_root).expanduser().resolve()
+  runs, pending, scopes, unchecked = [], [], {}, []
+  result = {"runs": runs, "pending_imports": pending, "coverage": [], "needs_review": unchecked}
+  if not root.is_dir():
+    return result
+  spec = importlib.util.spec_from_file_location("session_retro", Path(__file__).with_name("session-retro.py"))
+  retro = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(retro)
+  history = retro.coverage_history(root)
+  for record in history.values():
+    scopes.setdefault(stable(record["scope"]), (record["scope"], []))[1].append(record)
+  for run in sorted(path for path in root.iterdir() if path.is_dir() and not path.is_symlink()):
+    plan_path = next((run / name for name in ("supplement-plan.json", "plan.json", "input-plan.json")
+                      if os.path.lexists(run / name)), None)
+    if plan_path is None:
+      continue
+    try:
+      require(not plan_path.is_symlink(), "retained plan is a symlink")
+      plan, _ = retro.plan_context(plan_path)
+      status = "complete" if retro.retained_completion(plan, run) else "partial"
+      coverage_scope = plan.get("coverage", {}).get("scope")
+      if isinstance(coverage_scope, dict):
+        scopes.setdefault(stable(coverage_scope), (coverage_scope, []))
+      reading = {"status": "missing", "validated_units": []}
+      if (run / "validation-reading.json").exists():
+        try:
+          validation = retro.prior_validation(plan, run, "reading", must_pass=False, retained=True)
+          reading = {"status": "passed" if validation["pass"] else "partial",
+                     "validated_units": [unit["unit"] for unit in validation["units"] if unit["pass"] is True]}
+        except (OSError, ValueError, KeyError, TypeError) as error:
+          reading["status"] = "unknown"
+          reading["reason"] = str(error)
+      batch = batch_state(index, run.name, status)
+      summary = {"run_id": run.name, "status": status, "cutoff": plan["cutoff"], "plan": str(plan_path),
+                 "reading": reading, "completion": status, "ingest": batch["state"]}
+      runs.append(summary)
+      other = "partial" if status == "complete" else "complete"
+      other_batch = batch_state(index, run.name, other)
+      require(other_batch["state"] != "unknown", other + " batch: " + other_batch.get("reason", "unknown"))
+      require(status == "complete" or other_batch["state"] != "applied", "completed batch has no matching completion")
+      if batch["state"] == "applied":
+        require(batch["source"] == str(run / "validated/cross-session.json") and batch["cutoff"] == plan["cutoff"],
+                "batch receipt identifies different run material")
+      elif batch["state"] == "unknown":
+        raise Invalid(batch["reason"])
+      elif status == "complete" or (run / "validated/cross-session.json").exists():
+        bound_plan, _ = retro.retained_cross_plan(plan, run, plan_path)
+        cross = retro.retained_cross(bound_plan, run)
+        if status == "complete":
+          require({"verify-source", "verify-current"} <= retro.retained_critics(plan, run).keys(),
+                  "completed run lacks both retained critic reports")
+        pending.append({"run_id": run.name, "status": status, "cutoff": plan["cutoff"], "source": str(cross)})
+    except (OSError, ValueError, KeyError, TypeError) as error:
+      unchecked.append({"run_id": run.name, "reason": str(error)})
+      if runs and runs[-1]["run_id"] == run.name:
+        runs[-1]["ingest"] = "unknown"
+  pending.sort(key=lambda row: (row["status"] != "complete", moment(row["cutoff"]), row["run_id"]))
+  for scope, records in scopes.values():
+    end = max((row["end"] for row in records), default=None)
+    try:
+      coverage = retro.coverage_ranges(records, end)
+    except ValueError as error:
+      coverage = {**retro.coverage_ranges([], end), "reason": str(error)}
+    result["coverage"].append({"scope": scope, **coverage})
+  return result
+
+
+def indexed_evaluation_sessions(audit_state):
+  spec = importlib.util.spec_from_file_location("session_audit_rule_index", AUDIT)
+  audit = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(audit)
+  connection = None
+  try:
+    connection = audit.read_connection(argparse.Namespace(state=audit_state))
+    return audit.synthetic_sessions(connection)
+  except (OSError, SystemExit, audit.sqlite3.Error):
+    return set()
+  finally:
+    if connection is not None:
+      connection.close()
+
+
 def list_issues(
-  store, issue, summary=False, decision_filter=None, with_changes=False, audit_state=None, rules_repo=None
+  store, issue, summary=False, decision_filter=None, with_changes=False, audit_state=None, rules_repo=None,
+  reports_root=None
 ):
   target = os.path.join(os.path.abspath(os.path.expanduser(store)), RECORDS)
   if not os.path.lexists(os.path.abspath(os.path.expanduser(store))) or not os.path.lexists(target):
@@ -1962,19 +2226,31 @@ def list_issues(
         "legacy_observations": 0,
       }
       out["pending_decisions"] = pending_decisions({}, [])
+    if reports_root is not None:
+      out["retro_progress"] = retro_progress(reports_root, {})
     return out
   kinds = LIST_KINDS
   if issue is not None:
-    kinds = kinds | {"event_evidence", "proposal_decision"}
+    kinds = kinds | {"event_evidence", "proposal_decision", "discovery_review"}
   elif summary:
     kinds = kinds | {"proposal_decision"}
+  index = {}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle, kinds=kinds)
+    rows = []
+    for row in iter_entries(handle):
+      if row["type"] in kinds:
+        rows.append(row)
+      if reports_root is not None:
+        index[row["id"]] = row if row["type"] in ("run", "ingest_start", "ingest_receipt") else {"type": row["type"]}
   selected = [
     row for row in rows if row["type"] == "issue" and (issue is None or row["issue_id"] == issue)
   ]
   require(issue is None or selected, "unknown issue reference: " + str(issue))
-  now = current_observations(rows)
+  current_rows = current_observations(rows)
+  rule_changes = {item["change_id"] for item in rule_anchor_list(rows)} if audit_state and current_rows else set()
+  indexed = indexed_evaluation_sessions(audit_state) if rule_changes else set()
+  now = [row for row in current_rows if row["change_id"] not in rule_changes
+         or (row.get("session") or row.get("evidence", {}).get("session")) not in indexed]
   views = change_views(rows, now)
   owners = {row["issue_id"] for row in selected}
   record_kinds = (
@@ -2002,7 +2278,7 @@ def list_issues(
     )
     if issue is not None:
       if issue_detail is None:
-        issue_detail = detail(rows, direct, event_ids, current)
+        issue_detail = detail(rows, direct, event_ids, [row for row in current_rows if row["issue_id"] == owner])
       projected["records"] = issue_detail
     all_projected.append(projected)
   issues = all_projected
@@ -2042,7 +2318,13 @@ def list_issues(
     # 待決定清單看全庫的改動，不受 --issue 或 --decision 篩選影響。
     proposals = latest_proposals(rows)
     out["pending_decisions"] = pending_decisions(proposals, views)
-    out["pending_decisions"].update(make_hook_pending(rows, audit_state, rules_repo, proposals=proposals))
+    out["pending_decisions"].update(make_hook_pending(rows, audit_state, rules_repo, proposals=proposals, store=store))
+    corrections = [row for row in rows if row["type"] == "observation_correction"]
+    if corrections:
+      out["observation_corrections"] = {"format": 1, "status_for_unsupported_consumers": "needs_review",
+                                         "affected_observations": sorted({row["observation_id"] for row in corrections})}
+  if reports_root is not None:
+    out["retro_progress"] = retro_progress(reports_root, index)
   return out
 
 
@@ -2100,14 +2382,236 @@ def tracking_change(row, filed):
   return out
 
 
+def tracking_catalog(rows):
+  proposals, decisions, latest_by_key = {}, {}, {}
+  for row in rows:
+    if row["type"] == "tracking_proposal":
+      proposals[row["id"]] = row
+      latest_by_key[row["kind"], row["key"]] = row
+    elif row["type"] == "tracking_decision":
+      decisions[row["proposal_id"]] = row
+  return proposals, decisions, latest_by_key
+
+
+def active_tracking(proposals, decisions):
+  active = {}
+  for proposal in proposals.values():
+    decision = decisions.get(proposal["id"])
+    if decision and decision["action"] == "approve":
+      active[proposal["kind"], proposal["key"]] = {
+        "key": proposal["key"], "version": proposal["version"], **proposal["after"],
+        "proposal_id": proposal["id"], "proposal_source": proposal["source"],
+        "decision_source": decision["source"], "event_uuid": decision["event_uuid"],
+        "decided_at": decision["decided_at"],
+      }
+  return active
+
+
+def tracking_projection(active):
+  return {
+    "approved_observations": [row for (kind, _key), row in sorted(active.items()) if kind == "observation"],
+    "workflow_intents": [row for (kind, _key), row in sorted(active.items()) if kind == "workflow_intent"],
+  }
+
+
+def tracking_list(store):
+  rows = []
+  if os.path.lexists(os.path.join(os.path.abspath(os.path.expanduser(store)), RECORDS)):
+    with locked(store) as (_folder, handle):
+      rows = load_entries(handle, kinds=TRACKING_RECORDS)
+  proposals, decisions, latest_by_key = tracking_catalog(rows)
+  history = []
+  for row in proposals.values():
+    decision = decisions.get(row["id"])
+    status = "pending" if latest_by_key[row["kind"], row["key"]]["id"] == row["id"] else "superseded"
+    if decision is not None:
+      status = "approved" if decision["action"] == "approve" else "declined"
+    pending = tracking_prompt(row) if status == "pending" else {}
+    history.append({**row, "status": status, "decision": decision, **pending})
+  return {"ok": True, "command": "tracking-list", "proposals": history,
+          **tracking_projection(active_tracking(proposals, decisions))}
+
+
+def tracking_prompt(row):
+  return {"presentation": "追蹤提案 " + stable(row),
+          "replies": {action: prefix + " " + row["id"] for action, prefix in TRACKING_REPLIES.items()}}
+
+
+def tracking_propose(args):
+  packet = json.loads(read_regular(args.packet))
+  require(isinstance(packet, dict) and set(packet) == {"kind", "key", "version", "definition", "source"},
+          "tracking packet fields must be kind, key, version, definition, source")
+  kind, key, version, after = (packet[name] for name in ("kind", "key", "version", "definition"))
+  require(isinstance(kind, str) and kind in TRACKING_FIELDS, "unknown tracking kind")
+  key = ident(key, "tracking key")
+  require(key == key.strip() and "\r" not in key, "tracking key must not have surrounding whitespace or carriage returns")
+  require(type(version) is int and version > 0, "tracking version must be a positive integer")
+  fields = TRACKING_FIELDS[kind]
+  require(isinstance(after, dict) and set(after) == set(fields),
+          "tracking definition fields must be " + ", ".join(fields))
+  require(isinstance(after[fields[0]], str) and after[fields[0]].strip(), fields[0] + " must be non-empty text")
+  for field in fields[1:]:
+    values = after[field]
+    require(isinstance(values, list) and (values or field == "known_issues")
+            and all(isinstance(value, str) and value.strip() for value in values), field + " needs text entries")
+  source = anchor(packet["source"], "proposal source")
+  source["path"] = os.path.abspath(os.path.expanduser(source["path"]))
+  proposal_id = f"{TRACKING_PROPOSAL_PREFIX}{kind}:{key}:{version}"
+  body = {"kind": kind, "key": key, "version": version, "source": source, "after": after}
+
+  def stage(rows):
+    proposals, decisions, latest_by_key = tracking_catalog(rows)
+    old = proposals.get(proposal_id)
+    if old is not None:
+      require(same(body, {field: old[field] for field in body}), "conflicting entry id: " + proposal_id)
+      return old, False
+    latest = latest_by_key.get((kind, key))
+    require(version == (latest["version"] + 1 if latest else 1), "tracking version must be the next proposal version")
+    verify_anchor(source)
+    current = active_tracking(proposals, decisions).get((kind, key))
+    require(kind != "observation" or current is None, "observation is already approved")
+    before = None if current is None else {field: current[field] for field in fields}
+    row = entry("tracking_proposal", proposal_id, {**body, "before": before,
+                "base_version": current["version"] if current else None,
+                "proposed_at": datetime.now(UTC).isoformat()})
+    return row, True
+
+  store_file = os.path.join(os.path.abspath(os.path.expanduser(args.store)), RECORDS)
+  if not args.apply and not os.path.lexists(store_file):
+    row, fresh = stage([])
+  else:
+    # Validate before creating even an empty ledger. Existing ledgers are checked again under lock.
+    if not os.path.lexists(store_file):
+      stage([])
+    with locked(args.store, create=args.apply) as (_folder, handle):
+      row, fresh = stage(load_entries(handle, kinds=TRACKING_RECORDS))
+      if args.apply and fresh:
+        append_rows(handle, [row])
+  return {"ok": True, "command": "tracking-propose", "apply": args.apply, "appended": int(fresh),
+          "noop": int(not fresh), "preview": row, **tracking_prompt(row)}
+
+
+def tracking_main(row):
+  if any(row.get(key) for key in ("isSidechain", "isMeta", "agentId", "isSynthetic", "synthetic", "isEvaluation", "isTest")):
+    return False
+  origin = row.get("origin")
+  return (row.get("sessionKind") not in ("synthetic", "evaluation", "eval", "worker", "terminal-worker", "terminal_worker")
+          and row.get("turnOrigin") != "sdk" and row.get("entrypoint") not in ("sdk-cli", "sdk-ts", "sdk-py")
+          and not (isinstance(origin, dict) and origin.get("kind") in
+                   ("worker", "terminal-worker", "terminal_worker", "agent", "forwarded", "dispatch", "subagent", "sdk")))
+
+
+def tracking_human(row):
+  if not tracking_main(row) or not is_human_turn(row):
+    return False
+  origin = row.get("origin")
+  if origin is not None and (not isinstance(origin, dict) or origin.get("kind") != "human"):
+    return False
+  prompt_source = row.get("promptSource")
+  return prompt_source == "typed" or (prompt_source is None and origin is not None)
+
+
+def verify_tracking_reply(source, proposal, action):
+  prompt = tracking_prompt(proposal)
+  expected = prompt["replies"][action]
+  require(source["quote"] == expected, "decision quote must name exactly this action and proposal version")
+  require(Path(source["path"]).suffix.lower() == ".jsonl", "decision source must be a jsonl file")
+  rows = jsonl_records(source["path"])
+  answer = next((row for number, row in rows if number == source["line"]), None)
+  require(answer is not None and tracking_human(answer), "decision source is not a verified human turn")
+  require(user_texts(answer["message"]) == [expected], "decision requires the entire exact human reply")
+  session = ident(answer.get("sessionId"), "decision sessionId")
+  uuid = ident(answer.get("uuid"), "decision event uuid")
+  answered_at = moment(answer.get("timestamp"), "decision timestamp")
+  proposed_at = moment(proposal["proposed_at"], "proposal timestamp")
+  # A caller holding an earlier line must not erase a later explicit choice on the same version.
+  for number, row in rows:
+    if number > source["line"] and row.get("sessionId") == session and tracking_human(row):
+      reply = user_texts(row["message"])
+      require(not any(reply == [choice] for choice in prompt["replies"].values()),
+              "a newer explicit tracking reply exists")
+  for number, row in reversed(rows):
+    if number >= source["line"] or row.get("sessionId") != session:
+      continue
+    if tracking_human(row):
+      break
+    message = row.get("message")
+    if (tracking_main(row) and row.get("type") == "assistant" and isinstance(message, dict)
+        and message.get("role") == "assistant" and prompt["presentation"] in split_lines(assistant_visible_text(row))):
+      shown_at = moment(row.get("timestamp"), "tracking presentation timestamp")
+      require(proposed_at <= shown_at <= answered_at, "tracking reply or presentation predates its prompt")
+      return {"source": source, "event_uuid": uuid, "decided_at": answer["timestamp"],
+              "presentation": {"path": source["path"], "line": number}}
+  raise Invalid("the exact tracking preview must be presented in this session before the reply")
+
+
+def tracking_decide(args):
+  source = anchor({"path": args.source, "line": args.line, "quote": args.quote}, "decision source")
+  source["path"] = os.path.abspath(os.path.expanduser(source["path"]))
+  with locked(args.store, writable=args.apply) as (_folder, handle):
+    proposals, decisions, latest_by_key = tracking_catalog(load_entries(handle, kinds=TRACKING_RECORDS))
+    proposal = proposals.get(args.proposal)
+    require(proposal is not None, "unknown tracking proposal")
+    previous = decisions.get(args.proposal)
+    if previous is not None:
+      require(previous["action"] == args.action and same(previous["source"], source), "tracking proposal already decided")
+      row, fresh = previous, False
+    else:
+      target = proposal["kind"], proposal["key"]
+      require(latest_by_key[target]["id"] == args.proposal, "tracking proposal was superseded")
+      current = active_tracking(proposals, decisions).get(target)
+      require(proposal["base_version"] == (current["version"] if current else None), "tracking baseline changed")
+      evidence = verify_tracking_reply(source, proposal, args.action)
+      if args.action == "approve":
+        verify_anchor(proposal["source"])
+      row = entry("tracking_decision", "tracking-decision:" + args.proposal,
+                  {"proposal_id": args.proposal, "action": args.action, **evidence})
+      fresh = True
+      if args.apply:
+        append_rows(handle, [row])
+  return {"ok": True, "command": "tracking-decide", "apply": args.apply, "appended": int(fresh),
+          "noop": int(not fresh), "id": row["id"]}
+
+
+def decision_source_time(decision):
+  if decision is None:
+    return None
+  point = decision.get("source")
+  if not point:
+    return None
+  try:
+    row = human_row(point["path"], point["line"], point["quote"])
+    require(row["uuid"] == decision["event_uuid"], "decision source identity changed")
+    moment(row["timestamp"], "decision time")
+    return row["timestamp"]
+  except (Invalid, OSError, KeyError, TypeError):
+    return None
+
+
+# Retro leaves credential and redaction findings to their own safety path. The match reads change ids only: the
+# first run's titles and conditions also caught a pipefail fix and two blind-packet fixes (advisor review 2026-12-21,
+# Codex 14). Every session-audit change in the store is a redaction rule, so that prefix counts too.
+RETRO_EXCLUDED_CHANGE = re.compile(
+  r"redact|secret|credential|token-leak|遮敏|憑證|金鑰|key-redaction|api-key|password|inline-key|(?<![a-z])otp(?![a-z])|session-audit-",
+  re.I)
+
+
+def credential_or_redaction_change(change_id):
+  return isinstance(change_id, str) and bool(RETRO_EXCLUDED_CHANGE.search(change_id))
+
+
 def tracking_context(store, issue):
-  """Read-only: the issues and change definitions a retro run's tracking-context.json needs from the store."""
+  """Read only the approved tracking snapshot and existing issue/change context for a retro run."""
   folder = os.path.abspath(os.path.expanduser(store))
   if not os.path.lexists(folder) or not os.path.lexists(os.path.join(folder, RECORDS)):
     require(issue is None, "unknown issue reference: " + str(issue))
-    return {"ok": True, "command": "tracking-context", "issues": [], "changes": []}
+    return {"ok": True, "command": "tracking-context", "issues": [], "changes": [], "excluded_credential_changes": [],
+            **tracking_projection({})}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle, kinds={"issue", "discovery", "event", "decision", "progress", "change", "backfill"})
+    rows = load_entries(handle, kinds={"issue", "discovery", "event", "decision", "progress", "change", "backfill",
+                                      *TRACKING_RECORDS})
+  proposals, decisions, _ = tracking_catalog(rows)
+  tracking = tracking_projection(active_tracking(proposals, decisions))
   require(
     issue is None or any(row["type"] == "issue" and row["issue_id"] == issue for row in rows),
     "unknown issue reference: " + str(issue),
@@ -2116,11 +2620,9 @@ def tracking_context(store, issue):
   for row in rows:
     if row["type"] == "backfill":
       filed[row["change_id"]] = row
-  changes = [
-    tracking_change(row, filed.get(row["change_id"]))
-    for row in rows
-    if row["type"] == "change" and (issue is None or row["issue_id"] == issue)
-  ]
+  scoped = [row for row in rows if row["type"] == "change" and (issue is None or row["issue_id"] == issue)]
+  excluded = sorted(row["change_id"] for row in scoped if credential_or_redaction_change(row["change_id"]))
+  changes = [tracking_change(row, filed.get(row["change_id"])) for row in scoped if row["change_id"] not in excluded]
   change_ids = {}
   for item in changes:
     change_ids.setdefault(item["issue_id"], []).append(item["id"])
@@ -2145,11 +2647,13 @@ def tracking_context(store, issue):
         "title": row["title"],
         "source_sessions": source_sessions,
         "decision": None if decision is None else decision["action"],
+        "decided_at": decision_source_time(decision),
         "progress": None if progress_row is None else progress_row["state"],
         "change_ids": mine,
       }
     )
-  return {"ok": True, "command": "tracking-context", "issues": issues, "changes": changes}
+  return {"ok": True, "command": "tracking-context", "issues": issues, "changes": changes,
+          "excluded_credential_changes": excluded, **tracking}
 
 
 ISSUE_INDEX = "issue-index.jsonl"
@@ -2216,19 +2720,39 @@ def build():
   ingest_cmd.add_argument("--packet", required=True)
   ingest_cmd.add_argument("--apply", action="store_true")
 
+  lookup = commands.add_parser("lookup", help="read a batch receipt and original event keys")
+  lookup.add_argument("--run", required=True)
+  lookup.add_argument("--event", action="append", default=[])
+
   listed = commands.add_parser("list")
   listed.add_argument("--issue")
   listed.add_argument("--summary", action="store_true")
+  listed.add_argument("--reports-root", help="retained run directory for --summary; required with an isolated store")
   listed.add_argument("--decision", choices=[*ACTIONS, "undecided"])
   listed.add_argument("--with-changes", action="store_true")
   # 要不要做成 hook 的提議要查 session-audit 的狀態庫；不給就不查，清單會標明沒查。
   listed.add_argument("--audit-state")
   listed.add_argument("--rules-repo")
 
-  commands.add_parser("rule-anchors")
+  anchors_cmd = commands.add_parser("rule-anchors")
+  anchors_cmd.add_argument("--observations", action="store_true", help="include observation histories for anchored rules")
 
   context_cmd = commands.add_parser("tracking-context")
   context_cmd.add_argument("--issue")
+  commands.add_parser("tracking-list", help="show proposed differences and their decisions without changing selection")
+
+  tracking_proposed = commands.add_parser("tracking-propose", help="preview or persist one inactive tracking version")
+  tracking_proposed.add_argument("--packet", required=True,
+                                help="JSON with kind, key, version, definition and source (path, line, quote)")
+  tracking_proposed.add_argument("--apply", action="store_true")
+
+  tracking_decided = commands.add_parser("tracking-decide", help="record the exact human reply to one persisted preview")
+  tracking_decided.add_argument("--proposal", required=True)
+  tracking_decided.add_argument("--action", required=True, choices=TRACKING_REPLIES)
+  tracking_decided.add_argument("--source", required=True, help="trusted original session JSONL containing preview and reply")
+  tracking_decided.add_argument("--line", required=True, type=int)
+  tracking_decided.add_argument("--quote", required=True)
+  tracking_decided.add_argument("--apply", action="store_true")
 
   index_cmd = commands.add_parser("issue-index")
   index_cmd.add_argument("--out-dir", required=True)
@@ -2321,7 +2845,13 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.command == "ingest":
       payload = ingest(args.store, args.packet, args.apply)
+    elif args.command == "lookup":
+      payload = lookup_ingest(args.store, args.run, args.event)
     elif args.command == "list":
+      reports_root = args.reports_root
+      require(reports_root is None or args.summary, "--reports-root requires --summary")
+      if reports_root is None and args.store == DEFAULT_STORE and (args.summary or argv == ["list"]):
+        reports_root = str(Path(DEFAULT_STORE).with_name("retro-workflow"))
       payload = list_issues(
         args.store,
         args.issue,
@@ -2330,11 +2860,18 @@ def main(argv):
         with_changes=args.with_changes,
         audit_state=args.audit_state,
         rules_repo=args.rules_repo,
+        reports_root=reports_root,
       )
     elif args.command == "rule-anchors":
-      payload = rule_anchors(args.store)
+      payload = rule_anchors(args.store, args.observations)
     elif args.command == "tracking-context":
       payload = tracking_context(args.store, args.issue)
+    elif args.command == "tracking-list":
+      payload = tracking_list(args.store)
+    elif args.command == "tracking-propose":
+      payload = tracking_propose(args)
+    elif args.command == "tracking-decide":
+      payload = tracking_decide(args)
     elif args.command == "issue-index":
       payload = issue_index(args.store, args.out_dir)
     elif args.command == "decide":

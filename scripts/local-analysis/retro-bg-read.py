@@ -7,9 +7,10 @@ report_path; a receipt (request body, response, report text) lets `session-retro
 files that were actually sent. Resumable: response ids live in <out>/state.json. The key comes from Keychain
 `openai-api-key` and is never printed.
 
-Usage: python3 -I retro-bg-read.py --plan PLAN [--window 2h|8h] [--units s01-u01,...] [--count-only]
+Usage: python3 -I retro-bg-read.py --plan PLAN --approval-line LINE [--window 2h|8h] [--units s01-u01,...] [--count-only]
 """
 import argparse
+import fcntl
 import importlib.util
 import json
 import subprocess
@@ -81,25 +82,27 @@ def slim_tracking(full):
   issue_ids = {change.get("issue_id") for change in full.get("changes", [])}
   issues = [{**{k: v for k, v in issue.items() if k != "source_sessions"},
              "source_session_count": len(issue.get("source_sessions") or [])}
-            for issue in full.get("issues", []) if issue.get("change_ids") or issue.get("id") in issue_ids]
-  return {"changes": full.get("changes", []), "issues": issues}
+            for issue in full.get("issues", [])
+            if issue.get("decision") or issue.get("change_ids") or issue.get("id") in issue_ids]
+  return {"changes": full.get("changes", []), "issues": issues,
+          **{key: full[key] for key in ("approved_observations", "workflow_intents") if key in full}}
 
 
-def shared_material(plan, run):
-  tracking = run / "tracking-context.json"
-  if not tracking.is_file():
-    sys.exit(f"missing {tracking}")
-  slim = run / "tracking-context.reading-slim.json"
-  slim.write_text(json.dumps(slim_tracking(json.loads(tracking.read_text(encoding="utf-8"))), ensure_ascii=False, indent=1),
-                  encoding="utf-8")
-  files = [Path(p) for p in plan["references"]] + [MATERIALITY, slim]
+def shared_material(payload, run):
+  files = [Path(p) for p in payload["references"]] + [MATERIALITY]
+  if payload.get("tracking_context"):
+    tracking = Path(payload["tracking_context"])
+    slim = run / "tracking-context.reading-slim.json"
+    save(slim, slim_tracking(json.loads(tracking.read_text(encoding="utf-8"))))
+    files.append(slim)
   return SHARED_HEAD + "".join(block(p, p.read_text(encoding="utf-8")) for p in files), [str(p) for p in files]
 
 
 def unit_files(item):
   packet = json.loads(Path(item["packet_path"]).read_text(encoding="utf-8"))
   pages = [p["path"] if isinstance(p, dict) else p for p in packet["pages"]]
-  return [item["packet_path"], *packet["request_index_pages"], *pages], pages + list(packet["request_index_pages"])
+  roster = [item["rule_roster"]] if item.get("rule_roster") else []
+  return [item["packet_path"], *roster, *packet["request_index_pages"], *pages], pages + list(packet["request_index_pages"])
 
 
 def request_body(shared, prompt, files, effort, window):
@@ -129,19 +132,23 @@ def save(path, value):
 
 def finish(out, retro, item, response, sent_files, state):
   unit = item["unit"]
-  response_path = out / "responses" / f"{unit}.json"
+  request_path = Path(state[unit].get("request_path", out / "requests" / f"{unit}.json"))
+  response_path = out / "responses" / request_path.name
   save(response_path, response)
   usage = response.get("usage")
   if response.get("status") != "completed":
     state[unit] = {**state[unit], "status": response.get("status")}
-    log(out, {"unit": unit, "phase": "not_completed", "status": response.get("status"),
-              "incomplete": response.get("incomplete_details"), "error": response.get("error"), "usage": usage})
+    log(out, {"unit": unit, "phase": "not_completed", "status": response.get("status"), "usage": usage})
     return
   try:
     report = retro.model_json(retro.model_output_text(response))
+    if not isinstance(report, dict) or report.get("unit") != unit or report.get("session") != item["session"]:
+      raise ValueError("reading report identity mismatch")
+    if report.get("status") not in {"complete", "partial", "failed"}:
+      raise ValueError("reading report outcome unavailable")
   except ValueError as error:
-    state[unit] = {**state[unit], "status": "unparseable"}
-    log(out, {"unit": unit, "phase": "unparseable", "error": str(error)[:200], "usage": usage})
+    state[unit] = {**state[unit], "status": "receipt-needs-inspection"}
+    log(out, {"unit": unit, "phase": "receipt-needs-inspection", "reason": str(error), "usage": usage})
     return
   report_text = json.dumps(report, ensure_ascii=False, indent=1)
   Path(item["report_path"]).parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +156,7 @@ def finish(out, retro, item, response, sent_files, state):
   save(out / f"bg-receipt-{unit}.json", {
     "kind": retro.BACKGROUND_RECEIPT, "unit": unit, "session": item["session"], "response_id": response["id"],
     "model": response.get("model"), "service_tier": response.get("service_tier"), "window": state[unit].get("window"),
-    "request_path": str(out / "requests" / f"{unit}.json"), "response_path": str(response_path),
+    "request_path": str(request_path), "response_path": str(response_path),
     "report_path": item["report_path"], "report_text": report_text, "inlined_files": sent_files, "usage": usage})
   state[unit] = {**state[unit], "status": "completed"}
   log(out, {"unit": unit, "phase": "done", "findings": len(report.get("findings") or []),
@@ -159,6 +166,7 @@ def finish(out, retro, item, response, sent_files, state):
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--plan", required=True)
+  ap.add_argument("--approval-line", type=int, help="line of the current human approval in the plan's transcript")
   ap.add_argument("--out", help="transcript dir for receipts (default <run>/bg-reading)")
   ap.add_argument("--window", default="2h", choices=["soonest", "2h", "8h"])
   ap.add_argument("--units", help="comma-separated subset of the stage-args items")
@@ -173,14 +181,43 @@ def main():
 
   retro = retro_module()
   plan_path = Path(a.plan).resolve()
+  if a.approval_line is None:
+    sys.exit("reading confirmation requires --approval-line")
   plan, run = retro.plan_context(plan_path)
-  # A repair round needs its own state, or the first round's "completed" marks would skip every failed unit.
-  default_out = run / ("bg-reading-repair-" + time.strftime("%Y%m%d%H%M") if a.repair else "bg-reading")
-  out = Path(a.out).resolve() if a.out else default_out
-  for sub in ("requests", "responses"):
-    (out / sub).mkdir(parents=True, exist_ok=True)
-  args = json.loads(subprocess.run([sys.executable, "-I", str(HERE / "session-retro.py"), "stage-args", "--plan", str(plan_path),
-                                    "--stage", "reading"], capture_output=True, text=True, check=True).stdout)
+  try:
+    retro.verify_reading_confirmation(plan, a.approval_line)
+  except (OSError, ValueError, TypeError, KeyError):
+    sys.exit("reading confirmation is no longer current")
+  with (run / ".bg-reading.lock").open("a") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    run_reading(a, retro, plan_path, plan, run)
+
+
+def run_reading(a, retro, plan_path, plan, run):
+  command = [sys.executable, "-I", str(HERE / "session-retro.py"), "stage-args", "--plan", str(plan_path),
+             "--stage", "reading", "--approval-line", str(a.approval_line), "--background-window", a.window]
+  if a.units:
+    command.extend(["--reading-units", a.units])
+  if a.count_only:
+    command.append("--reading-preview-only")
+  if a.repair:
+    command.append("--reading-repair")
+  prepared = subprocess.run(command, capture_output=True, text=True)
+  if prepared.returncode != 0:
+    sys.exit("reading confirmation or packet preparation failed: " + json.loads(prepared.stdout)["error"])
+  args = json.loads(prepared.stdout)
+
+  def current_approval():
+    try:
+      retro.verify_reading_confirmation(plan, a.approval_line)
+      return True
+    except (OSError, ValueError, TypeError, KeyError):
+      return False
+
+  def require_current_approval():
+    if not current_approval():
+      sys.exit("reading confirmation is no longer current")
+
   prompts = json.loads(subprocess.run(["node", str(HERE / "retro-capture-prompts.mjs"), args["workflow_script_path"]],
                                       capture_output=True, text=True, check=True).stdout)
   wanted = set(a.units.split(",")) if a.units else None
@@ -190,28 +227,61 @@ def main():
     items = [item for item in items if errors.get(item["unit"])]
     if not items:
       sys.exit("no failed units to repair; run validate for the reading stage first")
-  effort = plan["efforts"]["read"]
-  shared, shared_files = shared_material(plan, run)
+  if not items:
+    print(json.dumps({"units": 0, "reading_gaps": args["reading_gaps"]}))
+    return
+  require_current_approval()
+  dispatches = {row["unit"]: row for row in args["reading_dispatch"]}
+  attempt_ids = {dispatches[item["unit"]]["attempt"] for item in items}
+  mapping_path = run / "private/background-output.json"
+  mapping = retro.load(mapping_path) if mapping_path.exists() else {}
+  known = {mapping[attempt] for attempt in attempt_ids if attempt in mapping}
+  if len(known) > 1 or (a.out and known and str(Path(a.out).resolve()) not in known):
+    sys.exit("reading attempts are bound to their original receipt directories; use --units to resume each separately")
+  default_out = run / ("bg-reading-repair-" + min(attempt_ids) if a.repair else "bg-reading")
+  out = Path(a.out).resolve() if a.out else Path(next(iter(known))) if known else default_out
+  if known and not out.is_dir():
+    sys.exit("original background receipt directory unavailable; delivery is unknown")
+  for sub in ("requests", "responses"):
+    (out / sub).mkdir(parents=True, exist_ok=True)
+  if not a.count_only:
+    retro.atomic_json(mapping_path, {**mapping, **{attempt: str(out) for attempt in attempt_ids}})
+  effort = args["effort"]
+  shared, shared_files = shared_material(args, run)
   key = api_key()
+  if not key:
+    sys.exit("background credential is unavailable; nothing submitted")
   state_path = out / "state.json"
   state = json.loads(state_path.read_text()) if state_path.exists() else {}
+  if not state_path.exists() and any((out / "requests").glob("*.json")):
+    sys.exit("background receipt state unavailable; delivery is unknown")
   counts_path = out / "token-counts.json"
   counts = json.loads(counts_path.read_text()) if counts_path.exists() else {}
 
   bodies = {}
   for item in items:
     unit = item["unit"]
-    if state.get(unit, {}).get("status") == "completed":
+    previous = state.get(unit, {})
+    attempt = dispatches[unit]["attempt"]
+    if previous and previous.get("attempt") not in (attempt, None):
+      sys.exit("receipt directory already contains another attempt for " + unit)
+    status = previous.get("status")
+    if status and status not in {"queued", "in_progress", "readback", "rejected", "failed", "incomplete"}:
+      log(out, {"unit": unit, "phase": "not-redispatched", "status": status})
       continue
-    files, coverage = unit_files(item)
+    if status in {"rejected", "failed", "incomplete"} and not a.repair:
+      log(out, {"unit": unit, "phase": "confirmed-failure", "status": status})
+      continue
+    files, _ = unit_files(item)
     prompt = prompts[unit]
-    if a.repair:
+    if a.repair and Path(item["report_path"]).is_file():
       prompt = repair_prompt(prompt, errors[unit])
       files = files + [item["report_path"]]
     body = request_body(shared, prompt, files, effort, a.window)
-    if isinstance(counts.get(unit), int):
+    if (isinstance(counts.get(unit), int) and status not in {"rejected", "failed", "incomplete"}) or status in {"queued", "in_progress", "readback"}:
       bodies[unit] = (body, shared_files + files)
       continue
+    require_current_approval()
     status, got = call("POST", API + "/input_tokens", key, {"model": MODEL, "input": body["input"]})
     tokens = got.get("input_tokens") if status == 200 else None
     counts[unit] = tokens
@@ -227,9 +297,8 @@ def main():
   if over and not a.allow_long_context:
     sys.exit(f"units above {LONG_CONTEXT} input tokens or uncounted: {over}; rerun with --allow-long-context or exclude them")
 
-  pending = [u for u in bodies]
-  inflight = {u: state[u]["response_id"] for u in pending if state.get(u, {}).get("status") in {"queued", "in_progress"}}
-  pending = [u for u in pending if u not in inflight]
+  inflight = {u: state[u]["response_id"] for u in bodies if state.get(u, {}).get("status") in {"queued", "in_progress", "readback"}}
+  pending = [u for u in bodies if u not in inflight]
   by_unit = {item["unit"]: item for item in items}
   deadline = time.time() + a.deadline_hours * 3600
   while (pending or inflight) and time.time() < deadline:
@@ -238,36 +307,60 @@ def main():
     warmed = a.no_warm_first or any(state.get(u, {}).get("status") in {"in_progress", "completed"} for u in bodies)
     while pending and len(inflight) < (a.max_inflight if warmed else 1):
       unit = pending[0]
-      body, sent_files = bodies[unit]
-      save(out / "requests" / f"{unit}.json", body)
+      body, _ = bodies[unit]
+      require_current_approval()
+      previous = state.get(unit, {})
+      send_number = previous.get("send_number", 0) + 1
+      name = unit if send_number == 1 else f"{unit}-retry-{send_number - 1:02d}"
+      request_path = out / "requests" / f"{name}.json"
+      save(request_path, body)
+      state[unit] = {"attempt": dispatches[unit]["attempt"], "status": "submission-unknown", "window": a.window,
+                     "send_number": send_number, "request_path": str(request_path)}
+      if previous:
+        log(out, {"unit": unit, "phase": "confirmed-retry", "previous_status": previous.get("status"), "send_number": send_number})
+      retro.atomic_json(state_path, state)
+      if not current_approval():
+        state[unit]["status"] = "cancelled-before-send"
+        retro.atomic_json(state_path, state)
+        return
       status, got = call("POST", API, key, body)
-      if status == 429 or status >= 500 or status == 0:
-        log(out, {"unit": unit, "phase": "submit_retry", "http": status, "error": got.get("error") or got.get("raw")})
-        break
       pending.pop(0)
-      if status != 200 or "id" not in got:
-        log(out, {"unit": unit, "phase": "submit_failed", "http": status, "error": got.get("error") or got.get("raw")})
-        continue
-      state[unit] = {"response_id": got["id"], "status": got.get("status"), "window": a.window, "submitted": time.time()}
-      save(state_path, state)
-      inflight[unit] = got["id"]
-      log(out, {"unit": unit, "phase": "submitted", "response_id": got["id"], "status": got.get("status"),
-                "input_tokens": counts.get(unit)})
+      response_id = got.get("id") if isinstance(got, dict) else None
+      if status == 200 and isinstance(response_id, str) and response_id:
+        remote_status = got.get("status")
+        state[unit].update(response_id=response_id, status=remote_status if remote_status in {"queued", "in_progress"} else "readback")
+        retro.atomic_json(state_path, state)
+        inflight[unit] = response_id
+        log(out, {"unit": unit, "phase": "submitted", "response_id": response_id, "status": state[unit]["status"],
+                  "input_tokens": counts.get(unit)})
+      else:
+        if status in {400, 401, 403, 404, 413, 422, 429} and isinstance(got, dict) and got.get("error") and not response_id:
+          state[unit]["status"] = "rejected"
+          retro.atomic_json(state_path, state)
+        log(out, {"unit": unit, "phase": state[unit]["status"], "http": status})
     time.sleep(POLL_S)
     for unit, rid in list(inflight.items()):
       status, got = call("GET", f"{API}/{rid}", key)
-      if status != 200:
+      if status != 200 or not isinstance(got, dict) or got.get("id") != rid:
+        log(out, {"unit": unit, "phase": "readback-unverified", "http": status})
         continue
-      if got.get("status") != state[unit].get("status"):
-        state[unit]["status"] = got.get("status")
-        log(out, {"unit": unit, "phase": "status", "status": got.get("status")})
-      if got.get("status") in TERMINAL:
+      remote_status = got.get("status")
+      if not current_approval():
+        save(out / "responses" / f"{unit}.json", got)
+        state[unit]["status"] = "cancelled-late-reply"
+        retro.atomic_json(state_path, state)
+        log(out, {"unit": unit, "phase": "cancelled-late-reply"})
+        return
+      if remote_status in TERMINAL:
         finish(out, retro, by_unit[unit], got, bodies[unit][1], state)
         del inflight[unit]
-      save(state_path, state)
-  summary = {s: sum(1 for u in bodies if state.get(u, {}).get("status") == s) for s in
-             ("completed", "failed", "incomplete", "cancelled", "unparseable", "queued", "in_progress")}
-  log(out, {"phase": "summary", "units": len(bodies), "pending_unsubmitted": pending, **summary})
+      elif remote_status in {"queued", "in_progress"} and remote_status != state[unit].get("status"):
+        state[unit]["status"] = remote_status
+        log(out, {"unit": unit, "phase": "status", "status": remote_status})
+      retro.atomic_json(state_path, state)
+  summary = {u: state[u]["status"] for u in dispatches if u in state and "status" in state[u]}
+  log(out, {"phase": "summary", "units": len(items), "pending_unsubmitted": pending, "statuses": summary,
+            "reading_gaps": args["reading_gaps"]})
 
 
 if __name__ == "__main__":
