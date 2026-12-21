@@ -61,6 +61,7 @@ tail -f logs/cron-$(date +%Y-%m-%d).log
 - 原 launchd 排程 2026-05-26 已停用（plist 在 `~/Library/LaunchAgents/disabled-local-analysis-2026-05-26/`，要恢復 mv 回去 launchctl load）；沿革見 memory `reference_cc_workflow_tool_2026_05`
 - bumblebee channel = 純 Go binary 供應鏈掃描（不耗 LLM）：findings > 0 寫 `ALERT-bumblebee.md` 到 repo root + osascript 通知；設計見 [`scripts/local-analysis/bumblebee-daily.sh`](file:///Users/linhancheng/code/social-info/scripts/local-analysis/bumblebee-daily.sh) 檔頭
 - 設計原則：input 不改、output separate、嚴格 read-only（例外 = 各 channel prompt 明文要求的 ledger 寫回）；細部設計背景見 memory `reference_cc_recap_design_2026_05_12`（recap）/ `reference_claude_config_dir_multi_account`（symlink drift）
+- **Retro 工具測試（2026-12-21 加）**：[`session-retro.py`](/scripts/local-analysis/session-retro.py) 與同目錄 `retro-*.py` 的測試不寫死可調常數（批數上限、字元門檻、並行數），要從常數本身推導（例如「上限加 1」）。改這類常數或 Retro 的 workflow 範本（`retro-*.js`）後，跑完整的 `python3 scripts/local-analysis/session-retro.test.py` 與同目錄 `retro-*.test.py`，不以單項或契約測試代替。起因：Retro 首跑把分批上限 16 改成 24 時只跑了契約檢查，寫死「17 批要被拒」的測試到下一次全套才紅。
 
 ## TCC / FDA setup（一次性）
 
