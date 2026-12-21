@@ -151,7 +151,6 @@ def _parse_tweet_time(value: object) -> datetime | None:
 def _handle_payload(
     handle: str, per_handle_limit: int, since: str, until: str
 ) -> dict:
-    # 下限是 1。10 維持 10，不要把 Kaito 的 20 筆底數加回來。
     limit = int(per_handle_limit)
     if limit < 1:
         limit = 1
@@ -159,6 +158,9 @@ def _handle_payload(
         "searchTerms": [f"from:{handle} since:{since} until:{until}"],
         "queryType": "Latest",
         "maxItems": limit,
+        # xquik 預設排除轉推；組織帳號常只用轉推傳出夥伴或員工的發布消息
+        # （例：@huggingface 轉推 SmolSwarm-9B 發布），前一家 ScrapeBadger 也會抓。
+        "include:nativeretweets": True,
     }
 
 

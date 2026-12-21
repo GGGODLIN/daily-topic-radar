@@ -67,6 +67,7 @@ async def test_fetch_twitter_via_apify(httpx_mock, monkeypatch):
     first, second = (json.loads(req.content) for req in requests)
     assert first["queryType"] == "Latest"
     assert first["maxItems"] == 10
+    assert first["include:nativeretweets"] is True
     assert len(first["searchTerms"]) == 1
     assert first["searchTerms"][0].startswith("from:sama since:")
     assert " until:" in first["searchTerms"][0]
@@ -120,6 +121,32 @@ async def test_fetch_twitter_all_mock_raises(httpx_mock, monkeypatch):
         assert len(payload["searchTerms"]) == 1
         assert payload["searchTerms"][0].startswith(f"from:{handle} since:")
         assert "twitterContent" not in payload
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_keeps_native_retweet_under_retweeter(httpx_mock, monkeypatch):
+    """轉推算追蹤帳號自己的動態：handle 與網址都是轉推者，文字保留 RT @原作者 前綴。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        json=[{
+            "type": "retweet",
+            "id": "2133632717703037077",
+            "url": "https://x.com/huggingface/status/2133632717703037077",
+            "author": {"username": "huggingface", "name": "Hugging Face"},
+            "text": "RT @ben_burtenshaw: Today, @huggingface is releasing SmolSwarm-9B",
+            "createdAt": "Thu Dec 17 18:37:35 +0000 2026",
+            "isRetweet": True,
+            "likeCount": 0,
+            "retweeted_tweet": {"id": "2133630000000000000", "author": {"username": "ben_burtenshaw"}},
+        }],
+    )
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(["huggingface"]), client)
+    assert len(items) == 1
+    assert items[0].source_handle == "@huggingface"
+    assert items[0].url == "https://x.com/huggingface/status/2133632717703037077"
+    assert items[0].content.startswith("RT @ben_burtenshaw: ")
 
 
 @pytest.mark.asyncio
