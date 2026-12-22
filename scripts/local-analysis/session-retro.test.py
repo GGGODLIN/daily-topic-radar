@@ -1914,6 +1914,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.validate(path, "session-merge", [])
     refused = self.stage(path, "cross", code=2)
     self.assertIn("compose-cross", refused["error"])
+    self.assertIn("cross-prep --plan <plan.json> --step batches", refused["error"])
 
   def test_tracking_transfer_settles_what_a_program_can_and_leaves_judgments_open(self):
     # 2026-12-21: this run's hand-written transfer kept a coverage conflict (F54) and three observations whose

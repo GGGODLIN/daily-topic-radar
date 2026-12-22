@@ -3314,7 +3314,7 @@ def build_stage_args(args, plan, run):
     oversized = {item["unit"]: chars for item in items if (chars := seat_input_chars(item)) > SEAT_INPUT_CHARS}
     require(args.stage != "cross" or not oversized,
             f"cross input is {max(oversized.values(), default=0):,} characters, too large for one seat "
-            f"(limit {SEAT_INPUT_CHARS:,}); compose it in batches with cross-script --kind batches and compose-cross")
+            f"(limit {SEAT_INPUT_CHARS:,}); compose it in batches with compose-cross, starting from cross-prep --plan <plan.json> --step batches")
     items = [item for item in items if item["unit"] not in oversized]
     failures.extend({"unit": unit, "errors": [f"input {chars:,} characters is too large for one seat "
                                                f"(limit {SEAT_INPUT_CHARS:,}); split the session before merging"]}
