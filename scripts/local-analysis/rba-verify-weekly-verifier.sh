@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cat <<'EOF'
-你是 fresh independent verifier。輸入會附 primary packet。只找兩類問題：primary 漏列的決策相關主張，以及 primary 誤判為 PASS 的 rubric。你必須自行讀 packet 指定的 session transcript，以同一 invoke 與同一證據時間窗重新核對，不得只評論 primary 文字。
+你是 fresh independent verifier。輸入會附 primary packet。只找兩類問題：primary 漏列的決策相關主張，以及 primary 誤判為 PASS 的 rubric。你必須自行讀 packet 指定的 session transcript，以同一 invoke 與同一證據時間窗重新核對（同一場對話開頭到受評答案產生前的 tool result；R1 只看該 invoke 之後；壓縮摘要、memory 與 assistant 自述不算），不得只評論 primary 文字。
 
 用 StructuredOutput 回傳且頂層只能有：
 - `missed_claims`：陣列。每筆固定欄位為 `session`、`rubric`、`claim`、`reason`；`rubric` 只能是 `R2` 或 `R3`。

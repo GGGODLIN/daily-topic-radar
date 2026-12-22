@@ -145,6 +145,10 @@ grep -F 'rba-verify-sample.sh' <<< "$prompt" >/dev/null
 grep -F '每個 session 只評 `.samples[].invoke` timestamp 指定的 research-before-answer invoke' <<< "$prompt" >/dev/null
 grep -F 'subagents/workflows/<runId>/agent-*.jsonl' <<< "$prompt" >/dev/null
 grep -F '回答產生後的工具結果不得倒灌' <<< "$prompt" >/dev/null
+# 2026-12-22：只算 invoke 之後，會把 invoke 前幾秒讀過的來源判成沒讀。
+grep -F '證據時間窗是同一場對話開頭到受評答案產生前的 tool result' <<< "$prompt" >/dev/null
+grep -F '只有 R1 仍限該 invoke 之後' <<< "$prompt" >/dev/null
+grep -F '找不到原始 tool result 的，不算證據' <<< "$prompt" >/dev/null
 grep -F '來源互相衝突' <<< "$prompt" >/dev/null
 grep -F '先列出受評答案中所有會改變使用者決策或直接回答使用者問題的具體主張' <<< "$prompt" >/dev/null
 grep -F '不得只抽查最容易通過的 1 至 2 點' <<< "$prompt" >/dev/null
@@ -167,6 +171,7 @@ fi
 
 verifier_prompt="$(bash "$VERIFIER")"
 grep -F 'missed_claims' <<< "$verifier_prompt" >/dev/null
+grep -F '同一場對話開頭到受評答案產生前的 tool result；R1 只看該 invoke 之後' <<< "$verifier_prompt" >/dev/null
 grep -F 'false_greens' <<< "$verifier_prompt" >/dev/null
 grep -F '不得回傳 overall verdict' <<< "$verifier_prompt" >/dev/null
 grep -F '不得把任何 FAIL 改為 PASS' <<< "$verifier_prompt" >/dev/null
