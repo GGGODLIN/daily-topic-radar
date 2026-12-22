@@ -1296,7 +1296,7 @@ def load_scan(run_dir):
 
 # opus 席只走 Claude 訂閱：使用者 2026-12-08 不讓背景工作用 Devin／Kiro／Antigravity 的 Claude。
 # 訂閱失敗時這席沒有結果，apply 會把缺席算成不同意，當天不套用，等重新登入後再跑。
-FIXERS = ('sol-high=group/gpt-sol:high', 'sol-luna=group/sol-luna-high', 'opus=native:claude-opus-5-5')
+FIXERS = ('sol-high=group/gpt-sol:high', 'sol-luna=group/sol-luna-high', 'opus=native:opus')
 
 
 def fix_steps(run_dir, date):
@@ -1313,7 +1313,7 @@ def fix_steps(run_dir, date):
     apply = (f'python3 -I {script} apply --fix-dir {fix_dir}/sol-high --agree-with {fix_dir}/sol-luna '
              f'--agree-with {fix_dir}/opus --date {date}')
     return ['## 怎麼修', '',
-            '不要直接手改筆記：照下面三步，Sol high、Sol→Luna 池、Opus 5.5 三個修正員都說要改的地方才改。',
+            '不要直接手改筆記：照下面三步，Sol high、Sol→Luna 池、原生 Claude Opus 最新版三個修正員都說要改的地方才改。',
             '',
             f'1. 產生提案（只寫提案檔，不動筆記）：`python3 -I {script} fix --run-dir {run_dir} --out-dir {fix_dir} {models} --bucket any`',
             f'2. 預覽：`{apply} --dry-run`，逐處對照 `{fix_dir}/apply-preview.jsonl` 的改法與證據行；'
