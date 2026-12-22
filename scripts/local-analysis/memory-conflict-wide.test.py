@@ -183,6 +183,20 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(rec['error'], {'stream_closed_without_finish': True})
         self.assertFalse(mcw.succeeded(rec))
 
+    def test_request_carries_fixed_cache_key(self):
+        sent = []
+
+        def fake(req, timeout):
+            sent.append(json.loads(req.data))
+            raise OSError('stop')
+        real, mcw.urllib.request.urlopen = mcw.urllib.request.urlopen, fake
+        try:
+            mcw.ask_subq('p1', 'k', 'high', timeout=5)
+            mcw.ask_subq('p2', 'k', 'medium', timeout=5)
+        finally:
+            mcw.urllib.request.urlopen = real
+        self.assertEqual([b.get('prompt_cache_key') for b in sent], [mcw.CACHE_KEY] * 2)
+
     def test_normal_stream_collects_text_usage_and_finish(self):
         evs = [{'choices': [{'delta': {'content': '{"findings": []}'}}]},
                {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5}}]

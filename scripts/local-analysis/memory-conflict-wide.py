@@ -27,6 +27,8 @@ RELAY = 'http://127.0.0.1:8317/v1'
 SUBQ_URL = RELAY + '/chat/completions'
 SUBQ_MODEL = 'subq/subq-savant-1.4'
 MAX_TOKENS = 200000
+# 不帶固定的 key，上游很少認出相同前綴，每則都按冷價計。
+CACHE_KEY = 'memory-conflict-wide'
 KEYS_ENV = Path.home() / '.cli-proxy-api' / 'keys.env'
 # 每百萬 token 牌價：輸入、快取輸入、輸出。
 PRICE_IN, PRICE_CACHED, PRICE_OUT = 0.10, 0.01, 0.50
@@ -120,6 +122,7 @@ def call_cost(usage, fallback):
 def ask_subq(prompt, key, effort, timeout=2400):
     """串流呼叫；推理期間串流不送資料，單次讀取逾時要放寬。上游約 30 分鐘會乾淨關閉串流且不給 finish_reason，要當失敗。"""
     body = {'model': SUBQ_MODEL, 'stream': True, 'max_tokens': MAX_TOKENS, 'reasoning_effort': effort,
+            'prompt_cache_key': CACHE_KEY,
             'messages': [{'role': 'user', 'content': prompt}]}
     req = urllib.request.Request(SUBQ_URL, data=json.dumps(body).encode(),
                                  headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',

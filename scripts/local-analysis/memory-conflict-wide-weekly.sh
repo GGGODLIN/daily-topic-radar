@@ -30,9 +30,8 @@ CURSOR="$STATE/cursor.json"
 SCRIPT="$REPO_DIR/scripts/local-analysis/memory-conflict-wide.py"
 
 caffeinate -i python3 -I "$SCRIPT" select --run-dir "$RUN" --cursor "$CURSOR" --days 7 --cap 80
-# SubQ 限時免費期間（2026-12-18 起）不靠省錢停損收手：快取沒命中照樣問完，預算放寬到 80 則全按冷價估算（約 $0.29／則）也夠用，否則每週只掃幾則就停。
-# 免費期結束時改回 --budget 3.0、--min-cache-hit 0.9。
-caffeinate -i python3 -I "$SCRIPT" scan --run-dir "$RUN" --budget "${MEMORY_CONFLICT_WIDE_BUDGET:-30}" --min-cache-hit "${MEMORY_CONFLICT_WIDE_MIN_CACHE_HIT:-0}"
+# SubQ 按量扣點數：預算與快取停損是防止單輪意外燒光餘額。
+caffeinate -i python3 -I "$SCRIPT" scan --run-dir "$RUN" --budget "${MEMORY_CONFLICT_WIDE_BUDGET:-3.0}" --min-cache-hit "${MEMORY_CONFLICT_WIDE_MIN_CACHE_HIT:-0.9}"
 python3 -I "$SCRIPT" judge --run-dir "$RUN"
 python3 -I "$SCRIPT" report --run-dir "$RUN" --date "$DATE" --out "$RUN/report.md"
 python3 -I "$SCRIPT" commit-cursor --run-dir "$RUN" --cursor "$CURSOR"
