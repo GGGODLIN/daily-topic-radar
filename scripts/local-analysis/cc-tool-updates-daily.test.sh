@@ -21,7 +21,9 @@ python3 - "$MANIFEST_DIR/cc-tool-manifest.json" "$MANIFEST_DIR/cc-tool-ignore.tx
 import json, sys
 manifest_path, ignore_path = sys.argv[1:]
 manifest = json.load(open(manifest_path))
-by_name = {item['name']: item for item in manifest}
+# 暫緩欄位隨每次拍板變動，不屬於這裡要鎖的追蹤設定。
+HOLD_FIELDS = {'hold_until', 'hold_reason', 'acknowledged_latest'}
+by_name = {item['name']: {k: v for k, v in item.items() if k not in HOLD_FIELDS} for item in manifest}
 ignore = {line.strip() for line in open(ignore_path) if line.strip() and not line.startswith('#')}
 assert by_name['steipete/tap/peekaboo'] == {
   'name': 'steipete/tap/peekaboo',
