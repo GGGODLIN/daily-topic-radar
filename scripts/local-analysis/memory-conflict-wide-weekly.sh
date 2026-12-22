@@ -31,7 +31,7 @@ SCRIPT="$REPO_DIR/scripts/local-analysis/memory-conflict-wide.py"
 
 caffeinate -i python3 -I "$SCRIPT" select --run-dir "$RUN" --cursor "$CURSOR" --days 7 --cap 80
 # SubQ 按量扣點數：預算與快取停損是防止單輪意外燒光餘額。
-caffeinate -i python3 -I "$SCRIPT" scan --run-dir "$RUN" --budget "${MEMORY_CONFLICT_WIDE_BUDGET:-3.0}" --min-cache-hit "${MEMORY_CONFLICT_WIDE_MIN_CACHE_HIT:-0.9}"
+caffeinate -i python3 -I "$SCRIPT" scan --run-dir "$RUN" --budget "${MEMORY_CONFLICT_WIDE_BUDGET:-5.0}" --min-cache-hit "${MEMORY_CONFLICT_WIDE_MIN_CACHE_HIT:-0.9}"
 python3 -I "$SCRIPT" judge --run-dir "$RUN"
 python3 -I "$SCRIPT" report --run-dir "$RUN" --date "$DATE" --out "$RUN/report.md"
 python3 -I "$SCRIPT" commit-cursor --run-dir "$RUN" --cursor "$CURSOR"

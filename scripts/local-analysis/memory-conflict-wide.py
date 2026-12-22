@@ -25,7 +25,7 @@ CHECK_WORKFLOW = Path.home() / '.claude' / 'workflows' / 'memory-conflict-check.
 RELAY = 'http://127.0.0.1:8317/v1'
 # 經 Magpie 送：用量與花費記進 Magpie 帳本和其他模型一起統計；SubQ 的 key 由 Magpie 的 subq provider 管。
 SUBQ_URL = RELAY + '/chat/completions'
-SUBQ_MODEL = 'subq/subq-savant-1.4'
+SUBQ_MODEL = 'subq/subq-savant-1.5'
 MAX_TOKENS = 200000
 # 不帶固定的 key，上游很少認出相同前綴，每則都按冷價計。
 CACHE_KEY = 'memory-conflict-wide'
