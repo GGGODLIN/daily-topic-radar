@@ -1,10 +1,11 @@
 """X / Twitter fetcher via Apify xquik X Tweet Scraper.
 
 每個 handle 各打一發：把多個 handle OR 成一條 query 時，吵的帳號會吃掉其他帳號
-的筆數上限；逐 handle 也讓單一 handle 失敗只影響自己。所有 twitter source 共用
-全域併發上限，避免多個 source 同毫秒啟動打爆 Apify concurrent-runs 上限（HTTP 402）。
+的筆數上限；逐 handle 也讓單一 handle 失敗只影響自己。所有 twitter source 與 Reddit
+備援共用 relay.py 的 Apify run 名額，避免同時啟動打爆帳號的 concurrent-runs 上限（HTTP 402）。
 
-不打第二種 shape，單一 handle 失敗也不重送；多 handle 裡單一 handle 逾時或
+不打第二種 shape，單一 handle 失敗也不重送（例外：撞到同時執行上限時 run 沒有啟動，
+由 relay.py 等待後重送）；多 handle 裡單一 handle 逾時或
 5xx 會保留其他已抓完的推文並以 TwitterFetchError 回報，避免 pipeline 整包
 重跑重複計費。maxTotalChargeUsd 是 Apify run 的 query 參數，不是 actor input；
 它只限制這次 run 的 actor 計費，不保證平台額外費也被這個數字封頂。
@@ -19,7 +20,7 @@ import httpx
 from social_info._time import utcnow
 from social_info.config import SourceConfig
 from social_info.fetchers.base import Item
-from social_info.fetchers.relay import apify_post_url
+from social_info.fetchers.relay import apify_error_detail, apify_post_url, post_apify_run
 from social_info.url_utils import canonical_url
 
 ACTOR_ID = "xquik~x-tweet-scraper"
@@ -29,9 +30,6 @@ API_URL = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
 # 這個數字不是平台附加費的上限。
 _MAX_TOTAL_CHARGE_USD = 0.01
 
-# 避免 6 個 twitter_* source 同毫秒並發打爆 Apify concurrent-runs 上限（402）。
-MAX_CONCURRENT_REQUESTS = 2
-
 # 客戶端逾時不會中止 Apify 上的 run。actor 內部重試可能拖很久（前一家 ScrapeBadger 實測約
 # 20 分鐘），被放棄的 run 會留在 Apify 佔同時執行名額，累積到上限就連鎖觸發 402。
 # run timeout 必須比客戶端早到期，讓 Apify 自己中止 run，並回 400 run-failed（TIMED-OUT）。
@@ -39,7 +37,6 @@ RUN_TIMEOUT_SECS = 165
 CLIENT_TIMEOUT_SECS = 180.0
 
 CONSECUTIVE_400_TRIP_THRESHOLD = 3
-_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 _STOP_STATUS_CODES = frozenset({401, 402, 403})
 
 
@@ -74,15 +71,6 @@ class TwitterFetchError(RuntimeError):
         self.kept = list(kept or [])
 
 
-def _get_semaphore() -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    sem = _SEMAPHORES.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
-        _SEMAPHORES[loop] = sem
-    return sem
-
-
 def _get_breaker() -> _CircuitBreaker:
     loop = asyncio.get_running_loop()
     breaker = _BREAKERS.get(loop)
@@ -92,28 +80,9 @@ def _get_breaker() -> _CircuitBreaker:
     return breaker
 
 
-def _extract_apify_error_detail(resp: httpx.Response) -> str:
-    try:
-        body = resp.json()
-    except (ValueError, TypeError):
-        return ""
-    if not isinstance(body, dict):
-        return ""
-    err = body.get("error")
-    if not isinstance(err, dict):
-        return ""
-    err_type = str(err.get("type") or "").strip()
-    err_msg = str(err.get("message") or "").strip()
-    parts = [part for part in (err_type, err_msg) if part]
-    if not parts:
-        return ""
-    joined = " ".join(": ".join(parts).split())
-    return joined[:120]
-
-
 def _format_handle_error(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        detail = _extract_apify_error_detail(exc.response)
+        detail = apify_error_detail(exc.response)
         if detail:
             return f"HTTP {exc.response.status_code}: {detail}"
         return f"HTTP {exc.response.status_code}"
@@ -228,10 +197,15 @@ async def _post(
     http: httpx.AsyncClient, url: str, params: dict | None, payload: dict
 ) -> list:
     breaker = _get_breaker()
-    async with _get_semaphore():
+
+    def _abort_if_tripped() -> None:
         if breaker.tripped:
             raise _CircuitBreakerOpen("HTTP 400 circuit breaker")
-        resp = await http.post(url, params=params, json=payload, timeout=CLIENT_TIMEOUT_SECS)
+
+    resp = await post_apify_run(
+        http, url, params=params, payload=payload, timeout=CLIENT_TIMEOUT_SECS,
+        before_post=_abort_if_tripped,
+    )
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):

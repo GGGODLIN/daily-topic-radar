@@ -8,8 +8,8 @@ import pytest
 
 from social_info.config import Config, SourceConfig
 from social_info.db import Database
+from social_info.fetchers.relay import MAX_CONCURRENT_APIFY_RUNS
 from social_info.fetchers.twitter import (
-    MAX_CONCURRENT_REQUESTS,
     TwitterFetchError,
     fetch,
 )
@@ -305,7 +305,7 @@ async def test_fetch_twitter_http_error_is_not_retried_and_keeps_partial(httpx_m
 
 @pytest.mark.asyncio
 async def test_fetch_twitter_402_stops_remaining_handles(httpx_mock, monkeypatch):
-    """402 立即停止剩餘 handle，不繼續撞配額／併發上限，但保留前面已抓到的推文。"""
+    """非併發上限的 402（例如額度用盡）立即停止剩餘 handle，但保留前面已抓到的推文。"""
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
     fixture = json.loads(FIXTURE.read_text())
     httpx_mock.add_response(
@@ -315,13 +315,33 @@ async def test_fetch_twitter_402_stops_remaining_handles(httpx_mock, monkeypatch
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         status_code=402,
-        json={"error": "concurrent-runs-limit-exceeded"},
+        json={"error": {"type": "not-enough-credit", "message": "out of credit"}},
     )
     async with httpx.AsyncClient() as client:
         with pytest.raises(TwitterFetchError, match=r"stopped on HTTP 402") as exc:
             await fetch(_cfg(["sama", "karpathy", "simonw"], per_handle_limit=10), client)
     assert len(httpx_mock.get_requests()) == 2
     assert len(exc.value.kept) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_concurrency_402_is_retried_instead_of_stopping(httpx_mock, monkeypatch):
+    """撞到同時執行上限時 run 沒有啟動，等一下重送，不把後面的 handle 整批放棄。"""
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    fixture = json.loads(FIXTURE.read_text())
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        status_code=402,
+        json={"error": {"type": "concurrent-runs-limit-exceeded", "message": "limit of 5 concurrent Actor runs"}},
+    )
+    httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=fixture)
+    httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=[])
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(["sama", "karpathy"], per_handle_limit=10), client)
+
+    assert len(httpx_mock.get_requests()) == 3
+    assert len(items) == 1
 
 
 @pytest.mark.asyncio
@@ -354,7 +374,7 @@ async def test_fetch_twitter_partial_timeout_kept_in_pipeline_without_retry(tmp_
 
 @pytest.mark.asyncio
 async def test_fetch_twitter_global_concurrency_is_capped(monkeypatch):
-    """多支 twitter source 同時執行時，全域併發請求數不得超過 MAX_CONCURRENT_REQUESTS。"""
+    """多支 twitter source 同時執行時，全域併發請求數不得超過 MAX_CONCURRENT_APIFY_RUNS。"""
     import asyncio
 
     from social_info.fetchers import twitter as twitter_mod
@@ -364,6 +384,9 @@ async def test_fetch_twitter_global_concurrency_is_capped(monkeypatch):
     max_in_flight = 0
 
     class _FakeResp:
+        status_code = 200
+        text = "[]"
+
         def raise_for_status(self):
             return None
 
@@ -385,7 +408,7 @@ async def test_fetch_twitter_global_concurrency_is_capped(monkeypatch):
         for i in range(6)
     ]
     await asyncio.gather(*(twitter_mod.fetch(s, client) for s in sources))
-    assert max_in_flight == MAX_CONCURRENT_REQUESTS
+    assert max_in_flight == MAX_CONCURRENT_APIFY_RUNS
 
 
 @pytest.mark.asyncio

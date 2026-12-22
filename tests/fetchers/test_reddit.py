@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from social_info.config import SourceConfig
-from social_info.fetchers import reddit
+from social_info.fetchers import reddit, relay
 from social_info.fetchers.reddit import ArcticShiftOverloadError, RedditFallbackError, fetch
 from social_info.pipeline import classify_error
 
@@ -419,6 +419,43 @@ async def test_both_paths_failing_reports_both_and_is_not_retried(httpx_mock, mo
     assert "Arctic Shift" in message and "429" in message
     assert "Apify" in message and "502" in message
     assert classify_error(exc.value) == "persistent_error"
+
+
+_CONCURRENCY_402 = {
+    "error": {
+        "type": "concurrent-runs-limit-exceeded",
+        "message": "By launching this job you will exceed your limit of 5 concurrent Actor runs.",
+    }
+}
+
+
+@pytest.mark.asyncio
+async def test_apify_concurrency_402_waits_and_retries(httpx_mock, monkeypatch):
+    """2026-12-22 r/singularity：同時執行數滿了、run 沒有啟動，等一下重送即可。"""
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, json={"data": []})
+    _add_apify(httpx_mock, status_code=402, json=_CONCURRENCY_402)
+    _add_apify(httpx_mock, json=json.loads(APIFY_FIXTURE.read_text()))
+
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(limit=2), client)
+
+    assert [it.metadata["id"] for it in items] == ["1yp6p2z", "1ypebvq"]
+    assert len(httpx_mock.get_requests()) == 3
+
+
+@pytest.mark.asyncio
+async def test_persistent_concurrency_402_names_the_apify_error_type(httpx_mock, monkeypatch):
+    """錯誤訊息要寫出 Apify 回的原因，避免把併發上限誤判成額度用盡。"""
+    _enable_apify(monkeypatch)
+    _add_search(httpx_mock, json={"data": []})
+    _add_apify(httpx_mock, status_code=402, json=_CONCURRENCY_402, is_reusable=True)
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(RedditFallbackError, match="concurrent-runs-limit-exceeded"):
+            await fetch(_cfg(), client)
+
+    assert len(httpx_mock.get_requests()) == 1 + 1 + len(relay.CONCURRENCY_RETRY_DELAYS_SECS)
 
 
 @pytest.mark.asyncio

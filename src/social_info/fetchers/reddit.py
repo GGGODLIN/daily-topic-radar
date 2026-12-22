@@ -20,7 +20,8 @@ Apify fallback: Arctic Shift stopped ingesting on 2026-12-17 after Reddit
 started blocking it. When it returns no posts, or fails before any page
 arrived, we pay for one `automation-lab~reddit-scraper` run (top of the day)
 instead of rendering the subreddit empty. Free Arctic Shift stays first so the
-Apify bill only accrues while it is down.
+Apify bill only accrues while it is down. Apify runs share the account-wide run
+slots in `relay.py` with the X fetcher.
 """
 import asyncio
 import html
@@ -34,7 +35,7 @@ import httpx
 from social_info._time import safe_utcfromtimestamp, utcnow
 from social_info.config import SourceConfig
 from social_info.fetchers.base import Item
-from social_info.fetchers.relay import apify_post_url
+from social_info.fetchers.relay import apify_error_detail, apify_post_url, post_apify_run
 from social_info.url_utils import canonical_url
 
 ARCTIC_SHIFT_SEARCH_URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
@@ -261,7 +262,9 @@ async def _fetch_search_page(
 
 def _describe_error(exc: BaseException) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code}"
+        detail = apify_error_detail(exc.response)
+        status = f"HTTP {exc.response.status_code}"
+        return f"{status}: {detail}" if detail else status
     detail = str(exc).strip()
     return f"{type(exc).__name__}: {detail[:120]}" if detail else type(exc).__name__
 
@@ -315,7 +318,9 @@ async def _fetch_apify(
         "maxPostsPerSource": limit,
         "includeComments": False,
     }
-    resp = await http.post(url, params=query, json=payload, timeout=APIFY_CLIENT_TIMEOUT_SECS)
+    resp = await post_apify_run(
+        http, url, params=query, payload=payload, timeout=APIFY_CLIENT_TIMEOUT_SECS
+    )
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):

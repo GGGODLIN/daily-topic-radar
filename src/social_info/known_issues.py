@@ -26,7 +26,8 @@ _REDDIT_HINT = (
     "automation-lab~reddit-scraper 補抓（每版約 US$0.015）。若回 422（ArcticShiftOverloadError，fetcher 已同頁退避重試最多 2 次仍過載；"
     "後面頁失敗時保留前面頁已抓到的項目，不叫 Apify）或 429/5xx，多半是 Arctic Shift 上游限流、過載或維護，稍後跑 "
     "`uv run python -m social_info --retry-failures` 補抓。RedditFallbackError = Arctic Shift 與 Apify 都失敗，"
-    "先查 relay `/status` 額度與 actor 狀態，不要盲目重跑整包（每次重跑都會再付一次 Apify）。"
+    "訊息帶 concurrent-runs-limit-exceeded 是撞到 Apify 同時執行上限（fetcher 已自動等待重送；這種 402 表示 run 沒有啟動），"
+    "其他原因先查 relay `/status` 額度與 actor 狀態，不要盲目重跑整包（每次重跑都會再付一次 Apify）。"
 )
 
 _TWITTER_HINT = (
