@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """memory-conflict-wide.py 確定性部分的測試：挑新筆記、計費、成功判定、快照與引文核對、串流斷線判失敗。不呼叫 SubQ 或判官。"""
+import argparse
+import contextlib
 import datetime as dt
+import functools
 import http.server
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -10,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location('mcw', HERE / 'memory-conflict-wide.py')
@@ -71,6 +76,42 @@ class BacklogTest(unittest.TestCase):
         asked = self.drain(['2026-12-05T10:00:00+08:00'] + ['2026-12-06T10:00:00+08:00'] * 4
                            + ['2026-12-07T10:00:00+08:00'], 3)
         self.assertEqual([len(run) for run in asked], [5, 1])
+
+    def test_weeks_that_stop_early_still_reach_every_note(self):
+        """真的走 select → report → commit-cursor：每輪只問成功 2 則就停，仍要全部輪到，中文檔名也算。"""
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d).resolve() / 'claude'
+            mem, runs, cursor = repo / 'memory', Path(d) / 'runs', Path(d) / 'cursor.json'
+            mem.mkdir(parents=True)
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.email', 't@t')
+            git(repo, 'config', 'user.name', 't')
+            for i in range(9):
+                (mem / f'筆記{i}.md').write_text(str(i))
+                git(repo, 'add', '.')
+                git(repo, 'commit', '-qm', 'x', date=f'2026-12-0{i // 3 + 5}T10:00:00Z')
+            cursor.write_text(json.dumps({'window_end': '2026-12-05T00:00:00+00:00'}))
+            args = argparse.Namespace(cursor=str(cursor), days=7, cap=4)
+            answer = {'error': None, 'finish': 'stop', 'text': '{"findings": []}'}
+            asked = []
+            with mock.patch.multiple(mcw, MEMORY=mem, CLAUDE_REPO=repo, current_notes=lambda: sorted(mem.glob('*.md')),
+                                     new_notes=functools.partial(mcw.new_notes, repo=repo), rules_text=lambda: 'r'):
+                for week in range(6):
+                    run = runs / f'w{week}'
+                    args.run_dir = str(run)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        mcw.cmd_select(args)
+                    focus = json.loads((run / 'focus.json').read_text())
+                    (run / 'focus').mkdir()
+                    for f in focus[:2]:
+                        asked.append(f)
+                        mcw.record_path(run, f).write_text(json.dumps({'focus': f, **answer}))
+                    state = json.loads((run / 'state.json').read_text())
+                    (run / 'state.json').write_text(json.dumps({**state, 'scan_complete': len(focus) <= 2}))
+                    (run / 'report.md').write_text('r')
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        mcw.cmd_commit_cursor(args)
+        self.assertEqual(sorted(Path(f).name for f in asked), [f'筆記{i}.md' for i in range(9)])
 
     def test_within_cap_keeps_all_and_moves_to_now(self):
         focus = [('a', dt.datetime.fromisoformat('2026-12-05T10:00:00+08:00'))]

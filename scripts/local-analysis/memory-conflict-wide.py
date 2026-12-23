@@ -54,14 +54,15 @@ def current_notes(root=MEMORY):
 
 def new_notes(since, until, notes, repo=CLAUDE_REPO):
     """since～until 之間在 git 新增、目前仍是現行筆記的 [(檔, 新增時間)]，舊到新；修改不算（批次修補會讓修改量灌水）。"""
-    out = subprocess.run(['git', '-C', str(repo), 'log', f'--since={since}', f'--until={until}',
+    # quotepath 預設會把中文檔名輸出成跳脫字串，對不上現行筆記。
+    out = subprocess.run(['git', '-C', str(repo), '-c', 'core.quotepath=false', 'log', f'--since={since}', f'--until={until}',
                           '--diff-filter=A', '--name-only', '--format=@%cI', '--', 'memory'],
                          capture_output=True, text=True, check=True).stdout
     live = {p.resolve() for p in notes}
     added, when = {}, None
     for line in out.splitlines():
         if line.startswith('@'):
-            when = dt.datetime.fromisoformat(line[1:])
+            when = dt.datetime.fromisoformat(line[1:].replace('Z', '+00:00'))  # 排程的 Python 3.9 不認得 Z
         elif line.strip() and (p := (repo / line.strip()).resolve()) in live:
             added[p] = max(when, added.get(p, when))
     return sorted(added.items(), key=lambda x: x[1])
@@ -74,6 +75,12 @@ def take_oldest(focus, cap, until):
     last = focus[cap - 1][1]
     # 同一秒新增的一起收：git 的時間只到秒，窗尾切在中間會漏掉另一半。
     return [p for p, when in focus if when <= last], (last + dt.timedelta(seconds=1)).isoformat(timespec='seconds')
+
+
+def already_asked(runs):
+    """以前各輪問成功且已寫進報告的筆記。提前停止的那輪不推進窗尾，不排除就會每週重問最舊那幾則、後面的輪不到。"""
+    recs = (load_json(p, {}) for r in runs.glob('*/report.md') for p in (r.parent / 'focus').glob('*.json'))
+    return {rec['focus'] for rec in recs if succeeded(rec)}
 
 
 def build_corpus(notes):
@@ -219,7 +226,8 @@ def cmd_select(a):
     since = cursor.get('window_end') or (now - dt.timedelta(days=a.days)).isoformat(timespec='seconds')
     until = now.isoformat(timespec='seconds')
     notes = current_notes()
-    focus = new_notes(since, until, notes)
+    asked = already_asked(run.parent)
+    focus = [(p, when) for p, when in new_notes(since, until, notes) if str(p) not in asked]
     kept, until = take_oldest(focus, a.cap, until)
     # focus.json 是續跑標記，最後才寫；語料、規則、窗口都先落檔，中斷後重跑會從頭初始化。
     write_atomic(run / 'corpus.txt', build_corpus(notes))
@@ -428,7 +436,7 @@ def cmd_report(a):
 
 
 def cmd_commit_cursor(a):
-    """整輪掃完且報告寫好才推進窗尾；沒掃完就停在原處，下輪從同一起點補選（已問過的會再問一次）。不往回推。"""
+    """整輪掃完且報告寫好才推進窗尾；沒掃完就停在原處，下輪從同一起點補選還沒問過的。不往回推。"""
     run = Path(a.run_dir)
     state = load_json(run / 'state.json', {})
     old = load_json(Path(a.cursor), {}).get('window_end')
