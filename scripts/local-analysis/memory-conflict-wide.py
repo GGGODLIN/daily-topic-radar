@@ -53,17 +53,27 @@ def current_notes(root=MEMORY):
 
 
 def new_notes(since, until, notes, repo=CLAUDE_REPO):
-    """since～until 之間在 git 新增、目前仍是現行筆記的檔，新到舊；修改不算（批次修補會讓修改量灌水）。"""
+    """since～until 之間在 git 新增、目前仍是現行筆記的 [(檔, 新增時間)]，舊到新；修改不算（批次修補會讓修改量灌水）。"""
     out = subprocess.run(['git', '-C', str(repo), 'log', f'--since={since}', f'--until={until}',
-                          '--diff-filter=A', '--name-only', '--format=', '--', 'memory'],
+                          '--diff-filter=A', '--name-only', '--format=@%cI', '--', 'memory'],
                          capture_output=True, text=True, check=True).stdout
     live = {p.resolve() for p in notes}
-    picked = []
+    added, when = {}, None
     for line in out.splitlines():
-        p = (repo / line.strip()).resolve() if line.strip() else None
-        if p and p in live and p not in picked:
-            picked.append(p)
-    return picked
+        if line.startswith('@'):
+            when = dt.datetime.fromisoformat(line[1:])
+        elif line.strip() and (p := (repo / line.strip()).resolve()) in live:
+            added[p] = max(when, added.get(p, when))
+    return sorted(added.items(), key=lambda x: x[1])
+
+
+def take_oldest(focus, cap, until):
+    """取最舊的 cap 則，回傳 (入選, 窗尾)。窗尾只推到最後入選那則，其餘留給下輪；跳到現在會讓沒問過的永久漏掉。"""
+    if not cap or len(focus) <= cap:
+        return [p for p, _ in focus], until
+    last = focus[cap - 1][1]
+    # 同一秒新增的一起收：git 的時間只到秒，窗尾切在中間會漏掉另一半。
+    return [p for p, when in focus if when <= last], (last + dt.timedelta(seconds=1)).isoformat(timespec='seconds')
 
 
 def build_corpus(notes):
@@ -210,12 +220,12 @@ def cmd_select(a):
     until = now.isoformat(timespec='seconds')
     notes = current_notes()
     focus = new_notes(since, until, notes)
-    kept = focus[:a.cap] if a.cap else focus  # 新到舊，超過上限留最新的；略過數寫進報告。
+    kept, until = take_oldest(focus, a.cap, until)
     # focus.json 是續跑標記，最後才寫；語料、規則、窗口都先落檔，中斷後重跑會從頭初始化。
     write_atomic(run / 'corpus.txt', build_corpus(notes))
     write_atomic(run / 'rules.txt', rules_text())
     state = {'window_start': since, 'window_end': until, 'selected': len(kept),
-             'dropped_over_cap': len(focus) - len(kept), 'notes_in_corpus': len(notes)}
+             'left_for_next_run': len(focus) - len(kept), 'notes_in_corpus': len(notes)}
     write_atomic(run / 'state.json', json.dumps(state, ensure_ascii=False, indent=1))
     write_atomic(run / 'focus.json', json.dumps([str(p) for p in kept], ensure_ascii=False, indent=1))
     print(json.dumps(state, ensure_ascii=False))
@@ -397,7 +407,7 @@ def cmd_report(a):
     not_real = sum(1 for r in rows if (r['verdict'] or {}).get('verdict') == 'not')
     judge_err = sum(1 for r in rows if r['error'])
     lines = [f'# 每週跨批記憶矛盾補掃 {a.date}', '',
-             f'- 焦點：{state.get("window_start")} 之後新寫的筆記 {state.get("selected")} 則（超過上限略過 {state.get("dropped_over_cap", 0)} 則），'
+             f'- 焦點：{state.get("window_start")} 到 {state.get("window_end")} 新寫的筆記 {state.get("selected")} 則（超過上限，留到下輪 {state.get("left_for_next_run", 0)} 則），'
              f'全庫 {state.get("notes_in_corpus")} 則當背景。',
              f'- SubQ：有答 {answered}、失敗 {failed}、未問 {len(focus) - answered - failed}；花費約 ${state.get("spent_usd", 0):.2f}（依 usage 與牌價估算，缺 usage 的嘗試以預留額計）。'
              + (f' 提前停止：{state["scan_stop_reason"]}。' if state.get('scan_stop_reason') else ''),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """memory-conflict-wide.py 確定性部分的測試：挑新筆記、計費、成功判定、快照與引文核對、串流斷線判失敗。不呼叫 SubQ 或判官。"""
+import datetime as dt
 import http.server
 import importlib.util
 import json
@@ -22,7 +23,7 @@ def git(repo, *args, date=None):
 
 
 class NewNotesTest(unittest.TestCase):
-    def test_added_in_window_newest_first_and_only_live_notes(self):
+    def test_added_in_window_oldest_first_and_only_live_notes(self):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d).resolve()
             mem = repo / 'memory'
@@ -43,7 +44,38 @@ class NewNotesTest(unittest.TestCase):
             git(repo, 'add', '-A')
             git(repo, 'commit', '-qm', 'second', date='2026-12-03T00:00:00')
             got = mcw.new_notes('2026-11-28T00:00:00', '2026-12-04T00:00:00', mcw.current_notes(mem), repo=repo)
-            self.assertEqual([p.name for p in got], ['z_second.md', 'a_first.md'])
+            self.assertEqual([p.name for p, _ in got], ['a_first.md', 'z_second.md'])
+
+
+class BacklogTest(unittest.TestCase):
+    """積壓超過上限時，每則都要輪到，不能因為窗尾跳到現在而永久漏掉。"""
+
+    def drain(self, times, cap):
+        notes = [(f'n{i:03d}', dt.datetime.fromisoformat(t)) for i, t in enumerate(times)]
+        now, since, asked = '2026-12-24T22:00:00+08:00', notes[0][1], []
+        for _ in range(len(notes) + 1):
+            kept, until = mcw.take_oldest([n for n in notes if n[1] >= since], cap, now)
+            asked.append(kept)
+            if until == now:
+                return asked
+            since = dt.datetime.fromisoformat(until)
+        self.fail('backlog never drained')
+
+    def test_every_note_is_asked_once_oldest_first(self):
+        times = [f'2026-12-{d:02d}T10:00:{s:02d}+08:00' for d in range(5, 20) for s in range(3)]
+        asked = self.drain(times, 10)
+        self.assertEqual([n for run in asked for n in run], [f'n{i:03d}' for i in range(45)])
+        self.assertGreater(len(asked), 4)
+
+    def test_notes_added_in_the_same_second_stay_together(self):
+        asked = self.drain(['2026-12-05T10:00:00+08:00'] + ['2026-12-06T10:00:00+08:00'] * 4
+                           + ['2026-12-07T10:00:00+08:00'], 3)
+        self.assertEqual([len(run) for run in asked], [5, 1])
+
+    def test_within_cap_keeps_all_and_moves_to_now(self):
+        focus = [('a', dt.datetime.fromisoformat('2026-12-05T10:00:00+08:00'))]
+        self.assertEqual(mcw.take_oldest(focus, 1, 'now'), (['a'], 'now'))
+        self.assertEqual(mcw.take_oldest(focus * 3, 0, 'now'), (['a'] * 3, 'now'))
 
 
 class CostAndParseTest(unittest.TestCase):
