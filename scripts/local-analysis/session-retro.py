@@ -3301,7 +3301,8 @@ def build_stage_args(args, plan, run):
         if critic_context["source_split"] and "verify-source" in reused:
           reused.extend(item["unit"] for item in items if item["unit"].startswith("verify-source-p") and item["unit"] not in reused)
       failures.extend({"unit": unit["unit"], "errors": unit["errors"],
-                       **({"quote_failures": unit["quote_failures"]} if unit.get("quote_failures") else {})}
+                       **({"quote_failures": unit["quote_failures"]} if unit.get("quote_failures") else {}),
+                       **({"cyber_blocked": True} if unit.get("cyber_blocked") else {})}
                       for unit in previous["units"] if not unit["pass"])
       failures.extend(parts_failed)
       report_paths = {item["unit"]: Path(item["report_path"]) for item in items if item["unit"] not in reused}
@@ -3371,6 +3372,9 @@ def build_stage_args(args, plan, run):
     payload["items"] = sent
     if later:
       payload["next_wave"] = [item["unit"] for item in later]
+  # agent() returns null on a refusal, so the script cannot tell it from other losses; the transcript can.
+  blocked = {failure["unit"] for failure in failures if failure.get("cyber_blocked")}
+  payload["items"] = [{**item, "cyber_blocked": True} if item["unit"] in blocked else item for item in payload["items"]]
   # F24: with nothing left to send, writing a script only invites dispatching an empty Workflow.
   script = str(script_path) if payload["items"] else None
   if script:
@@ -3495,18 +3499,21 @@ def transcript_agents(directories, only=None):
       uses = {}
       results = {}
       messages = {}
-      prompt = None
+      prompt = ""
+      answered = False
       ended_with = None
       for _, row, error in records(path):
         require(not error, "malformed agent transcript: " + str(path))
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         if row.get("type") == "assistant" and message.get("id"):
           messages[message["id"]] = message.get("usage")
-        # F33: keep the first prompt and a closing runtime error, so a missing report can say why the seat stopped.
-        if row.get("type") == "user" and prompt is None:
-          prompt = message.get("content") if isinstance(message.get("content"), str) else " ".join(
-            block.get("text", "") for block in message.get("content") or [] if isinstance(block, dict) and block.get("type") == "text")
+        # F33: keep the opening messages and a closing runtime error, so a missing report can say why the seat stopped.
+        # The work order is the second message: the harness relays the user's request ahead of it.
+        if row.get("type") == "user" and not answered:
+          prompt += "\n" + (message.get("content") if isinstance(message.get("content"), str) else " ".join(
+            block.get("text", "") for block in message.get("content") or [] if isinstance(block, dict) and block.get("type") == "text"))
         if row.get("type") == "assistant":
+          answered = True
           ended_with = " ".join(block.get("text", "") for block in message.get("content") or []
                                 if isinstance(block, dict) and block.get("type") == "text") if message.get("model") == "<synthetic>" else None
         blocks = message.get("content", [])
@@ -3527,7 +3534,7 @@ def transcript_agents(directories, only=None):
         operations.append({"name": use.get("name"), "input": use.get("input", {}),
                            "text": result_text(result.get("content")), "tool_id": key})
       agents.append({"path": str(path.resolve()), "operations": operations, "messages": messages, "tool_ids": set(uses),
-                     "prompt": prompt or "", "ended_with": ended_with})
+                     "prompt": prompt, "ended_with": ended_with})
   return agents
 
 
@@ -3612,6 +3619,21 @@ def rule_review(agent, item, report, basis, events):
       return {**pending, "reason": "invalid-opportunity"}
     opportunities.add(label)
   return {"status": "checked", "opportunities": sorted(opportunities)}
+
+
+# Same wording as CYBER_POLICY_RE in retro-workflow.js.
+CYBER_REFUSAL = re.compile(r"cyber_policy|flagged for possible cybersecurity risk", re.I)
+CYBER_RECEIPT = ":cyber-refused"
+
+
+def cyber_refusals(agents, item):
+  """Receipts for this unit's seats that the provider's cyber filter ended.
+
+  ended_with is only set from the runtime's own closing error, so a seat quoting the wording does not count.
+  Every other error (timeout, 429, 503, masked 400) stays unreturned: the request may still have run.
+  """
+  return {agent["path"] + CYBER_RECEIPT for agent in agents
+          if CYBER_REFUSAL.search(agent.get("ended_with") or "") and str(item["report_path"]) in agent.get("prompt", "")}
 
 
 def reading_line_gaps(agent, item):
@@ -3814,8 +3836,23 @@ def bash_report(operation, item):
   return None
 
 
+def edit_problem(state, fields, repair):
+  """Why this Edit cannot be replayed on the reconstructed report, or None when it can."""
+  old, new = fields.get("old_string"), fields.get("new_string")
+  if not isinstance(old, str) or not old or not isinstance(new, str):
+    return "old_string or new_string is missing"
+  if repair and fields.get("replace_all"):
+    return "replace_all is not accepted from a repair seat"
+  count = state.count(old)
+  return None if count == 1 or (count and fields.get("replace_all")) else f"old_string matched {count} times"
+
+
+UNCOUNTED_EDIT = "report Edit not counted"
+
+
 def report_writer(agents, item):
   candidates = []
+  uncounted = []
   expected_path = Path(item["report_path"]).resolve()
   for agent_index, agent in enumerate(agents):
     paths = []
@@ -3862,11 +3899,12 @@ def report_writer(agents, item):
         elif op["name"] == "Write":
           state = fields.get("content")
         elif isinstance(state, str) and isinstance(fields.get("old_string"), str) and isinstance(fields.get("new_string"), str):
-          old = fields["old_string"]
-          if not old or (state.count(old) != 1 and not fields.get("replace_all")) or old not in state:
+          problem = edit_problem(state, fields, repair=False)
+          if problem:
+            uncounted.append((agent, op, problem))
             state = None
             break
-          state = state.replace(old, fields["new_string"], -1 if fields.get("replace_all") else 1)
+          state = state.replace(fields["old_string"], fields["new_string"], -1 if fields.get("replace_all") else 1)
       if state is None:
         continue
       for later in agents[agent_index + 1:]:
@@ -3874,11 +3912,12 @@ def report_writer(agents, item):
           fields = op["input"]
           if op["name"] != "Edit" or operation_path(op) != target:
             continue
-          old, new = fields.get("old_string"), fields.get("new_string")
-          if not isinstance(old, str) or not old or not isinstance(new, str) or state.count(old) != 1 or fields.get("replace_all"):
+          problem = edit_problem(state, fields, repair=True)
+          if problem:
+            uncounted.append((later, op, problem))
             state = None
             break
-          state = state.replace(old, new, 1)
+          state = state.replace(fields["old_string"], fields["new_string"], 1)
         if state is None:
           break
       if state is not None:
@@ -3894,6 +3933,8 @@ def report_writer(agents, item):
     endings = list(dict.fromkeys(agent["ended_with"] for agent in agents if agent.get("ended_with")
                                  and str(item["report_path"]) in agent.get("prompt", "")))
     require(False, "no successful report Write/Edit/Bash evidence with matching identity and artifact"
+            + "".join(f"; {UNCOUNTED_EDIT}: {Path(agent['path']).name} {op['tool_id']}: {problem}; no later Edit can restore this report"
+                      for agent, op, problem in uncounted[:2])
             + (f"; the seat ended with: {' | '.join(text[:200] for text in endings[:2])}" if endings else ""))
   # Later transcript arguments are repair attempts; never union another writer's Read evidence.
   return candidates[-1]
@@ -4643,6 +4684,16 @@ def normalize_record_evidence(records, item, canonical):
     raise EvidenceErrors(failures)
 
 
+def unmatched_quotes(report, item, canonical):
+  try:
+    normalize_record_evidence(report_records(copy.deepcopy(report)), item, canonical)
+  except EvidenceErrors as misses:
+    return [failure["error"] for failure in misses.failures]
+  except ValueError as error:
+    return [str(error)]
+  return []
+
+
 def evidence_list(record):
   evidence = record.get("evidence")
   if isinstance(evidence, dict):
@@ -5356,7 +5407,11 @@ def check_report(report, item, stage, canonical, *, plan=None, assigned=None):
   require(isinstance(report.get(record_key), list), record_key + " must be an array; missing/null is not zero")
   require(not report.get("overflow"), "overflow requires partial coverage")
   if stage != "verify":
-    check_tracking_shape(report)
+    try:
+      check_tracking_shape(report)
+    except Invalid as shape:
+      # A repair round is scarce: name the unmatched quotes along with the field errors, not one round later.
+      raise Invalid("; ".join([str(shape), *unmatched_quotes(report, item, canonical)])) from None
   normalized = copy.deepcopy(report)
   normalized.pop("subagent_adoptions", None)
   all_records = report_records(normalized)
@@ -6370,13 +6425,21 @@ def validate_stage(args, plan, run):
         unit["errors"].append(msg)
       # A reader that wrote its own report path but broke the JSON did return; counting it as unreturned
       # would hold the whole dispatch at awaiting-current-wave with no way to retry it.
-      if managed and entry and "JSON parse error" in msg:
+      if managed and entry and ("JSON parse error" in msg or UNCOUNTED_EDIT in msg):
         prior_writes = set(entry.get("previous_writes", []))
         report_target = Path(item["report_path"]).resolve()
         writes = {f"{writer['path']}:{op['tool_id']}" for writer in agents for op in writer["operations"]
                   if op["name"] in {"Write", "Edit"} and operation_path(op) == report_target}
         if writes - prior_writes:
           unit.update(reading_returned=True, reading_writes=sorted(writes | prior_writes))
+      refusals = cyber_refusals(agents, item)
+      if managed and entry:
+        prior_writes = set(entry.get("previous_writes", []))
+        if refusals - prior_writes:
+          unit.update(reading_returned=True, reading_writes=sorted(refusals | prior_writes | set(unit.get("reading_writes", []))))
+        refusals |= {write for write in prior_writes if write.endswith(CYBER_RECEIPT)}
+      if refusals:
+        unit["cyber_blocked"] = True
       # No new writer is not evidence of failure of a previously validated, unchanged unit.
       if previous and not any(Path(a["path"]) == Path(p.get("agent", "")) for a in agents for p in previous["units"] if p["unit"] == item["unit"]):
         prior = next((p for p in previous["units"] if p["unit"] == item["unit"] and p["pass"]), None)

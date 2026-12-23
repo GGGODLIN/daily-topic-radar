@@ -2155,6 +2155,103 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     failed = self.validate(path, "reading", [folder], code=2)
     self.assertIn("Prompt is too long", " ".join(failed["units"][0]["errors"]))
 
+  def refused_seat(self, item, text):
+    folder = self.new("seat-refused")
+    folder.mkdir()
+    # Real seats (CC 2.1.355) get a relayed user request first and the work order as a second message.
+    rows = [{"type": "user", "message": {"role": "user", "content": "[Workflow harness — user request] go"}},
+            {"type": "user", "message": {"role": "user", "content": "[Workflow harness — computed task] report_path=" + item["report_path"]}},
+            {"type": "assistant", "message": {"id": "m1", "model": "<synthetic>", "role": "assistant",
+                                              "content": [{"type": "text", "text": text}]}}]
+    (folder / "agent-refused.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return folder
+
+  def test_cyber_refused_reader_is_a_returned_failure_and_retries_on_the_fallback_model(self):
+    # 2026-12-22 s37-u01: agent() returned null on the refusal, so the in-script fallback never ran, and the
+    # refused unit then held the other 15 confirmed failures at awaiting-current-wave.
+    refusal = "API Error: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request."
+    path, _ = self.prepare([user("go")])
+    item, = self.stage(path, "reading")["items"]
+    refused = self.refused_seat(item, refusal)
+    self.validate(path, "reading", [refused], code=2)
+    retry = self.stage(path, "reading")
+    self.assertEqual([row["kind"] for row in retry["reading_dispatch"]], ["confirmed-retry"])
+    self.assertEqual([row.get("cyber_blocked") for row in retry["items"]], [True])
+    # The same refusal cannot authorize a second retry.
+    self.validate(path, "reading", [refused], code=2)
+    again = self.stage(path, "reading")
+    self.assertEqual((again["items"], again["reading_gaps"][0]["status"]), ([], "awaiting-readback"))
+    # A fallback seat that returns a failing report keeps the unit off the model that refused it.
+    partial = self.transcript(retry["items"][0], self.report(item, status="partial"))
+    self.validate(path, "reading", [refused, partial], code=2)
+    self.assertEqual([row.get("cyber_blocked") for row in self.stage(path, "reading")["items"]], [True])
+
+  def test_one_cyber_refused_unit_does_not_hold_the_other_confirmed_failures(self):
+    self.source("other", [user("second session", uuid="other")])
+    path, _ = self.prepare([user("go")])
+    first, second = self.stage(path, "reading")["items"]
+    refused = self.refused_seat(first, "API Error: This content was flagged for possible cybersecurity risk.")
+    failed = self.transcript(second, self.report(second, status="partial"))
+    self.validate(path, "reading", [refused, failed], code=2)
+    retry = self.stage(path, "reading")
+    self.assertEqual({row["unit"]: row.get("cyber_blocked", False) for row in retry["items"]},
+                     {first["unit"]: True, second["unit"]: False})
+    self.assertEqual(retry["reading_gaps"], [])
+
+  def test_other_seat_errors_still_wait_for_readback_on_the_same_model(self):
+    for text in ("API Error: 503 upstream unavailable", "API Error: Request timed out",
+                 "API Error: 400 The 'gpt-6.2-sol' model is not supported", "Prompt is too long"):
+      with self.subTest(text=text):
+        path, _ = self.prepare([user("go")], reread=True)
+        item, = self.stage(path, "reading")["items"]
+        self.validate(path, "reading", [self.refused_seat(item, text)], code=2)
+        held = self.stage(path, "reading")
+        self.assertEqual((held["items"], held["reading_gaps"][0]["status"]), ([], "awaiting-readback"))
+
+  def test_reader_quoting_the_refusal_text_is_not_a_refused_seat(self):
+    path, _ = self.prepare([user("go")])
+    item, = self.stage(path, "reading")["items"]
+    folder = self.refused_seat(item, "This content was flagged for possible cybersecurity risk")
+    agent = folder / "agent-refused.jsonl"
+    agent.write_text(agent.read_text().replace("<synthetic>", "group/gpt-sol"), encoding="utf-8")
+    self.validate(path, "reading", [folder], code=2)
+    self.assertEqual(self.stage(path, "reading")["items"], [])
+
+  def test_uncounted_repair_edit_is_named_and_does_not_stall_dispatch(self):
+    # 2026-12-22 s37-u01: one replace_all Edit voided the whole report and the error only said no report was written.
+    for fields, reason in (({"old_string": "correct", "new_string": "right", "replace_all": True}, "replace_all"),
+                           ({"old_string": "not present", "new_string": "right"}, "matched 0 times")):
+      with self.subTest(reason=reason):
+        path, _ = self.prepare([user("correct quote")], reread=True)
+        item, = self.stage(path, "reading")["items"]
+        report = self.report(item, status="partial")
+        original = self.transcript(item, report)
+        self.validate(path, "reading", [original], code=2)
+        retry, = self.stage(path, "reading")["items"]
+        repair = self.transcript(retry, self.report(item), write=False, reads=[])
+        rows = [assistant([{"type": "tool_use", "id": "edit-7", "name": "Edit", "input": {"file_path": item["report_path"], **fields}}]),
+                user([{"type": "tool_result", "tool_use_id": "edit-7", "content": "edited"}])]
+        (repair / "agent-fixture.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
+        error = self.validate(path, "reading", [original, repair], code=2)["units"][0]["errors"][0]
+        self.assertTrue(error.startswith("no successful report"), error)
+        self.assertIn("edit-7", error)
+        self.assertIn(reason, error)
+        self.assertEqual([row["kind"] for row in self.stage(path, "reading")["reading_dispatch"]], ["confirmed-retry"])
+
+  def test_one_validation_names_both_tracking_field_errors_and_unmatched_quotes(self):
+    # 2026-12-23 s37-u01 spent a repair round on field errors before the validator mentioned its bad quotes.
+    path, _ = self.prepare([user("real words")])
+    item, = self.stage(path, "reading")["items"]
+    bad = {"id": item["unit"] + "-F1", "evidence": [{"session": "human", "source_line": 1, "quote": "words nobody ever said here"}]}
+    broken = {"issue_id": "iss-x", "change_id": None, "outcome": "unreviewed", "evidence": []}
+    report = self.report(item, [bad], tracking_observations=[broken])
+    errors = " ".join(self.validate(path, "reading", [self.transcript(item, report)], code=2)["units"][0]["errors"])
+    self.assertIn("change_id is missing or null", errors)
+    self.assertIn("words nobody ever said here", errors)
+    # Mixed failures need the full repair prompt, not the quote-only one.
+    unit, = json.loads((path.parent / "validation-reading.json").read_text())["units"]
+    self.assertNotIn("quote_failures", unit)
+
   def test_default_concurrency_is_eight_unless_a_google_seat_is_chosen(self):
     # 2026-12-21: the first redesigned run had to re-preview to raise 2 seats to 8; eight ran with no rate errors.
     path, plan = self.prepare([user("go")], read_model="group/gpt-astra:high[1m]", merge_model="group/gpt-astra:high[1m]",
