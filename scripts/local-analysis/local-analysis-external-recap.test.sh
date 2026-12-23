@@ -1,14 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-WORKFLOW="/Users/linhancheng/.claude/workflows/local-analysis.js"
-
-grep -F 'const EXTERNAL_RECAP = WORKFLOW_ARGS.external_recap' "$WORKFLOW" >/dev/null
-grep -F 'const selectRoutineDue = ' "$WORKFLOW" >/dev/null
-grep -F 'const routineDue = selectRoutineDue(CHANNELS, WEEKDAY, EXTERNAL_RECAP)' "$WORKFLOW" >/dev/null
-grep -F "external_channels: EXTERNAL_RECAP ? [{ key: 'recap', report_path:" "$WORKFLOW" >/dev/null
-grep -F 'attempted: [...due.map((c) => c.key), ...preflightFailed]' "$WORKFLOW" >/dev/null
-grep -F '...due.filter((c) => !completedChannels.has(c.key)).map((c) => c.key)' "$WORKFLOW" >/dev/null
+WORKFLOW="${LOCAL_ANALYSIS_WORKFLOW:-/Users/linhancheng/.claude/workflows/local-analysis.js}"
 
 node --input-type=module - "$WORKFLOW" <<'NODE'
 import fs from 'node:fs'
@@ -39,6 +32,24 @@ const internal = selectRoutineDue(channels, 2, false).map(c => c.key)
 const external = selectRoutineDue(channels, 2, true).map(c => c.key)
 if (JSON.stringify(internal) !== JSON.stringify(['memory', 'recap', 'weekly'])) throw new Error(`internal due mismatch: ${internal}`)
 if (JSON.stringify(external) !== JSON.stringify(['memory', 'weekly'])) throw new Error(`external due mismatch: ${external}`)
+
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
+const scan = new AsyncFunction('args', 'phase', 'log', 'parallel', 'agent', source.replace('export const meta =', 'const meta ='))
+for (const external_recap of [false, true]) {
+  const calls = []
+  const result = await scan({ ...defaultArgs, external_recap, only_channels: ['memory', 'recap', 'bumblebee', 'evidence-level'] },
+    () => {}, () => {}, jobs => Promise.all(jobs.map(job => job())), async (_, { label }) => {
+      calls.push(label)
+      return null
+    })
+  const internalKeys = external_recap ? ['memory'] : ['memory', 'recap']
+  if (JSON.stringify(calls) !== JSON.stringify(['evidence-level-due', ...internalKeys])) throw new Error(`unexpected agents: ${calls}`)
+  if (JSON.stringify(result.attempted) !== JSON.stringify([...internalKeys, 'bumblebee', 'evidence-level'])) throw new Error('attempted mismatch')
+  if (JSON.stringify(result.failed) !== JSON.stringify(['evidence-level', ...internalKeys])) throw new Error('failed mismatch')
+  if (JSON.stringify(result.external_channels.map(c => c.key)) !== JSON.stringify(external_recap ? ['recap'] : [])) throw new Error('wrong recap ownership')
+  if (external_recap && !result.external_channels[0].report_path.endsWith('/2026-09-08-recap.md')) throw new Error('wrong recap path')
+  if (JSON.stringify(result.pending_shell.map(c => c.key)) !== '["bumblebee"]') throw new Error('missing shell handoff')
+}
 NODE
 
 printf 'local-analysis external recap contract: PASS\n'

@@ -60,6 +60,7 @@ run_wrapper() {
     RULES_SIZE_CLAUDE_CAP="$cap" \
     SESSION_AUDIT_PYTHON="$PY_BIN" \
     SESSION_AUDIT_STATE="$TMP/state" \
+    SESSION_AUDIT_RETRO_STORE="$TMP/no-retro-store" \
     RULES_SIZE_RULES_REPO="$TMP/no-rules-repo" \
     ${script_env[@]+"${script_env[@]}"} \
     bash "$WRAPPER" >/dev/null 2>&1
@@ -105,10 +106,10 @@ report="$(cat "$out_file" 2>/dev/null)"
 assert_contains "failure plus over cap still has the over-cap heading" "## 🎯 建議處理" "$report"
 assert_contains "failure plus over cap still has the failure line" "零使用清單產生失敗：rules-roster-unavailable" "$report"
 
-# 5. 真的 session-audit.py zero-use（state 不存在）：接線與參數正確，0 條仍 __SILENT__。
+# 5. 真的 session-audit.py zero-use（state 不存在）：接線與參數正確；沒資料要明講待核，不能靜默成「沒有零使用」。
 run_wrapper real; rc=$?
 [ "$rc" -eq 0 ] && pass "real zero-use on a missing state exits 0" || fail "real zero-use on a missing state exits 0 — rc=$rc"
-[ "$(cat "$out_file" 2>/dev/null)" = "__SILENT__" ] && pass "real zero-use on a missing state stays __SILENT__" || fail "real zero-use on a missing state stays __SILENT__ — $(cat "$out_file" 2>/dev/null)"
+assert_contains "real zero-use on a missing state reports no coverage instead of zero use" "尚未取得有效覆蓋，不代表零使用" "$(cat "$out_file" 2>/dev/null)"
 [ ! -e "$TMP/state" ] && pass "wrapper does not create the state" || fail "wrapper does not create the state"
 
 # 6. 大型 workflow/skill/command 候選：always-on 未超標且 0 零使用時維持 __SILENT__；有報告時附候選表。

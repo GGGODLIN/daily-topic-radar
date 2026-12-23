@@ -9,10 +9,10 @@ finish_reason=stop, returned_model=xiaomi/mimo-v2.6-flash. That is one leg, once
 """
 
 import argparse
+import contextvars
 import fcntl
 import functools
 import hashlib
-import contextvars
 import io
 import json
 import os
@@ -2008,7 +2008,13 @@ def replayed_copy(obj):
   return obj.get("type") == "user" and isinstance(content, str) and content.startswith("<unii-view>")
 
 
-def build_document(raw, metadata_only=False, time_window=None, window_info=None, population=None):
+def tool_exposures(parts):
+  # 只看工具輸出，避免把 agent 自己寫的範例或指令當成外露。
+  return {(part["line"], name) for part in parts if part["role"] == "user" and part["tool_use_id"] != "-"
+          for name in credential_names(part["text"])}
+
+
+def build_document(raw, metadata_only=False, time_window=None, window_info=None, population=None, exposures=None):
   parts = []
   images = []
   limits = set()
@@ -2022,6 +2028,9 @@ def build_document(raw, metadata_only=False, time_window=None, window_info=None,
       obj = json.loads(decoded)
     except json.JSONDecodeError:
       if metadata_only:
+        continue
+      if exposures is not None:
+        limits.add("malformed")
         continue
       parts.append(
         {
@@ -2089,6 +2098,19 @@ def build_document(raw, metadata_only=False, time_window=None, window_info=None,
       "record_type": str(obj.get("type") or "-"),
       "uuid": str(obj.get("uuid") or obj.get("recordUuid") or "-"),
     }
+    if exposures is not None:
+      # 保護模式只保留單行解析結果，不組整份模型文件或累積圖片。
+      if role == "user":
+        content = message.get("content")
+        if content is None:
+          content = obj.get("content")
+        if isinstance(content, list):
+          for index, block in enumerate(content):
+            consume_block(block, number, index, offset, end, parts, images, limits, ctx)
+          exposures.update(tool_exposures(parts))
+          parts.clear()
+          images.clear()
+      continue
     if obj.get("type") == "attachment":
       attachment = obj.get("attachment") if isinstance(obj.get("attachment"), dict) else {}
       blobs = [
@@ -2165,10 +2187,10 @@ def parent_file(path, root):
   return None
 
 
-def discover(root, self_id, time_window=None, cache=None, updates=None):
+def discover(root, self_id, time_window=None, cache=None, updates=None, on_error=None):
   found = {}
   stats = {}
-  for directory, dirnames, filenames in os.walk(root, followlinks=False):
+  for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_error):
     dirnames[:] = [name for name in dirnames if not Path(directory, name).is_symlink()]
     for name in filenames:
       if not name.endswith(".jsonl"):
@@ -2180,12 +2202,19 @@ def discover(root, self_id, time_window=None, cache=None, updates=None):
           resolved.relative_to(root.resolve())
         except (OSError, ValueError):
           continue
+        # 目標已刪的連結沒有內容可掃；當成錯誤會讓保護模式每輪都失敗，蓋住真正的讀取錯誤。
+        if not resolved.exists():
+          continue
         target = resolved
       else:
         target = path
       try:
         info = target.stat()
-      except OSError:
+      except OSError as error:
+        if on_error is not None:
+          on_error(error)
+        continue
+      if not stat.S_ISREG(info.st_mode):
         continue
       # 鍵不能帶 st_dev：macOS 每次開機重編裝置號，2026-10-16 重開機後已分析的 4,453 份全被當成新檔重排。
       # 掃描範圍在同一個 APFS 卷宗內，st_ino 在卷宗內唯一、開機不變。
@@ -2213,12 +2242,14 @@ def discover(root, self_id, time_window=None, cache=None, updates=None):
     populations[path] = {"main_id": path.stem, "conversation": False, "human": False, "agent_ids": set(), "sidechain": False}
     try:
       raw = Transcript(path)
-    except OSError:
+      _doc, _images, _limits, _thinking, synthetic, session_ids, _parts = build_document(
+        raw, metadata_only=True, time_window=time_window, window_info=windows[path], population=populations[path]
+      )
+    except OSError as error:
+      if on_error is not None:
+        on_error(error)
       records[path] = (set(), set(), True)
       continue
-    _doc, _images, _limits, _thinking, synthetic, session_ids, _parts = build_document(
-      raw, metadata_only=True, time_window=time_window, window_info=windows[path], population=populations[path]
-    )
     # 所有來源只留分類材料，避免把整個歷史原文一起保留在記憶體。
     records[path] = (session_ids, synthetic, False)
     if updates is not None:
@@ -3275,13 +3306,7 @@ def prepare_source(connection, row, raw, rules_repo):
     )
   if start > len(doc_bytes):
     start = 0
-  # 只看工具輸出：agent 自己寫的範例或指令不算印出憑證。
-  exposures = [
-    (row["inode"], generation, part["line"], name)
-    for part in parts
-    if part["role"] == "user" and part["tool_use_id"] != "-"
-    for name in credential_names(part["text"])
-  ]
+  exposures = [(row["inode"], generation, line, name) for line, name in tool_exposures(parts)]
   # 空清單也會開交易卻不拿寫鎖：之後的讀取釘在舊版本，SessionEnd 入列一寫，這條連線下次寫入就立刻 database is locked、不等 busy_timeout。
   if exposures:
     connection.executemany(
@@ -3318,7 +3343,7 @@ def unfinished_blocks(connection, row, prep, block_bytes):
   if len(cuts) == 1:
     return []
   blocks = []
-  for block_start, block_end in zip(cuts, cuts[1:] + [len(doc_bytes)]):
+  for block_start, block_end in zip(cuts, cuts[1:] + [len(doc_bytes)], strict=False):
     # 第一塊接著原本的交接摘要；其餘各塊從零開始，跨塊的同一問題可能各記一次（約占發現 3%）。
     continuity = prep["carried"] if block_start == start else ""
     connection.execute(
@@ -3964,7 +3989,88 @@ def cmd_scan(args):
   return 0
 
 
+def protect_sources(connection, args):
+  root = Path(args.projects)
+  if not root.is_dir():
+    fail("projects-missing")
+  # 來源世代屬於舊分析器。留痕直接綁定當時的 session，避免縮檔、換檔或復原後掛到別場。
+  connection.execute("""CREATE TABLE IF NOT EXISTS local_exposures (
+      inode TEXT NOT NULL, session_id TEXT NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL,
+      PRIMARY KEY (inode, session_id, line, name))""")
+  cache = {row["inode"]: json.loads(row["entry"]) for row in connection.execute("SELECT inode, entry FROM scan_cache")}
+  updates, errors = {}, []
+  found = discover(root, args.self_session, cache=cache, updates=updates, on_error=errors.append)
+  ended = session_end_times(connection)
+  now = time.time()
+  deadline = now + min(args.rescan_seconds, args.max_run_seconds)
+  report = {"command": "protect", "checked": 0, "unchanged": 0, "deferred": 0, "excluded": 0,
+            "unknown": 0, "backlog": 0, "failed": len(errors), "limited": 0}
+  for error in errors:
+    print(f"protect-discovery-error errno={error.errno}", file=sys.stderr)
+  for item in sorted(found, key=lambda row: -row["mtime_ns"]):
+    key = item["inode"]
+    entry = updates.get(key, cache.get(key))
+    if not item["included"]:
+      report["unknown" if item["classification"] == "unknown" else "excluded"] += 1
+      continue
+    if entry.get("protected_session") == item["session_id"]:
+      report["unchanged"] += 1
+      report["limited"] += int(entry.get("limited", False))
+      continue
+    if not closed_by_end(item, ended) and now - item["mtime"] < args.quiet_seconds:
+      report["deferred"] += 1
+      continue
+    if time.time() >= deadline:
+      report["backlog"] += 1
+      continue
+    events = set()
+    try:
+      raw = Transcript(item["path"])
+      if (str(os.fstat(raw.fd).st_ino), len(raw), raw.mtime_ns) != (key, item["size"], item["mtime_ns"]):
+        raise OSError("source changed")
+      limits = build_document(raw, exposures=events)[2]
+      if not source_unchanged(item["path"], raw, item["mtime_ns"]) or str(os.stat(item["path"]).st_ino) != key:
+        raise OSError("source changed")
+    except OSError:
+      report["failed"] += 1
+      print(f"protect-read-error inode={key}", file=sys.stderr)
+      continue
+    if limits:
+      report["limited"] += 1
+      print(f"protect-limited inode={key} reasons={','.join(sorted(limits))}", file=sys.stderr)
+    # 分類快取可能來自 scan。只有名稱與位置一起提交後才可跳過這個快照。
+    entry.update(protected_session=item["session_id"], limited=bool(limits))
+    with connection:
+      if events:
+        connection.executemany("INSERT OR IGNORE INTO local_exposures VALUES (?, ?, ?, ?)",
+                               [(key, item["session_id"], line, name) for line, name in events])
+      connection.execute("INSERT OR REPLACE INTO scan_cache VALUES (?, ?)", (key, json.dumps(entry)))
+    updates.pop(key, None)
+    report["checked"] += 1
+  with connection:
+    if updates:
+      connection.executemany("INSERT OR REPLACE INTO scan_cache VALUES (?, ?)",
+                             [(key, json.dumps(entry)) for key, entry in updates.items()])
+    missing = cache.keys() - {item["inode"] for item in found}
+    if missing and not errors:
+      connection.executemany("DELETE FROM scan_cache WHERE inode = ?", [(key,) for key in missing])
+  print(json.dumps(report))
+  return 1 if report["failed"] else 0
+
+
 def cmd_run(args):
+  mode = os.environ.get("SESSION_AUDIT_MODE", "analyze")
+  if mode == "protect":
+    state = Path(args.state)
+    guard_state(state, write=True)
+    with Lock(state):
+      connection = connect(state, write=True)
+      try:
+        return protect_sources(connection, args)
+      finally:
+        connection.close()
+  if mode != "analyze":
+    fail("invalid-audit-mode")
   from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
   requested_window = history_window(args)
@@ -4962,23 +5068,54 @@ def previous_week(week):
   return iso_week(date.fromisocalendar(int(year), int(number), 1) - timedelta(days=7))
 
 
+def synthetic_sessions(connection):
+  if connection is None or not table_exists(connection, "sources"):
+    return set()
+  return {row["session_id"] for row in connection.execute("SELECT session_id FROM sources WHERE classification = 'synthetic'")}
+
+
+def invalid_rule_verdicts(connection, rule_id=None):
+  needed = ("sources", "rule_sessions", "rule_tags")
+  if connection is None or not all(table_exists(connection, name) for name in needed):
+    return []
+  return connection.execute("""
+    SELECT sources.inode, sources.path, sources.session_id, rule_tags.rule_id, rule_tags.source_line,
+           rule_sessions.conversation_time
+    FROM rule_tags
+    JOIN sources ON sources.inode = rule_tags.inode AND sources.generation = rule_tags.generation
+    LEFT JOIN rule_sessions ON rule_sessions.inode = sources.inode
+    WHERE sources.included = 1 AND sources.classification != 'synthetic'
+      AND (rule_tags.verdict IS NULL OR rule_tags.verdict NOT IN ('applied', 'violated'))
+      AND (? IS NULL OR rule_tags.rule_id = ?)
+    ORDER BY sources.session_id, rule_tags.source_line
+    """, (rule_id, rule_id)).fetchall()
+
+
+def conversation_week(value):
+  stamp = parse_time(value)
+  return iso_week(stamp) if stamp is not None else None
+
+
 def _zero_use_facts_and_roster(connection, repo, include_head=False):
-  # 只讀 05 的三張表；每條規則只取 last_seen，不看逐筆標記。
+  # Valid opportunities use the legacy last-seen summary; invalid verdicts mask coverage separately.
   covering = {}
   last_seen = {}
   needed = ("rule_sessions", "rule_coverage", "rule_last_seen")
   if not all(table_exists(connection, name) for name in needed):
     return covering, last_seen, None
   query = """
-    SELECT DISTINCT rule_coverage.week AS week, rule_sessions.commit_sha AS sha
+    SELECT DISTINCT rule_coverage.week AS week, rule_sessions.commit_sha AS sha, rule_sessions.conversation_time
     FROM rule_coverage
     JOIN sources ON sources.inode = rule_coverage.inode AND sources.generation = rule_coverage.generation
     JOIN rule_sessions ON rule_sessions.inode = rule_coverage.inode
-    WHERE sources.included = 1 AND rule_sessions.unavailable = '' AND rule_sessions.commit_sha != ''
+    WHERE sources.included = 1 AND sources.classification != 'synthetic'
+      AND rule_sessions.unavailable = '' AND rule_sessions.commit_sha != ''
   """
   weeks_by_sha = {}
   for row in connection.execute(query):
-    weeks_by_sha.setdefault(row["sha"], []).append(row["week"])
+    stamp = parse_time(row["conversation_time"])
+    if stamp is not None and iso_week(stamp) == row["week"]:
+      weeks_by_sha.setdefault(row["sha"], set()).add(row["week"])
   batch_shas = list(weeks_by_sha)
   if include_head and batch_shas and "HEAD" not in weeks_by_sha:
     batch_shas.append("HEAD")
@@ -5043,27 +5180,144 @@ def zero_use_item(rule, weeks, covering, last_seen):
   )
 
 
+def retro_rule_weeks(repo, reviews, excluded, last_seen):
+  covered, pending = {}, set()
+  by_commit = {}
+  for review in reviews:
+    if not isinstance(review, dict):
+      pending.add(None)
+      continue
+    if review.get("session") in excluded:
+      continue
+    when = parse_time(review.get("conversation_time"))
+    week = iso_week(when) if when else None
+    commit = review.get("commit")
+    if (not week or review.get("status") != "checked" or not isinstance(commit, str)
+        or not re.fullmatch(r"[0-9a-f]{40,64}", commit) or not isinstance(review.get("opportunities"), list)):
+      pending.add(week)
+      continue
+    by_commit.setdefault(commit, []).append((week, when, review["opportunities"]))
+  for commit, roster in historical_rule_rosters(str(repo), by_commit):
+    labels = roster["labels"] if roster else {}
+    weeks = set()
+    for week, when, tags in by_commit[commit]:
+      if not labels or any(not isinstance(tag, str) or tag not in labels for tag in tags):
+        pending.add(week)
+        continue
+      weeks.add(week)
+      for tag in tags:
+        key = labels[tag]["id"]
+        last_seen[key] = max(last_seen.get(key, ""), iso_utc(when))
+    for rule in labels.values():
+      for week in weeks - pending:
+        covered.setdefault(rule["id"], {}).setdefault(week, set()).add(commit)
+  return covered, pending
+
+
+def problem_lines(problems):
+  # 每筆觀察各印一行曾讓 2026-12-22 週報脹到 927 KB（7,111 行）；同因合計、只留一筆例子供回查。
+  grouped = {}
+  for problem in problems:
+    kind, _, detail = problem.partition(":")
+    grouped.setdefault(kind, []).append(detail)
+  return [f"⚠️ needs_review：{kind}" + (f"（{len(details)} 筆，例：{details[0]}）" if details[0] else "")
+          for kind, details in grouped.items()]
+
+
 def cmd_zero_use(args):
   connection = read_connection(args)
+  repo = Path(args.rules_repo).expanduser()
+  reviews = []
+  histories, problems = retro_rule_evidence(repo, args.retro_store, rule_reviews=reviews)
   items = []
+  observed = set()
+  covering, last_seen, roster = {}, {}, None
+  excluded = set()
+  invalid_weeks = {}
   if connection is not None:
-    repo = Path(args.rules_repo).expanduser()
-    covering, last_seen, roster = _zero_use_facts_and_roster(connection, repo, include_head=True)
-    connection.close()
-    newest = max((week for weeks in covering.values() for week in weeks), default=None)
-    if newest is not None:
-      if roster is None:
-        fail("rules-roster-unavailable")
-      for rule in roster["labels"].values():
-        weeks = quiet_run(rule["id"], newest, covering, last_seen)
-        if len(weeks) >= ZERO_USE_WEEKS:
-          items.append(zero_use_item(rule, weeks, covering, last_seen))
+    try:
+      covering, last_seen, roster = _zero_use_facts_and_roster(connection, repo, include_head=True)
+      if table_exists(connection, "rule_sessions") and table_exists(connection, "sources"):
+        for row in connection.execute("""SELECT rule_sessions.conversation_time FROM rule_sessions
+            JOIN sources ON sources.inode = rule_sessions.inode WHERE sources.included = 1 AND sources.classification != 'synthetic'"""):
+          week = conversation_week(row["conversation_time"])
+          if week is not None:
+            observed.add(week)
+      excluded = synthetic_sessions(connection)
+      for row in invalid_rule_verdicts(connection):
+        invalid_weeks.setdefault(row["rule_id"], set()).add(conversation_week(row["conversation_time"]))
+    finally:
+      connection.close()
+  # 手動回顧只讀選定範圍，不能拿它的一週補舊稽查的三週。已見場合則兩邊都不能列零。
+  manual, pending = retro_rule_weeks(repo, reviews, excluded, last_seen)
+  if None in pending:
+    problems.append("unknown-conversation-week")
+  observed.update(pending - {None})
+  for series in (covering, manual):
+    for identity, covered in series.items():
+      bad = invalid_weeks.get(identity, set())
+      if None in bad:
+        covered.clear()
+      else:
+        for week in bad | pending:
+          covered.pop(week, None)
+  old_weeks = {week for weeks in covering.values() for week in weeks}
+  manual_weeks = {week for weeks in manual.values() for week in weeks}
+  valid_weeks = old_weeks | manual_weeks
+  if manual_weeks and roster is None:
+    roster = load_rules(str(repo), "HEAD")
+  newest = max(observed | valid_weeks, default=None)
+  missing = set()
+  if newest is not None and valid_weeks:
+    week = newest
+    while week >= min(valid_weeks):
+      if week not in valid_weeks:
+        missing.add(week)
+      week = previous_week(week)
+  if valid_weeks and roster is None:
+    fail("rules-roster-unavailable")
+  retro = {key: retro_opportunities(group, excluded=excluded) for key, group in histories.items()}
+  if newest is not None and roster is not None:
+    for rule in roster["labels"].values():
+      weeks, series = max(((quiet_run(rule["id"], newest, source, last_seen), source)
+                           for source in (covering, manual)), key=lambda pair: len(pair[0]))
+      if len(weeks) < ZERO_USE_WEEKS:
+        continue
+      year, number = weeks[-1].split("-W")
+      earliest = datetime.fromisocalendar(int(year), int(number), 1).replace(tzinfo=UTC)
+      evidence = retro.get(rule["id"])
+      # Event timestamps are not conversation weeks. A later event might be in any of these weeks;
+      # do not extend or certify a quiet streak with a source that cannot be aligned to that denominator.
+      if problems or (evidence and any(parse_time(point.get("event_time")) is None
+          or parse_time(point["event_time"]) >= earliest for point in [*evidence["opportunities"], *evidence["pending"]])):
+        continue
+      items.append(zero_use_item(rule, weeks, series, last_seen) + ("｜Retro 選定真人主場" if series is manual else ""))
   print(f"{ZERO_USE_HEADING}（{len(items)}）")
   if items:
     print(ZERO_USE_NOTE)
     print("\n".join(items))
   else:
-    print("本週沒有候選")
+    print("本週沒有候選" if valid_weeks else "本週沒有候選（尚未取得有效覆蓋，不代表零使用）")
+  if old_weeks:
+    print("原稽查有效覆蓋週：" + "、".join(sorted(old_weeks)))
+  if manual_weeks:
+    print("Retro 選定真人主場有效覆蓋週：" + "、".join(sorted(manual_weeks)))
+  if pending:
+    print("⚠️ Retro 名冊或判讀待核（needs_review）：" + "、".join(sorted(w or "未知週" for w in pending)))
+  if not valid_weeks or missing or observed - valid_weeks:
+    weeks = "、".join(sorted(missing | (observed - valid_weeks))) or "未知"
+    print(f"⚠️ 規則週覆蓋待核：{weeks}；未查不計為零使用")
+  for identity, weeks in sorted(invalid_weeks.items()):
+    periods = "、".join(sorted(week or "未知週" for week in weeks))
+    print(f"⚠️ 規則覆蓋待核 {identity} {periods}：規則判定不明（needs_review）")
+  if retro or problems:
+    print("⚠️ Retro 規則覆蓋待核：新來源沒有可對齊的對話週／名冊覆蓋，不併入舊週分母（needs_review）")
+    for key, evidence in sorted(retro.items()):
+      latest = max((point["event_time"] for point in evidence["opportunities"]), default="未知")
+      print(f"Retro 規則 {key}：已知機會場次={evidence['opportunity_sessions']}，已知違規場次={evidence['violating_sessions']}，"
+            f"最後機會事件時間={latest}，未明={len(evidence['pending'])}，更正={evidence['correction_status']}")
+    for line in problem_lines(problems):
+      print(line)
   return 0
 
 
@@ -5237,13 +5491,113 @@ def iso_utc(moment):
   return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def rule_query(connection, repo, path, quote, since):
+def retro_rule_evidence(repo, store, *, rule_reviews=None):
+  # The accumulator is the single writer and owns the correction history. Do not reconstruct it from reports.
+  try:
+    done = subprocess.run(
+      [sys.executable, "-IB", str(Path(__file__).with_name("retro-store.py")), "--store", str(store),
+       "rule-anchors", "--observations"], capture_output=True, text=True, timeout=60, check=False,
+    )
+    payload = json.loads(done.stdout) if done.returncode == 0 else None
+    if not isinstance(payload, dict) or not all(isinstance(payload.get(key), list)
+        for key in ("anchors", "observations", "incomplete_batches")):
+      return {}, ["retro-store-unreadable"]
+  except (OSError, subprocess.TimeoutExpired, ValueError):
+    return {}, ["retro-store-unreadable"]
+  if rule_reviews is not None:
+    if not isinstance(payload.get("rule_reviews", []), list):
+      return {}, ["retro-rule-reviews-unreadable"]
+    rule_reviews.extend(payload.get("rule_reviews", []))
+  anchors = {}
+  observed_changes = {history[-1]["change_id"] for history in payload["observations"]}
+  for anchor in payload["anchors"]:
+    if anchor["change_id"] not in observed_changes:
+      continue
+    rule, reason = resolve_rule(repo, anchor["path"], anchor["quote"])
+    # The verifier compared the anchored text, which may be only a fragment of a rule.
+    if rule is not None and LIST_ITEM_RE.sub("", rule["text"], count=1).split() != LIST_ITEM_RE.sub("", anchor["quote"], count=1).split():
+      rule, reason = None, "partial-rule-version"
+    anchors.setdefault(anchor["change_id"], []).append((rule, reason, anchor))
+  groups = {}
+  problems = ["incomplete-retro-batch"] if payload["incomplete_batches"] else []
+  for history in payload["observations"]:
+    row = history[-1]
+    choices = anchors.get(row["change_id"], [])
+    if not choices or any(rule is None for rule, _reason, _anchor in choices) or len({
+        rule["id"] for rule, _reason, _anchor in choices if rule is not None}) != 1:
+      problems.append("unresolved-rule-observation:" + row["observation_id"])
+      continue
+    rule, _reason, anchor = choices[0]
+    groups.setdefault(rule["id"], []).append((history, anchor))
+  return groups, problems
+
+
+def retro_opportunities(histories, since=None, excluded=()):
+  # Change anchors prove the loaded paragraph, not a git commit or a whole-session review.
+  # The stored outcome 'not_applicable' does not distinguish exceptions from absence of opportunity.
+  events = {}
+  pending = []
+  corrections = []
+  unsupported = []
+  for history, anchor in histories:
+    row = history[-1]
+    stamp = parse_time(row.get("event_time"))
+    effective = parse_time(anchor["effective_at"])
+    times = [parse_time(state.get("event_time")) for state in history]
+    if since is not None and all(at is not None and at < since for at in times):
+      continue
+    if row.get("session") in excluded:
+      continue
+    identifier = row["observation_id"]
+    corrected = len(history) > 1
+    point = row.get("evidence") or {}
+    key = row.get("event_key")
+    session = row.get("session")
+    line = point.get("source_line")
+    valid = (stamp is not None and effective is not None and stamp >= effective
+             and isinstance(session, str) and bool(session) and isinstance(key, str) and bool(key)
+             and type(line) is int and line > 0 and point.get("session") == session
+             and row.get("loaded") == "loaded" and row.get("basis") == "instructions_attachment"
+             and row.get("outcome") in ("recurrence", "opportunity_met"))
+    if corrected:
+      corrections.append(identifier)
+      if not valid or any(at != stamp for at in times) or any(
+          state.get("session") != session or state.get("event_key") != key for state in history):
+        unsupported.append(identifier)
+        valid = False
+    if not valid:
+      pending.append({"observation_id": identifier, "outcome": row.get("outcome"), "event_time": row.get("event_time"),
+                      "reason": "correction-not-interpretable" if corrected else "opportunity-or-version-unknown"})
+      continue
+    if since is not None and stamp < since:
+      continue
+    event = {"source_ref": row["id"], "session_id": session, "line": line, "event_key": key,
+             "event_time": iso_utc(stamp), "quote": point["quote"], "outcome": row["outcome"],
+             "version": {"change_id": anchor["change_id"], "effective_at": anchor["effective_at"], "commit": None},
+             "corrected": corrected}
+    identity = (session, key)
+    previous = events.get(identity)
+    if previous and (previous["outcome"], previous["event_time"]) != (event["outcome"], event["event_time"]):
+      unsupported.append(identifier)
+      pending.append({"observation_id": identifier, "reason": "conflicting-event-observations"})
+    else:
+      events[identity] = event
+  return {
+    "opportunities": list(events.values()), "pending": pending, "weekly_coverage": "unknown",
+    "opportunity_sessions": len({session for session, _key in events}),
+    "violating_sessions": len({event["session_id"] for event in events.values() if event["outcome"] == "recurrence"}),
+    "correction_status": "needs_review" if unsupported else "compatible" if corrections else "none",
+    "corrections": corrections, "unsupported": unsupported,
+  }
+
+
+def rule_query(connection, repo, path, quote, since, retro=None):
   base = {"command": "rule-violations", "rule_path": rule_relative_path(repo, path), "since": iso_utc(since)}
   rule, reason = resolve_rule(repo, path, quote)
   if rule is None:
     return {**base, "found": False, "reason": reason}
   needed = ("sources", "rule_sessions", "rule_coverage", "rule_tags", "segments", "model_replies")
-  ready = all(table_exists(connection, name) for name in needed)
+  ready = connection is not None and all(table_exists(connection, name) for name in needed)
   contains = {}
 
   def loaded_with_rule(commit):
@@ -5252,7 +5606,20 @@ def rule_query(connection, repo, path, quote, since):
       contains[commit] = loaded is not None and any(item["id"] == rule["id"] for item in loaded["labels"].values())
     return contains[commit]
 
+  invalid = invalid_rule_verdicts(connection, rule["id"])
+  invalid_times = {source: line_times(source, [row["source_line"] for row in invalid if row["path"] == source])
+                   for source in {row["path"] for row in invalid}}
+  pending = []
+  pending_inodes = set()
+  for row in invalid:
+    at = invalid_times[row["path"]].get(row["source_line"])
+    if at is None or at >= since:
+      pending_inodes.add(row["inode"])
+      pending.append({"session_id": row["session_id"], "line": row["source_line"],
+        "reason": "invalid-rule-verdict", "event_time": iso_utc(at) if at is not None else None,
+        "conversation_week": conversation_week(row["conversation_time"])})
   covered = []
+  versions = {}
   if ready:
     # 覆蓋以「完成規則分析的視窗」為單位：rule_coverage 只在回覆帶有效 rule_tags 時寫入，
     # 視窗末行的事件時間落在 since 之後才算；檔案 mtime 只作預篩，追加的新段落不會替舊段落的覆蓋背書。
@@ -5266,7 +5633,8 @@ def rule_query(connection, repo, path, quote, since):
       JOIN rule_coverage ON rule_coverage.inode = sources.inode AND rule_coverage.generation = sources.generation
       JOIN model_replies ON model_replies.inode = rule_coverage.inode AND model_replies.generation = rule_coverage.generation
         AND model_replies.doc_start = rule_coverage.doc_start
-      WHERE sources.included = 1 AND sources.status IN ('complete', 'partial') AND sources.mtime >= ?
+      WHERE sources.included = 1 AND sources.classification != 'synthetic'
+        AND sources.status IN ('complete', 'partial') AND sources.mtime >= ?
         AND rule_sessions.unavailable = '' AND rule_sessions.commit_sha != ''
     """
     windows = [row for row in connection.execute(query, (since.timestamp(),)) if row["last_line"] is not None and loaded_with_rule(row["commit_sha"])]
@@ -5275,52 +5643,104 @@ def rule_query(connection, repo, path, quote, since):
       ends[path_name] = line_times(path_name, [row["last_line"] for row in windows if row["path"] == path_name])
     for row in windows:
       moment = ends[row["path"]].get(row["last_line"])
-      if moment is not None and moment >= since:
-        covered.append((row["session_id"] or row["inode"], moment))
+      if moment is not None and moment >= since and row["inode"] not in pending_inodes:
+        session = row["session_id"] or row["inode"]
+        covered.append((session, moment))
+        versions.setdefault(row["commit_sha"], set()).add(session)
   coverage = {
     "sessions": len({session for session, _moment in covered}),
     "latest": iso_utc(max(moment for _session, moment in covered)) if covered else None,
   }
-  if not covered:
-    # 沒分析過不等於沒違反：不回計數，讓呼叫端分得出「尚未分析」。
-    return {**base, "found": True, "status": "not_analyzed", "label": "尚未分析", "violating_sessions": None, "violations": [], "coverage": coverage}
+  histories, problems = (retro or ({}, []))
+  selected = histories.get(rule["id"], [])
+  new = retro_opportunities(selected, since, synthetic_sessions(connection)) if selected or problems else None
   rows = connection.execute(
     """
-    SELECT rule_tags.inode, rule_tags.source_line, rule_tags.source_ref, rule_tags.quote, sources.path, sources.session_id
+    SELECT rule_tags.inode, rule_tags.source_line, rule_tags.source_ref, rule_tags.quote, rule_tags.commit_sha,
+           sources.path, sources.session_id,
+           (SELECT GROUP_CONCAT(DISTINCT segments.tool_use_id) FROM segments
+             WHERE segments.inode = rule_tags.inode AND segments.generation = rule_tags.generation
+               AND segments.line = rule_tags.source_line AND segments.tool_use_id NOT IN ('', '-')) AS tool_ids,
+           (SELECT MIN(action.line) FROM segments AS action
+             WHERE action.inode = rule_tags.inode AND action.generation = rule_tags.generation
+               AND action.role = 'assistant' AND action.tool_use_id NOT IN ('', '-')
+               AND action.tool_use_id IN (SELECT cited.tool_use_id FROM segments AS cited
+                 WHERE cited.inode = rule_tags.inode AND cited.generation = rule_tags.generation
+                   AND cited.line = rule_tags.source_line)
+             HAVING COUNT(DISTINCT action.line) = 1) AS call_line
     FROM rule_tags JOIN sources ON sources.inode = rule_tags.inode AND sources.generation = rule_tags.generation
-    WHERE rule_tags.rule_id = ? AND rule_tags.verdict = 'violated'
-      AND sources.included = 1 AND sources.status IN ('complete', 'partial')
+    JOIN rule_sessions ON rule_sessions.inode = sources.inode AND rule_sessions.commit_sha = rule_tags.commit_sha
+    WHERE rule_tags.rule_id = ? AND rule_tags.verdict = 'violated' AND rule_sessions.unavailable = ''
+      AND sources.included = 1 AND sources.classification != 'synthetic' AND sources.status IN ('complete', 'partial')
     """,
     (rule["id"],),
-  ).fetchall()
+  ).fetchall() if covered else []
   times = {}
   for path_name in {row["path"] for row in rows}:
-    times[path_name] = line_times(path_name, [row["source_line"] for row in rows if row["path"] == path_name])
+    times[path_name] = line_times(path_name, [line for row in rows if row["path"] == path_name
+      for line in (row["source_line"], row["call_line"]) if line is not None])
   kept = []
   unresolved = 0
+  old = {}
   for row in rows:
-    moment = times[row["path"]].get(row["source_line"])
-    if moment is None:
+    session = row["session_id"]
+    tool_ids = (row["tool_ids"] or "").split(",")
+    key = tool_ids[0] if len(tool_ids) == 1 and tool_ids[0] else (
+      f"{session}:{row['source_line']}" if tool_ids == [""] and Path(row["path"]).stem == session else None)
+    # For an unambiguous tool call the result is a citation, not a second action.
+    action_line = row["call_line"] if key in tool_ids and row["call_line"] is not None else row["source_line"]
+    moment = times[row["path"]].get(action_line)
+    if moment is None or not loaded_with_rule(row["commit_sha"]):
       unresolved += 1
     elif moment >= since:
-      kept.append(
-        {
-          "source_ref": row["source_ref"],
-          "session_id": row["session_id"],
-          "line": row["source_line"],
-          "event_time": iso_utc(moment),
-          "quote": row["quote"],
-        }
-      )
+      item = {"source_ref": row["source_ref"], "session_id": session, "line": row["source_line"],
+              "event_time": iso_utc(moment), "quote": row["quote"]}
+      if key is not None:
+        matches = old.setdefault((session, key), [])
+        if any(prior["event_time"] == item["event_time"] for prior in matches):
+          continue
+        matches.append(item)
+      kept.append(item)
+  legacy_refs = {item["source_ref"] for item in kept}
+  legacy_count = len({item["session_id"] for item in kept})
+  extra = {"legacy_versions": [{"commit": commit, "sessions": len(sessions)} for commit, sessions in sorted(versions.items())]}
+  if new is not None:
+    matched = []
+    for event in new["opportunities"]:
+      key = (event["session_id"], event["event_key"])
+      same = old.get(key, [])
+      if same and any(item["event_time"] != event["event_time"] for item in same):
+        new["unsupported"].append(event["source_ref"])
+        new["correction_status"] = "needs_review"
+        continue
+      if same:
+        matched.append(event["event_key"])
+        if event["outcome"] == "opportunity_met":
+          if event["corrected"]:
+            kept = [item for item in kept if item not in same]
+          else:
+            new["unsupported"].append(event["source_ref"])
+            new["correction_status"] = "needs_review"
+      elif event["outcome"] == "recurrence":
+        kept.append({key: event[key] for key in ("source_ref", "session_id", "line", "event_time", "quote")})
+    new["matched_legacy_events"] = matched
+    new["problems"] = problems
+    if problems:
+      new["correction_status"] = "needs_review"
+    extra.update(retro_evidence=new, legacy_violating_sessions_before_corrections=legacy_count if covered else None,
+                 legacy_violating_sessions_after_corrections=len({item["session_id"] for item in kept
+                   if item["source_ref"] in legacy_refs}) if covered and new["correction_status"] != "needs_review" and not problems else None,
+                 coverage_basis="legacy_windows_only", violating_sessions_basis="distinct_known_sessions_not_a_rate")
   kept.sort(key=lambda item: (item["event_time"], item["session_id"], item["line"]))
+  status = "analyzed" if covered else "partial" if new and new["opportunities"] else "not_analyzed"
+  if pending or (new and (new["correction_status"] == "needs_review" or problems)):
+    status = "needs_review"
   return {
-    **base,
-    "found": True,
-    "status": "analyzed",
-    "violating_sessions": len({item["session_id"] for item in kept}),
-    "violations": kept,
-    "coverage": coverage,
-    "unresolved_time": unresolved,
+    **base, **extra, "found": True, "status": status,
+    **({"legacy_pending": pending} if pending else {}),
+    **({"label": "尚未分析"} if status == "not_analyzed" else {}),
+    "violating_sessions": len({item["session_id"] for item in kept}) if status in ("analyzed", "partial") else None,
+    "violations": kept, "coverage": coverage, "unresolved_time": unresolved,
   }
 
 
@@ -5330,16 +5750,14 @@ def cmd_rule_violations(args):
     fail("invalid-since")
   if not args.rule_path or not args.rule_quote:
     fail("rule-anchor-required")
-  state = Path(args.state)
-  if guard_state(state, write=False) == "missing":
-    fail("state-missing")
-  connection = connect(state, write=False)
-  if connection is None:
-    fail("state-missing")
+  connection = read_connection(args)
+  repo = Path(args.rules_repo).expanduser()
   try:
-    result = rule_query(connection, Path(args.rules_repo).expanduser(), args.rule_path, args.rule_quote, since)
+    retro = retro_rule_evidence(repo, args.retro_store)
+    result = rule_query(connection, repo, args.rule_path, args.rule_quote, since, retro)
   finally:
-    connection.close()
+    if connection is not None:
+      connection.close()
   print(json.dumps(result, ensure_ascii=False))
   return 0
 
@@ -5481,6 +5899,12 @@ def cmd_promote(args):
     ORDER BY 1, 2, 3
     """
   ).fetchall() if table_exists(connection, "secret_exposures") else []
+  if table_exists(connection, "local_exposures"):
+    first = {(session, name): line for session, line, name in exposures}
+    for session, line, name in connection.execute(
+        "SELECT session_id, MIN(line), name FROM local_exposures GROUP BY session_id, name"):
+      first[session, name] = min(line, first.get((session, name), line))
+    exposures = sorted((session, line, name) for (session, name), line in first.items())
   connection.close()
   if not candidates and not violations and not exposures:
     print(json.dumps({"command": "promote", "appended": 0, **held}))

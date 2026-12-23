@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -366,6 +367,148 @@ class MainTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout)["slices"][2]["total_messages"], 1)
+
+
+class SaveRunTest(unittest.TestCase):
+    """存檔時的引文核對：文字唯一對得上就校正時間，其餘維持拒收。"""
+
+    LONG = "內文填充" * 30
+
+    def plan(self, max_part_bytes="48000"):
+        events = [event(f"2026-11-12T01:{i:02d}:00Z", f"第三段長訊息編號 {i:03d} {self.LONG}", session=f"sess-{i:04d}") for i in range(40)]
+        events += [event("2026-11-12T03:00:00Z", "這句話出現兩次"), event("2026-11-12T04:00:00Z", "這句話出現兩次", session="other")]
+        tmp = Path(tempfile.mkdtemp())
+        events_file = tmp / "events.ndjson"
+        events_file.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
+        out_dir, stdout = tmp / "out", io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = habits.main(["--date", "2026-11-16", "--out-dir", str(out_dir), "--events-file", str(events_file),
+                              "--incremental", "--reports-root", str(tmp / "retro"), "--max-part-bytes", max_part_bytes])
+        self.assertEqual(rc, 0)
+        packet = json.loads(stdout.getvalue())
+        return out_dir, packet["incremental"]["run"], packet["slices"][2].get("parts", [])
+
+    def item(self, *evidence):
+        return {"category": "流程慣例", "habit": "習慣", "count": 3, "evidence": [{"ts": ts, "quote": quote} for ts, quote in evidence]}
+
+    def save(self, out_dir, run, third):
+        data = {"version": 1, "miners": [{"segment": 1, "habits": []}, {"segment": 2, "habits": []}, third], "fresh": [True] * 3}
+        stdout, stderr, stdin = io.StringIO(), io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO(json.dumps(data, ensure_ascii=False))
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = habits.main(["--out-dir", str(out_dir), "--save-run", run])
+        finally:
+            sys.stdin = stdin
+        return rc, json.loads(stdout.getvalue()) if rc == 0 else None, stderr.getvalue()
+
+    def test_exact_citations_save_without_corrections(self):
+        out_dir, run, _ = self.plan()
+        third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:02", "編號 002"))]}
+        rc, reply, err = self.save(out_dir, run, third)
+        self.assertEqual((rc, reply), (0, {"run": run, "saved": True, "corrections": []}), err)
+
+    def test_wrong_time_with_unique_quote_is_corrected_and_reported(self):
+        out_dir, run, _ = self.plan()
+        third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:09", "編號 002"))]}
+        for _ in range(2):  # 同一批重送要得到同樣結果，不可被當成不同結果拒收
+            rc, reply, err = self.save(out_dir, run, third)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(reply["corrections"], [{"segment": 3, "part": 0, "habit": 0, "evidence": 1, "ts": "2026-11-12T01:02"}])
+        saved = json.loads((out_dir / run / "miners.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["miners"][2]["habits"][0]["evidence"][1], {"ts": "2026-11-12T01:02", "quote": "編號 002"})
+        self.assertEqual(habits.cache_history(out_dir)[1], [])
+
+    def test_reused_segment_travels_as_private_file_not_stdout(self):
+        out_dir, run, _ = self.plan()
+        third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:02", "編號 002"))]}
+        self.assertEqual(self.save(out_dir, run, third)[0], 0)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = habits.main(["--date", "2026-11-16", "--out-dir", str(out_dir), "--events-file", str(out_dir.parent / "events.ndjson"),
+                              "--incremental", "--reports-root", str(out_dir.parent / "retro")])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("編號 001", stdout.getvalue())
+        incremental = json.loads(stdout.getvalue())["incremental"]
+        self.assertEqual(incremental["states"], ["reused"] * 3)
+        path = Path(incremental["reused"][2])
+        self.assertEqual(path, out_dir / incremental["run"] / "reused-segment-3.json")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), third)
+
+    def test_save_fills_reused_segments_from_snapshot(self):
+        out_dir, run, _ = self.plan()
+        third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:02", "編號 002"))]}
+        self.assertEqual(self.save(out_dir, run, third)[0], 0)
+        events_file = out_dir.parent / "events.ndjson"
+        with events_file.open("a", encoding="utf-8") as handle:  # 第 1 段多一則，只有它要重讀
+            handle.write(json.dumps(event("2026-10-28T01:00:00Z", "第一段新增的一則長訊息"), ensure_ascii=False) + "\n")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            habits.main(["--date", "2026-11-16", "--out-dir", str(out_dir), "--events-file", str(events_file),
+                         "--incremental", "--reports-root", str(out_dir.parent / "retro")])
+        second = json.loads(stdout.getvalue())["incremental"]
+        self.assertEqual(second["states"], ["changed", "reused", "reused"])
+        data = {"version": 1, "miners": [{"segment": 1, "habits": []}, None, None], "fresh": [True, False, False]}
+        stdin, sys.stdin = sys.stdin, io.StringIO(json.dumps(data))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = habits.main(["--out-dir", str(out_dir), "--save-run", second["run"]])
+        finally:
+            sys.stdin = stdin
+        self.assertEqual(rc, 0)
+        saved = json.loads((out_dir / second["run"] / "miners.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["miners"][2], third)
+
+    def test_slow_retro_overlap_times_out_as_partial_instead_of_blocking(self):
+        out_dir, run, _ = self.plan()
+        third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:02", "編號 002"))]}
+        self.assertEqual(self.save(out_dir, run, third)[0], 0)
+        history = habits.cache_history(out_dir)[0]
+        slices = [{"start": start, "end": end} for start, end in habits.segment_bounds("2026-11-16")]
+
+        def slow(*_args, **_kwargs):
+            for _ in range(500):  # 每場 retro 的錯誤都被吞掉續跑，逾時不能也被吞掉
+                try:
+                    time.sleep(0.01)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            return [], []
+
+        original, limit = habits.runpy.run_path, habits.OVERLAP_SECONDS
+        fake = {"distill-evidence.py": {"verified_events": slow}, "correction_ledger.py": {"retro_module": lambda: None}}
+        habits.runpy.run_path, habits.OVERLAP_SECONDS = (lambda path: fake[Path(path).name]), 0.1
+        try:
+            begin = time.monotonic()
+            overlap, _ = habits.reading_overlap(history, slices, out_dir)
+        finally:
+            habits.runpy.run_path, habits.OVERLAP_SECONDS = original, limit
+        self.assertLess(time.monotonic() - begin, 2)
+        self.assertEqual((overlap[2]["status"], overlap[2]["matched_body_messages"]), ("partial", 0))
+        self.assertEqual(overlap[2]["previous_body_messages"], 42)
+
+    def test_unknown_or_ambiguous_quote_is_still_rejected(self):
+        for quote in ("使用者沒說過這句", "這句話出現兩次"):
+            out_dir, run, _ = self.plan()
+            third = {"segment": 3, "habits": [self.item(("2026-11-12T01:01", "編號 001"), ("2026-11-12T01:09", quote))]}
+            rc, _, err = self.save(out_dir, run, third)
+            self.assertEqual(rc, 2)
+            self.assertIn("does not match frozen segment", err)
+            self.assertFalse((out_dir / run / "miners.json").exists())
+
+    def test_split_segment_corrects_only_within_its_own_part(self):
+        out_dir, run, parts = self.plan("6000")
+        self.assertGreater(len(parts), 1)
+        first, second = parts[0]["body_messages"], parts[0]["body_messages"] + 1
+        rows = [{"part": n, "habits": []} for n in range(1, len(parts) + 1)]
+        rows[1]["habits"] = [self.item((f"2026-11-12T01:{first:02d}", f"編號 {first:03d}"), ("2026-11-12T01:59", f"編號 {second:03d}"))]
+        third = {"segment": 3, "part_count": len(parts), "parts": rows}
+        rc, reply, err = self.save(out_dir, run, third)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(reply["corrections"], [{"segment": 3, "part": 2, "habit": 0, "evidence": 1, "ts": f"2026-11-12T01:{second:02d}"}])
+        out_dir, run, _ = self.plan("6000")
+        rows[1]["habits"][0]["evidence"][1] = {"ts": "2026-11-12T01:59", "quote": "編號 000"}  # 只在第 1 批
+        self.assertEqual(self.save(out_dir, run, third)[0], 2)
 
 
 if __name__ == "__main__":

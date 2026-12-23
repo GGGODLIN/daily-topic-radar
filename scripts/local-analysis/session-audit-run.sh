@@ -5,7 +5,7 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 DIR="$(cd "$(dirname "$0")" && pwd -P)"
 REPO="$(cd "$DIR/../.." && pwd -P)"
-PY="${SESSION_AUDIT_PYTHON:-/opt/homebrew/bin/python3}"
+PY="${SESSION_AUDIT_PYTHON:-/opt/homebrew/opt/python@3.14/bin/python3.14}"
 STATE="${SESSION_AUDIT_STATE:-$REPO/reports/local-analysis/session-audit}"
 PROJECTS="${SESSION_AUDIT_PROJECTS:-$HOME/.claude/projects}"
 STARTED_AT="${SESSION_AUDIT_STARTED_AT:?SESSION_AUDIT_STARTED_AT must be the deployment cutoff}"

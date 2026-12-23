@@ -25,10 +25,16 @@ Usage:
 import argparse
 import collections
 import datetime as dt
+import importlib.util
 import json
 import os
 import re
 import sys
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location("correction_ledger", Path(__file__).with_name("correction_ledger.py"))
+_corrections = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_corrections)
 
 DEFAULT_LEDGER = os.path.expanduser(
     "~/code/social-info/reports/local-analysis/rule-adherence-ledger.jsonl"
@@ -59,25 +65,22 @@ def classify(entry):
 
 
 def load(ledger_path, days):
+    entries, _, _, _, _ = _corrections.read_view(ledger_path)
+    return countable_rows(entries, days)
+
+
+def countable_rows(entries, days):
     cutoff = dt.date.today() - dt.timedelta(days=days)
     rows = []
-    with open(ledger_path) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if entry.get("kind") != "rule_violation":
-                continue
-            try:
-                when = dt.date.fromisoformat(entry.get("date", ""))
-            except ValueError:
-                continue
-            if when >= cutoff:
-                rows.append(entry)
+    for entry in entries.values():
+        if entry.get("kind") != "rule_violation":
+            continue
+        try:
+            when = dt.date.fromisoformat(entry.get("date", ""))
+        except (ValueError, TypeError):
+            continue
+        if when >= cutoff:
+            rows.append(entry)
     return rows
 
 
@@ -94,7 +97,8 @@ def main():
         print(f"ledger not found: {args.ledger}", file=sys.stderr)
         return 1
 
-    rows = load(args.ledger, args.days)
+    entries, _, _, _, pending = _corrections.read_view(args.ledger)
+    rows = countable_rows(entries, args.days)
     total = len(rows)
     fam_counts = collections.Counter(classify(r) for r in rows)
     rule_counts = collections.Counter(r.get("rule", "") for r in rows)
@@ -122,9 +126,13 @@ def main():
         "rule_alerts": rule_alerts,
     }
 
+    if pending:
+        result["pending_ledger_lines"] = pending
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if pending:
+        print(f"帳本待核行：{', '.join(map(str, pending))}；未套用無效更正。")
 
     print(f"近 {args.days} 天 rule_violation: {total} 次 / {result['distinct_rule_strings']} 種 rule 字串")
     print(f"\n家族分佈（閾值 >={args.family_threshold} 觸發 ⚠）:")

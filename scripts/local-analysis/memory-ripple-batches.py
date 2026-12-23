@@ -6,6 +6,7 @@ sibling ranking from ~/.claude/hooks/memory-ripple-runtime.py without an upper t
 """
 
 import argparse
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -351,6 +352,14 @@ def cmd_commit_cursor(args):
       print(f"ERROR: ts mismatch against manifest ({new_ts} != {expected_ts})", file=sys.stderr)
       return 1
 
+  # 不同場次可同時備料，但讀水位、拒絕倒退與替換必須序列化，不能鎖會被替換的檔案本身。
+  state_path.parent.mkdir(parents=True, exist_ok=True)
+  with state_path.with_name(state_path.name + ".lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return advance_cursor(state_path, new_ts)
+
+
+def advance_cursor(state_path, new_ts):
   existing = {}
   if state_path.exists():
     try:
@@ -369,7 +378,6 @@ def cmd_commit_cursor(args):
     return 1
 
   existing["last_ripple_ts"] = new_ts
-  state_path.parent.mkdir(parents=True, exist_ok=True)
   tmp_path = state_path.with_name(state_path.name + f".tmp.{os.getpid()}")
   tmp_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
   os.replace(tmp_path, state_path)

@@ -8,6 +8,7 @@
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -15,9 +16,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-
 
 CURSOR_FILENAME = "consume-cursor.json"
 PENDING_FILENAME = "pending-consume.json"
@@ -58,7 +58,7 @@ def save_cursor(state_dir: Path, finding_id: int, rule_tag_id: int, report_path:
   cursor = load_cursor(state_dir)
   prev_f = int(cursor.get("last_finding_id") or 0)
   prev_r = int(cursor.get("last_rule_tag_id") or 0)
-  now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+  now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
   entry = {
     "consumed_at": now_iso,
     "from_finding_id": prev_f,
@@ -166,7 +166,7 @@ def ensure_consume_schema(conn: sqlite3.Connection, state_dir: Path) -> None:
   legacy_r = int(cursor.get("last_rule_tag_id") or 0)
   migrated_now = False
   if not cursor.get("consumed_migrated") and (legacy_f > 0 or legacy_r > 0):
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     has_shadow, shadow_map = load_shadow_status_map(cur)
     ready_sources = {
       (ino, int(gen))
@@ -628,7 +628,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     for it in dedup_findings
   ]
   pending_payload = {
-    "prepared_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "prepared_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "finding_groups": finding_groups,
     "rule_tag_ids": prepared_rule_tag_ids,
   }
@@ -876,10 +876,8 @@ def ingest_findings_to_ledger(raw_items: list, ledger_path: Path, date_str: str)
       sys.stderr.write(proc.stderr or proc.stdout or "ledger-reconcile failed\n")
       raise RuntimeError(f"ledger-reconcile exited with {proc.returncode}")
   finally:
-    try:
+    with contextlib.suppress(FileNotFoundError):
       os.unlink(tmp_json)
-    except FileNotFoundError:
-      pass
   return len(payload)
 
 
@@ -929,7 +927,7 @@ def cmd_commit(args: argparse.Namespace) -> int:
     if m_date:
       date_str = m_date.group(1)
   if not date_str:
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    date_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
   try:
     if args.findings_file:
@@ -944,7 +942,7 @@ def cmd_commit(args: argparse.Namespace) -> int:
     print(json.dumps({"ok": False, "reason": "ledger-ingest-failed", "error": str(exc)}, ensure_ascii=False))
     return 1
 
-  now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+  now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
   stamp_consumed_rows(state_dir, int(args.finding_id), int(args.rule_tag_id), now_iso)
   updated = save_cursor(
     state_dir=state_dir,
@@ -955,6 +953,379 @@ def cmd_commit(args: argparse.Namespace) -> int:
   )
   print(json.dumps({"ok": True, "ingested_findings": ingested_count, "cursor": updated}, ensure_ascii=False))
   return 0
+
+
+def handoff_sources(cur):
+  session_col = "session_id" if "session_id" in table_columns(cur, "sources") else "NULL AS session_id"
+  sources = {row["inode"]: dict(row) for row in cur.execute(
+    f"SELECT inode, path, classification, included, status, generation, mtime, {session_col} FROM sources")}
+  rows = []
+  for table in ("findings", "rule_tags"):
+    if not table_exists(cur, table):
+      continue
+    for row in cur.execute(f"SELECT * FROM {table} ORDER BY id"):
+      if table == "rule_tags" and row["verdict"] != "violated":
+        continue
+      rows.append({**dict(row), "table": table, "origin": sources.get(row["inode"], {})})
+  return rows
+
+
+def handoff_line_events(raw, session, line, retro):
+  stamp = retro.iso(retro.moment(raw.get("timestamp")))
+  blocks, _ = retro.visible_blocks(raw)
+  record = retro.stable_id(raw.get("uuid")) or retro.stable_id(raw.get("recordUuid"))
+  message = retro.stable_id(retro.row_message(raw).get("id"))
+  events = []
+  for index, (label, text) in enumerate(blocks):
+    identity = ["record", record, index] if record else ["message", message, index] if message else ["unkeyed", index]
+    events.append({"session": session, "source_line": line, "event_time": stamp, "label": label,
+                   "text": text, "source_identity": identity, "scope": "window"})
+  return events
+
+
+def handoff_line_keys(actions, retro):
+  keys = set()
+  for action in actions:
+    if action["label"] == "user-tool_result":
+      call = json.loads(action["text"]).get("tool_use_id")
+      if call:
+        keys.add(f"{action['session']}:tool:{call}")
+    elif action["label"] in ("assistant", "assistant-tool_use"):
+      point = {"session": action["session"], "source_line": action["source_line"], "quote": action["text"]}
+      event = retro.finding_action(point, {action["session"]: [action]})
+      if event:
+        keys.add(event["event_key"])
+  return keys
+
+
+def handoff_event(row, source_root, retro, cached, locations):
+  origin = row["origin"]
+  path = Path(origin.get("path") or ".").expanduser().resolve()
+  session = origin.get("session_id")
+  line = row.get("source_line")
+  if (not session or not path.is_relative_to(source_root) or not path.is_file()
+      or origin.get("generation") != row["generation"] or not line or not row.get("quote")):
+    return None
+  if path not in cached:
+    cached[path] = {n: value for n, value, _ in retro.raw_session_rows(path)}
+  raw = cached[path].get(line)
+  if not raw or raw.get("sessionId", session) != session:
+    return None
+  try:
+    actions = handoff_line_events(raw, session, line, retro)
+    locations.setdefault((str(path), line), set()).update(handoff_line_keys(actions, retro))
+    point = {"session": session, "source_line": line, "quote": row["quote"]}
+    match = retro.finding_action(point, {session: actions})
+    if match is None:
+      # A result quote can identify the action only when its call ID resolves in this source.
+      results = [json.loads(event["text"]).get("tool_use_id") for event in actions
+                 if event["label"] == "user-tool_result" and retro.strict_match(event, retro.quote_variants(row["quote"]))]
+      if len(results) != 1 or not results[0]:
+        return None
+      calls = [(n, value) for n, value in cached[path].items() if value
+               and any(key == results[0] for key, _ in retro.tool_ids(value)[0])]
+      if len(calls) != 1:
+        return None
+      call_line, call = calls[0]
+      call_events = handoff_line_events(call, session, call_line, retro)
+      locations.setdefault((str(path), call_line), set()).update(handoff_line_keys(call_events, retro))
+      match = {"event_key": f"{session}:tool:{results[0]}", "session": session,
+               "source_line": call_line, "event_time": retro.iso(retro.moment(call.get("timestamp")))}
+    return {**match, "path": str(path)}
+  except (ValueError, TypeError, KeyError):
+    return None
+
+
+def handoff_batches(store, store_module):
+  with store_module.locked(str(store), writable=False) as (_, handle):
+    records = store_module.load_entries(handle)
+  index = store_module.by_id(records)
+  keys = {(row["run_id"], row["status"]) for row in records if row["type"] in ("ingest_start", "run")}
+  batches = {store_module.batch_key(run, status): store_module.batch_state(index, run, status)
+             for run, status in sorted(keys)}
+  return records, batches
+
+
+def handoff_retro_event(event, records, batches, anchored):
+  key = event["event_key"]
+  matches = []
+  matched_keys = set()
+  ambiguous = False
+  for row in records:
+    if row["type"] not in ("event", "observation", "observation_correction"):
+      continue
+    stored_key = row["id"].removeprefix("event:") if row["type"] == "event" else row.get("event_key")
+    points = anchored.get(row["id"], set())
+    if stored_key == key or key in points:
+      matches.append(row)
+      matched_keys.add(stored_key)
+      ambiguous |= bool(points and (key not in points or stored_key != key and len(points) > 1))
+  lookup_keys = matched_keys | {key}
+  relevant = {name: batch for name, batch in batches.items() if lookup_keys.intersection(batch.get("event_keys", []))}
+  applied_keys = {stored_key for batch in relevant.values() if batch["state"] == "applied" for stored_key in batch["event_keys"]}
+  evidence = {"event_key": key, "record_ids": [row["id"] for row in matches], "batches": relevant}
+  def agrees(row):
+    try:
+      return (row.get("session") == event["session"] and
+              datetime.fromisoformat(row.get("event_at", row.get("event_time"))) == datetime.fromisoformat(event["event_time"]))
+    except (TypeError, ValueError):
+      return False
+
+  if (ambiguous or sum(row["type"] == "event" for row in matches) > 1
+      or any(batch["state"] == "unknown" for batch in relevant.values())
+      or any(batch["state"] == "unknown" and not batch.get("event_keys") for batch in batches.values())
+      or not all(agrees(row) for row in matches)
+      or not matched_keys.issubset(applied_keys) or not matches and relevant):
+    return {**evidence, "state": "unknown"}
+  return {**evidence, "state": "applied" if matches else "absent"}
+
+
+def handoff_store_anchors(records, rows, source_root, retro, cached):
+  by_path, by_session = {}, {}
+  for row in rows:
+    origin = row["origin"]
+    if origin.get("path") and origin.get("session_id"):
+      by_path[str(Path(origin["path"]).expanduser().resolve())] = origin
+      by_session.setdefault(origin["session_id"], {})[origin["path"]] = origin
+  anchors = {}
+  for row in records:
+    if row["type"] == "event":
+      anchors[row["id"]] = list(row.get("anchors", []))
+    elif row["type"] == "event_evidence" and row.get("kind") == "anchor":
+      anchors.setdefault(row["event_id"], []).append(row["source"])
+    elif row["type"] in ("observation", "observation_correction") and row.get("event_key"):
+      sources = by_session.get(row.get("session"), {})
+      point = row.get("evidence", {})
+      if len(sources) == 1 and point.get("session") == row.get("session"):
+        anchors[row["id"]] = [{"path": next(iter(sources)), "line": point.get("source_line"), "quote": point.get("quote")}]
+  result = {}
+  for record_id, points in anchors.items():
+    for point in points:
+      origin = by_path.get(str(Path(point["path"]).expanduser().resolve()))
+      if origin:
+        event = handoff_event({"origin": origin, "generation": origin["generation"], "source_line": point["line"],
+                               "quote": point["quote"]}, source_root, retro, cached, {})
+        if event:
+          result.setdefault(record_id, set()).add(event["event_key"])
+  return result
+
+
+def handoff_coverage(root, retro):
+  by_scope = {}
+  invalid = []
+  for path in sorted(root.glob("*/completion.json")):
+    try:
+      if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("completion must be part of the supplied copy")
+      proof = retro.read_coverage_completion(path)
+      scope = json.dumps(proof["scope"], sort_keys=True)
+      by_scope.setdefault(scope, []).append(proof)
+    except (OSError, ValueError, TypeError, KeyError):
+      invalid.append(str(path))
+  coverage = [{"scope": json.loads(scope), **retro.coverage_ranges(proofs, max(p["end"] for p in proofs))}
+              for scope, proofs in by_scope.items()]
+  return {"coverage": coverage, "invalid_completions": invalid}
+
+
+def handoff_ledger_index(ledger, reports, source_events):
+  # A source_key identifies a proposal. One proposal may cite multiple distinct actions,
+  # but a pointer to a line with multiple actions cannot establish which one it means.
+  def references(note):
+    found, ambiguous = set(), set()
+    for (path, line), candidates in source_events.items():
+      if re.search(r"(?<![\w./~-])(?:file://)?" + re.escape(path) + ":" + str(line) + r"(?!\w)", note or ""):
+        found.update(candidates)
+        if len(candidates) > 1:
+          ambiguous.update(candidates)
+    return found, ambiguous
+
+  return ([(row, *references(row.get("note"))) for row in ledger],
+          [(item, *references(item.get("note"))) for item in reports])
+
+
+def handoff_ledger_event(event, linked, reports):
+  key = event["event_key"]
+  matches = [row for row, events, _ in linked if key in events]
+  intended = [item for item, events, _ in reports if key in events]
+  ambiguous = any(key in uncertain for _, _, uncertain in (*linked, *reports))
+  if len(matches) > 1 or len(intended) > 1 or ambiguous:
+    return {"state": "unknown", "reason": "ambiguous old ledger provenance"}
+  if intended:
+    item = intended[0]
+    candidates = [(row, events) for row, events, _ in linked if row.get("source_key") == item.get("source_key")
+                  or row["title"] in (item["title"], item.get("match"))]
+    if len(candidates) > 1 or (matches and [row for row, _ in candidates] != matches):
+      return {"state": "unknown", "reason": "report and ledger disagree"}
+    if candidates:
+      candidate, events = candidates[0]
+      if candidate.get("source_key") != item.get("source_key") or events and key not in events:
+        return {"state": "unknown", "reason": "report intent conflicts with ledger source"}
+      matches = [candidate]
+  if matches:
+    return {"state": "written", **{name: matches[0].get(name) for name in ("title", "source_key", "status")}}
+  if not intended and any(not events and ((row.get("source_key") or "").startswith("session-audit-consume:")
+                                         or row["title"].startswith("session-audit-consume")) for row, events, _ in linked):
+    return {"state": "unknown", "reason": "old ledger has proposals without original event pointers"}
+  return {"state": "absent", "reason": "no matching ledger proposal in supplied copy"}
+
+
+def classify_handoff(row, event, ledger, retro, shadow_pending, group_problem, latest, legacy_watermark):
+  if not event or group_problem:
+    return "unknown", "hold", group_problem or "original action identity unavailable"
+  if row.get("consumed_at") is not None:
+    if shadow_pending:
+      return "unknown", "hold", "original consumption marker cannot settle a pending or missing shadow review"
+    if ledger.get("state") == "unknown" and ledger.get("reason") in ("report and ledger disagree", "report intent conflicts with ledger source"):
+      return "unknown", "hold", "original consumption marker conflicts with old ledger evidence"
+    try:
+      stamp = datetime.fromisoformat(row["consumed_at"].replace("Z", "+00:00"))
+      if stamp.tzinfo is None:
+        raise ValueError("timezone missing")
+    except (ValueError, AttributeError):
+      return "unknown", "hold", "invalid original consumed_at"
+    return "consumed", "retain", "original row has consumed_at"
+  if retro["state"] == "unknown" or ledger["state"] == "unknown":
+    return "unknown", "hold", "write result or original ledger provenance is unknown"
+  if shadow_pending:
+    return "shadow_unreviewed", "transfer_unreviewed", "old shadow review is pending or required reply is missing"
+  origin = row["origin"]
+  if not origin.get("included") or origin.get("status") not in ("complete", "partial"):
+    return "unknown", "hold", "old primary source is not eligible"
+  if row["table"] == "findings":
+    if row["status"] == "resolved" or latest.get("status") == "resolved" and not latest.get("independent_recurrence"):
+      return "eligible", "retain_resolved", "old finding history is resolved"
+    if row["status"] != "unresolved":
+      return "unknown", "hold", "old finding status is uncertain"
+  if ledger["state"] == "written":
+    return "eligible", "supplement_progress", "existing old ledger proposal; do not write again"
+  if legacy_watermark:
+    return "unknown", "hold", "legacy cursor has no migrated per-row consumption proof"
+  if retro["state"] == "applied":
+    return "eligible", "retain_retro_event", "existing applied Retro event; retain old source and do not count again"
+  return "eligible", "transfer", "old row eligible and no matching write in supplied copies"
+
+
+def cmd_preview_handoff(args):
+  sys.dont_write_bytecode = True
+
+  def load_neighbor(filename):
+    # These CLI files have hyphenated names. Keep their loading local to preview.
+    spec = importlib.util.spec_from_file_location(Path(filename).stem, Path(__file__).with_name(filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+  try:
+    state = Path(args.state).expanduser().resolve()
+    source_root = Path(args.source_root).expanduser().resolve()
+    runs = Path(args.retro_runs).expanduser().resolve()
+    if not source_root.is_dir() or not runs.is_dir():
+      raise ValueError("source root and Retro runs directory must exist")
+    db = state / "state.sqlite"
+    if not db.is_file() or any(p.exists() and p.stat().st_size for p in (state / "state.sqlite-wal", state / "state.sqlite-journal")):
+      raise ValueError("provide a checkpointed legacy database copy without in-flight journals")
+    mode = json.loads(Path(args.bg_mode_file).read_text())["mode"]
+    if mode not in ("eco", "quality"):
+      raise ValueError("legacy background mode must be eco or quality")
+    cursor = load_cursor(state)
+    pending_path = state / PENDING_FILENAME
+    pending = json.loads(pending_path.read_text()) if pending_path.is_file() else {}
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+      conn.row_factory = sqlite3.Row
+      conn.execute("BEGIN")
+      rows = handoff_sources(conn.cursor())
+      has_shadow, shadow = load_shadow_status_map(conn.cursor())
+    ledger = load_neighbor("ledger-reconcile.py").load_ledger(args.ledger)
+    reports = [item for path in args.report for item in extract_findings_from_report(path)]
+    if any(not isinstance(item, dict) or not all(isinstance(item.get(name), str) and item[name].strip()
+               for name in ("title", "source_key")) or not isinstance(item.get("note"), str) for item in reports):
+      raise ValueError("legacy report proposal lacks title, source_key or note field")
+    retro = load_neighbor("session-retro.py")
+    store = load_neighbor("retro-store.py")
+    records, batches = handoff_batches(Path(args.store), store)
+    progress = {"batches": batches, **handoff_coverage(runs, retro)}
+    events = {}
+    by_location = {}
+    cached = {}
+    by_row = {(row["table"], row["id"]): row for row in rows}
+    latest = {}
+    groups = {}
+    group_problems = {}
+    boundary_errors = ["invalid Retro completion: " + path for path in progress["invalid_completions"]]
+    for name, batch in batches.items():
+      if batch["state"] == "unknown":
+        boundary_errors.append("unverified Retro batch: " + name)
+    for row in rows:
+      ref = (row["inode"], row["generation"], row.get("lane") or "primary", row.get("issue_ref") or row.get("source_line"))
+      if row["table"] == "findings":
+        latest[ref] = row
+      event = handoff_event(row, source_root, retro, cached, by_location)
+      events[(row["table"], row["id"])] = event
+    for group in pending.get("finding_groups", []):
+      ids = group.get("raw_ids") or [group["rep_id"]]
+      members = [by_row.get(("findings", fid)) for fid in ids]
+      if group["rep_id"] not in ids or any(member is None for member in members):
+        boundary_errors.append("pending finding group refers to missing original rows")
+      marks = {bool(member.get("consumed_at")) for member in members if member is not None}
+      overlaps = {other for fid in ids for other in groups.get(fid, [])}
+      if overlaps or len(marks) > 1 or any(member is None for member in members):
+        for fid in set(ids) | overlaps:
+          group_problems[fid] = "pending finding group has inconsistent original row evidence"
+      for fid in ids:
+        groups[fid] = ids
+    for tag in pending.get("rule_tag_ids", []):
+      if ("rule_tags", tag) not in by_row:
+        boundary_errors.append("pending rule tag refers to missing original row")
+    linked_ledger, linked_reports = handoff_ledger_index(ledger, reports, by_location)
+    anchored = handoff_store_anchors(records, rows, source_root, retro, cached)
+    result = []
+    for row in rows:
+      table, fid = row["table"], row["id"]
+      origin = row["origin"]
+      event = events[(table, fid)]
+      statuses = shadow.get((row["inode"], row["generation"]), [])
+      shadow_pending = not is_source_ready(row["inode"], row["generation"], origin.get("mtime") or 0, has_shadow, shadow, mode)
+      ref = (row["inode"], row["generation"], row.get("lane") or "primary", row.get("issue_ref") or row.get("source_line"))
+      ledger_evidence = handoff_ledger_event(event, linked_ledger, linked_reports) if event else {"state": "unknown"}
+      retro_evidence = handoff_retro_event(event, records, batches, anchored) if event else {"state": "unknown"}
+      watermark_key = "last_finding_id" if table == "findings" else "last_rule_tag_id"
+      legacy_watermark = not cursor.get("consumed_migrated") and fid <= int(cursor.get(watermark_key) or 0)
+      classification, destination, reason = classify_handoff(row, event, ledger_evidence, retro_evidence, shadow_pending,
+        group_problems.get(fid) if table == "findings" else None, latest.get(ref, {}), legacy_watermark)
+      result.append({"table": table, "id": fid, "classification": classification, "destination": destination, "reason": reason,
+        "source": {"path": origin.get("path"), "session": origin.get("session_id"), "inode": row["inode"],
+                   "generation": row["generation"], "line": row.get("source_line"), "lane": row.get("lane") or "primary",
+                   "issue_ref": row.get("issue_ref"), "status": row.get("status", row.get("verdict"))},
+        "event_key": event["event_key"] if event else None, "event": event,
+        "consumed_at": row.get("consumed_at"), "old_source_status": origin.get("status"), "shadow_statuses": statuses,
+        "prepared_raw_ids": groups.get(fid, [fid]) if table == "findings" else [fid],
+        "ledger": ledger_evidence, "retro": retro_evidence})
+    consumed_findings = {}
+    for row in result:
+      if row["table"] == "findings" and row["classification"] == "consumed":
+        consumed_findings.setdefault(row["event_key"], []).append(row)
+    for row in result:
+      if row["table"] == "findings" and row["destination"] == "transfer":
+        prior = [{"table": original["table"], "id": original["id"]}
+                 for original in consumed_findings.get(row["event_key"], ())
+                 if original["source"]["lane"] != row["source"]["lane"]]
+        if prior:
+          row.update(destination="retain_restatement", consumed_event_rows=prior,
+                     reason="another lane consumed this original action; retain the additional source")
+    tables = ("findings", "rule_tags")
+    boundary = {table: [row["id"] for row in result if row["table"] == table] for table in tables}
+    consumed = {table: [row["id"] for row in result if row["table"] == table and row["consumed_at"] is not None] for table in tables}
+    event_groups = {}
+    for row in result:
+      if row["event_key"]:
+        event_groups.setdefault(row["event_key"], []).append({name: row[name] for name in ("table", "id", "destination")})
+    print(json.dumps({"ok": True, "preview_only": True, "handoff_blocked": bool(boundary_errors) or any(row["classification"] == "unknown" for row in result),
+      "boundary_errors": boundary_errors, "boundary": boundary, "rows": result, "event_groups": event_groups,
+      "old_progress": {"cursor": cursor, "consumed": consumed, "pending": pending, "mode": mode}, "retro_progress": progress}, ensure_ascii=False))
+    return 0
+  except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, SystemExit) as exc:
+    print(json.dumps({"ok": False, "preview_only": True, "handoff_blocked": True, "reason": str(exc)}, ensure_ascii=False))
+    return 1
 
 
 def main() -> int:
@@ -982,11 +1353,22 @@ def main() -> int:
   p_commit.add_argument("--ledger", default="")
   p_commit.add_argument("--note", default="")
 
+  preview = sub.add_parser("preview-handoff", help="reconcile a fixed legacy copy without writing progress")
+  preview.add_argument("--state", required=True)
+  preview.add_argument("--source-root", required=True)
+  preview.add_argument("--ledger", required=True)
+  preview.add_argument("--store", required=True)
+  preview.add_argument("--retro-runs", required=True)
+  preview.add_argument("--bg-mode-file", required=True)
+  preview.add_argument("--report", action="append", default=[])
+
   args = parser.parse_args()
   if args.cmd == "prepare":
     return cmd_prepare(args)
   if args.cmd == "commit-cursor":
     return cmd_commit(args)
+  if args.cmd == "preview-handoff":
+    return cmd_preview_handoff(args)
   return 1
 
 

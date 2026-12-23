@@ -64,7 +64,7 @@ class QueryBase(unittest.TestCase):
 
   def query(self, path, quote, since=EFFECTIVE, code=0):
     done = self.audit(
-      "rule-violations", "--state", self.fx.state, "--rules-repo", self.fx.rules_repo,
+      "rule-violations", "--state", self.fx.state, "--rules-repo", self.fx.rules_repo, "--retro-store", self.root / "no-retro-store",
       "--rule-path", path, "--rule-quote", quote, "--since", since, code=code,
     )
     return json.loads(done.stdout) if code == 0 else done.stderr
@@ -216,7 +216,7 @@ class RuleQueryTest(QueryBase):
     fx.add_session("s1", stamps(11, 1), c0, [("ALPHA_RULE", 1, "ALPHA_VIOL")], mtime=epoch("2026-10-11T03:00:00Z"))
     rule_id = fx.rule_at(c0, "ALPHA_RULE")["id"]
     done = self.audit(
-      "rule-violations", "--state", fx.state, "--rules-repo", fx.rules_repo,
+      "rule-violations", "--state", fx.state, "--rules-repo", fx.rules_repo, "--retro-store", self.root / "no-retro-store",
       "--rule-path", "CLAUDE.md", "--rule-quote", ALPHA_QUOTE, "--since", EFFECTIVE,
     )
     self.assertFalse(rule_id in done.stdout, "輸出不帶 session-audit 的規則 id")

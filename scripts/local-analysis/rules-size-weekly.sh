@@ -41,6 +41,7 @@ ZERO_SCRIPT="${RULES_SIZE_ZERO_USE_SCRIPT:-$SCRIPT_DIR/session-audit.py}"
 ZERO_ARGS=(zero-use)
 [ -z "${SESSION_AUDIT_STATE:-}" ] || ZERO_ARGS+=(--state "$SESSION_AUDIT_STATE")
 [ -z "${RULES_SIZE_RULES_REPO:-}" ] || ZERO_ARGS+=(--rules-repo "$RULES_SIZE_RULES_REPO")
+[ -z "${SESSION_AUDIT_RETRO_STORE:-}" ] || ZERO_ARGS+=(--retro-store "$SESSION_AUDIT_RETRO_STORE")
 
 {
   echo "=== rules-size weekly started: $(date) ==="
@@ -93,9 +94,11 @@ ZERO_ARGS=(zero-use)
   # zero-use 失敗不讓週報整份失敗：記原因、報告照常產生。失敗也不靜默，否則這段會無聲消失。
   ZERO_COUNT=""
   ZERO_FAIL=""
+  ZERO_PENDING=0
   if "$ZERO_PY" "$ZERO_SCRIPT" ${ZERO_ARGS[@]+"${ZERO_ARGS[@]}"} > "$ZERO_OUT" 2> "$ZERO_ERR"; then
     ZERO_COUNT=$(sed -n '1s/^## 🪦 零使用規則候選（\([0-9][0-9]*\)）$/\1/p' "$ZERO_OUT")
     [ -n "$ZERO_COUNT" ] || ZERO_FAIL="輸出沒有零使用段 heading"
+    if grep -q '^⚠️ ' "$ZERO_OUT"; then ZERO_PENDING=1; fi
   else
     ZERO_FAIL="$(head -n 1 "$ZERO_ERR" | tr -d '\r')"
     [ -n "$ZERO_FAIL" ] || ZERO_FAIL="指令異常結束"
@@ -104,7 +107,7 @@ ZERO_ARGS=(zero-use)
   OVER=0
   if [ "$HIT_COUNT" -gt 0 ] || [ -n "$TOTAL_LINE" ]; then OVER=1; fi
 
-  if [ "$OVER" -eq 0 ] && [ -z "$ZERO_FAIL" ] && [ "$ZERO_COUNT" -eq 0 ]; then
+  if [ "$OVER" -eq 0 ] && [ -z "$ZERO_FAIL" ] && [ "$ZERO_COUNT" -eq 0 ] && [ "$ZERO_PENDING" -eq 0 ]; then
     printf '__SILENT__' > "$OUT"
     echo "all within caps (total=$TOTAL bytes), no zero-use candidates, __SILENT__"
   else

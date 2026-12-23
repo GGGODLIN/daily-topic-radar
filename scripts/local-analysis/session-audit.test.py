@@ -2411,10 +2411,18 @@ class SessionAuditCliTest(unittest.TestCase):
     return marker
 
   def zero_use(self, extra=None, state=None):
-    args = ["zero-use", "--state", str(state or self.state), "--rules-repo", str(self.rules_repo), *(extra or [])]
+    args = ["zero-use", "--state", str(state or self.state), "--rules-repo", str(self.rules_repo),
+            "--retro-store", str(self.root / "retro-store"), *(extra or [])]
     proc = self.cli(args)
     self.assertEqual(proc.returncode, 0, proc.stderr)
     return proc.stdout
+
+  def test_zero_use_counts_repeated_retro_problems_instead_of_listing_each(self):
+    spec = importlib.util.spec_from_file_location("session_audit_problem_lines", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    lines = module.problem_lines(["incomplete-retro-batch", *(f"unresolved-rule-observation:run-{n}:obs" for n in range(7111))])
+    self.assertEqual(lines, ["⚠️ needs_review：incomplete-retro-batch", "⚠️ needs_review：unresolved-rule-observation（7111 筆，例：run-0:obs）"])
 
   def zero_items(self, text):
     return [line for line in text.splitlines() if line.startswith("- ")]
