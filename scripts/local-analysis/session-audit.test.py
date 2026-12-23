@@ -8,6 +8,7 @@
 import contextlib
 import fcntl
 import importlib.util
+import io
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("session-audit.py")
 ONE_PIXEL = (
@@ -2417,13 +2419,6 @@ class SessionAuditCliTest(unittest.TestCase):
     self.assertEqual(proc.returncode, 0, proc.stderr)
     return proc.stdout
 
-  def test_zero_use_counts_repeated_retro_problems_instead_of_listing_each(self):
-    spec = importlib.util.spec_from_file_location("session_audit_problem_lines", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    lines = module.problem_lines(["incomplete-retro-batch", *(f"unresolved-rule-observation:run-{n}:obs" for n in range(7111))])
-    self.assertEqual(lines, ["⚠️ needs_review：incomplete-retro-batch", "⚠️ needs_review：unresolved-rule-observation（7111 筆，例：run-0:obs）"])
-
   def zero_items(self, text):
     return [line for line in text.splitlines() if line.startswith("- ")]
 
@@ -2482,6 +2477,77 @@ class SessionAuditCliTest(unittest.TestCase):
         self.assertNotIn(banned, item)
     tag = next(t for t in self.status(url)["rules"]["last_seen"] if t["last_seen"].startswith("2026-09-08"))
     self.assertIn(f"`{tag['rule']}`", old)
+
+  def retro_zero_use(self, reviews, observations=(), anchors=(), incomplete=()):
+    """只用 Retro 判讀跑 zero-use；累積庫的回件用固定 payload 代替，其餘（規則 repo、git）都是真的。"""
+    spec = importlib.util.spec_from_file_location("session_audit_retro_zero", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    payload = json.dumps({"anchors": list(anchors), "observations": [[row] for row in observations],
+                          "incomplete_batches": list(incomplete), "rule_reviews": reviews})
+    real = module.subprocess.run
+
+    def run(command, *args, **kwargs):
+      if any(str(part).endswith("retro-store.py") for part in command):
+        return subprocess.CompletedProcess(command, 0, payload, "")
+      return real(command, *args, **kwargs)
+
+    out = io.StringIO()
+    argv = ["session-audit.py", "zero-use", "--state", str(self.root / "no-state"), "--rules-repo", str(self.rules_repo)]
+    with mock.patch.object(module.subprocess, "run", run), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+      self.assertIn(module.main(), (0, None))
+    return out.getvalue()
+
+  def retro_reviews(self, sha, weeks=("W38", "W39", "W40", "W41"), used=("ZU_RECENT",)):
+    spec = importlib.util.spec_from_file_location("session_audit_labels", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    labels = module.load_rules(str(self.rules_repo), sha)["labels"]
+    tags = [label for label, rule in labels.items() if any(marker in rule["text"] for marker in used)]
+    self.assertEqual(len(tags), len(used))
+    return [{"status": "checked", "commit": sha, "conversation_time": self.WEEK_STAMPS[week], "session": f"s-{week}-{n}",
+             "unit": f"u-{week}-{n}", "opportunities": tags} for week in weeks for n in (1, 2)]
+
+  def test_zero_use_retro_unknown_review_drops_only_itself(self):
+    sha = self.commit_zero_rules(self.ZERO_RULES)
+    reviews = self.retro_reviews(sha)
+    unknown = [{**reviews[0], "status": "unknown", "session": "bad", "unit": "bad"},
+               {**reviews[2], "opportunities": ["R999"], "session": "bad2", "unit": "bad2"}]
+    text = self.retro_zero_use([*reviews, *unknown])
+    never = self.item_for(text, "ZU_NEVER")
+    self.assertNotIn("ZU_RECENT", text)
+    self.assertIn("2026-W38～2026-W41（4 週）", never)
+    self.assertIn("查了 8 場", never)
+    self.assertIn("判讀不明已扣除：2026-W38 1 筆、2026-W39 1 筆", text)
+
+  def test_zero_use_retro_week_with_only_unknown_reviews_still_breaks_the_streak(self):
+    sha = self.commit_zero_rules(self.ZERO_RULES)
+    reviews = [{**row, "status": "unknown"} if row["conversation_time"] == self.WEEK_STAMPS["W39"] else row
+               for row in self.retro_reviews(sha, weeks=("W37", "W38", "W39", "W40", "W41"))]
+    self.assertEqual(self.zero_items(self.retro_zero_use(reviews)), [])
+
+  def test_zero_use_retro_unmatched_observation_blocks_only_its_own_rule(self):
+    sha = self.commit_zero_rules(self.ZERO_RULES)
+    reviews = self.retro_reviews(sha)
+    baseline = self.zero_items(self.retro_zero_use(reviews))
+    never = next(line for line in (self.rules_repo / "CLAUDE.md").read_text(encoding="utf-8").splitlines() if "ZU_NEVER" in line)
+
+    def case(quote):
+      anchor = {"change_id": "c1", "path": str(self.rules_repo / "CLAUDE.md"), "quote": quote, "effective_at": "2026-09-01T00:00:00Z"}
+      row = {"change_id": "c1", "observation_id": "o1", "id": "observation:o1", "event_time": self.WEEK_STAMPS["W40"]}
+      return self.retro_zero_use(reviews, [row] * 3, [anchor])
+
+    rewritten = case("- 早就改寫掉的舊條文")
+    self.assertEqual(self.zero_items(rewritten), baseline)
+    self.assertIn("對不到現行規則、已略過的 Retro 觀察：3 筆", rewritten)
+    fragment = case(never[never.index("ZU_NEVER"):][:8])
+    self.assertEqual(self.zero_items(fragment), [line for line in baseline if "ZU_NEVER" not in line])
+
+  def test_zero_use_retro_unreadable_or_half_ingested_store_lists_nothing(self):
+    sha = self.commit_zero_rules(self.ZERO_RULES)
+    text = self.retro_zero_use(self.retro_reviews(sha), incomplete=["run-1"])
+    self.assertEqual(self.zero_items(text), [])
+    self.assertIn("needs_review：incomplete-retro-batch", text)
 
   def test_zero_use_gap_week_restarts_the_count_without_stitching(self):
     self.commit_zero_rules(self.ZERO_RULES)

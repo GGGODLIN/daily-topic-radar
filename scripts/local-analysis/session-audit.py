@@ -5181,11 +5181,16 @@ def zero_use_item(rule, weeks, covering, last_seen):
 
 
 def retro_rule_weeks(repo, reviews, excluded, last_seen):
-  covered, pending = {}, set()
+  # 判讀不明只扣掉那一筆：整週作廢會讓每週都有幾筆不明的 Retro 永遠湊不滿連續週（2026-12-23：663 筆有 52 筆，三週全滅）。
+  covered, sessions, dropped = {}, {}, {}
   by_commit = {}
+
+  def drop(week):
+    dropped[week] = dropped.get(week, 0) + 1
+
   for review in reviews:
     if not isinstance(review, dict):
-      pending.add(None)
+      drop(None)
       continue
     if review.get("session") in excluded:
       continue
@@ -5194,41 +5199,33 @@ def retro_rule_weeks(repo, reviews, excluded, last_seen):
     commit = review.get("commit")
     if (not week or review.get("status") != "checked" or not isinstance(commit, str)
         or not re.fullmatch(r"[0-9a-f]{40,64}", commit) or not isinstance(review.get("opportunities"), list)):
-      pending.add(week)
+      drop(week)
       continue
-    by_commit.setdefault(commit, []).append((week, when, review["opportunities"]))
+    by_commit.setdefault(commit, []).append((week, when, review["opportunities"], review.get("session")))
   for commit, roster in historical_rule_rosters(str(repo), by_commit):
     labels = roster["labels"] if roster else {}
-    weeks = set()
-    for week, when, tags in by_commit[commit]:
+    weeks = {}
+    for week, when, tags, session in by_commit[commit]:
       if not labels or any(not isinstance(tag, str) or tag not in labels for tag in tags):
-        pending.add(week)
+        drop(week)
         continue
-      weeks.add(week)
+      weeks.setdefault(week, set()).add(session)
       for tag in tags:
         key = labels[tag]["id"]
         last_seen[key] = max(last_seen.get(key, ""), iso_utc(when))
     for rule in labels.values():
-      for week in weeks - pending:
+      for week, seen in weeks.items():
         covered.setdefault(rule["id"], {}).setdefault(week, set()).add(commit)
-  return covered, pending
-
-
-def problem_lines(problems):
-  # 每筆觀察各印一行曾讓 2026-12-22 週報脹到 927 KB（7,111 行）；同因合計、只留一筆例子供回查。
-  grouped = {}
-  for problem in problems:
-    kind, _, detail = problem.partition(":")
-    grouped.setdefault(kind, []).append(detail)
-  return [f"⚠️ needs_review：{kind}" + (f"（{len(details)} 筆，例：{details[0]}）" if details[0] else "")
-          for kind, details in grouped.items()]
+        sessions.setdefault(rule["id"], {}).setdefault(week, set()).update(seen)
+  return covered, sessions, dropped
 
 
 def cmd_zero_use(args):
   connection = read_connection(args)
   repo = Path(args.rules_repo).expanduser()
   reviews = []
-  histories, problems = retro_rule_evidence(repo, args.retro_store, rule_reviews=reviews)
+  unmatched = {}
+  histories, problems = retro_rule_evidence(repo, args.retro_store, rule_reviews=reviews, unmatched=unmatched)
   items = []
   observed = set()
   covering, last_seen, roster = {}, {}, None
@@ -5249,17 +5246,15 @@ def cmd_zero_use(args):
     finally:
       connection.close()
   # 手動回顧只讀選定範圍，不能拿它的一週補舊稽查的三週。已見場合則兩邊都不能列零。
-  manual, pending = retro_rule_weeks(repo, reviews, excluded, last_seen)
-  if None in pending:
-    problems.append("unknown-conversation-week")
-  observed.update(pending - {None})
+  manual, manual_sessions, dropped = retro_rule_weeks(repo, reviews, excluded, last_seen)
+  observed.update(week for week in dropped if week is not None)
   for series in (covering, manual):
     for identity, covered in series.items():
       bad = invalid_weeks.get(identity, set())
       if None in bad:
         covered.clear()
       else:
-        for week in bad | pending:
+        for week in bad:
           covered.pop(week, None)
   old_weeks = {week for weeks in covering.values() for week in weeks}
   manual_weeks = {week for weeks in manual.values() for week in weeks}
@@ -5288,10 +5283,15 @@ def cmd_zero_use(args):
       evidence = retro.get(rule["id"])
       # Event timestamps are not conversation weeks. A later event might be in any of these weeks;
       # do not extend or certify a quiet streak with a source that cannot be aligned to that denominator.
-      if problems or (evidence and any(parse_time(point.get("event_time")) is None
-          or parse_time(point["event_time"]) >= earliest for point in [*evidence["opportunities"], *evidence["pending"]])):
+      points = [*(evidence["opportunities"] + evidence["pending"] if evidence else []), *unmatched.get(rule["id"], [])]
+      if problems or any(parse_time(point.get("event_time")) is None
+          or parse_time(point["event_time"]) >= earliest for point in points):
         continue
-      items.append(zero_use_item(rule, weeks, series, last_seen) + ("｜Retro 選定真人主場" if series is manual else ""))
+      item = zero_use_item(rule, weeks, series, last_seen)
+      if series is manual:
+        checked = set().union(*(manual_sessions[rule["id"]][week] for week in weeks))
+        item += f"｜Retro 選定真人主場，查了 {len(checked)} 場"
+      items.append(item)
   print(f"{ZERO_USE_HEADING}（{len(items)}）")
   if items:
     print(ZERO_USE_NOTE)
@@ -5302,8 +5302,10 @@ def cmd_zero_use(args):
     print("原稽查有效覆蓋週：" + "、".join(sorted(old_weeks)))
   if manual_weeks:
     print("Retro 選定真人主場有效覆蓋週：" + "、".join(sorted(manual_weeks)))
-  if pending:
-    print("⚠️ Retro 名冊或判讀待核（needs_review）：" + "、".join(sorted(w or "未知週" for w in pending)))
+  if dropped:
+    print("Retro 判讀不明已扣除：" + "、".join(f"{week or '未知週'} {dropped[week]} 筆" for week in sorted(dropped, key=lambda w: w or "")))
+  if unmatched:
+    print(f"對不到現行規則、已略過的 Retro 觀察：{len(unmatched.get(None, []))} 筆；只對到部分條文、已排除的規則：{len(unmatched.keys() - {None})} 條")
   if not valid_weeks or missing or observed - valid_weeks:
     weeks = "、".join(sorted(missing | (observed - valid_weeks))) or "未知"
     print(f"⚠️ 規則週覆蓋待核：{weeks}；未查不計為零使用")
@@ -5311,13 +5313,12 @@ def cmd_zero_use(args):
     periods = "、".join(sorted(week or "未知週" for week in weeks))
     print(f"⚠️ 規則覆蓋待核 {identity} {periods}：規則判定不明（needs_review）")
   if retro or problems:
-    print("⚠️ Retro 規則覆蓋待核：新來源沒有可對齊的對話週／名冊覆蓋，不併入舊週分母（needs_review）")
     for key, evidence in sorted(retro.items()):
       latest = max((point["event_time"] for point in evidence["opportunities"]), default="未知")
       print(f"Retro 規則 {key}：已知機會場次={evidence['opportunity_sessions']}，已知違規場次={evidence['violating_sessions']}，"
             f"最後機會事件時間={latest}，未明={len(evidence['pending'])}，更正={evidence['correction_status']}")
-    for line in problem_lines(problems):
-      print(line)
+    for reason in problems:
+      print(f"⚠️ needs_review：{reason}")
   return 0
 
 
@@ -5491,7 +5492,7 @@ def iso_utc(moment):
   return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def retro_rule_evidence(repo, store, *, rule_reviews=None):
+def retro_rule_evidence(repo, store, *, rule_reviews=None, unmatched=None):
   # The accumulator is the single writer and owns the correction history. Do not reconstruct it from reports.
   try:
     done = subprocess.run(
@@ -5508,7 +5509,7 @@ def retro_rule_evidence(repo, store, *, rule_reviews=None):
     if not isinstance(payload.get("rule_reviews", []), list):
       return {}, ["retro-rule-reviews-unreadable"]
     rule_reviews.extend(payload.get("rule_reviews", []))
-  anchors = {}
+  anchors, partial = {}, {}
   observed_changes = {history[-1]["change_id"] for history in payload["observations"]}
   for anchor in payload["anchors"]:
     if anchor["change_id"] not in observed_changes:
@@ -5516,6 +5517,8 @@ def retro_rule_evidence(repo, store, *, rule_reviews=None):
     rule, reason = resolve_rule(repo, anchor["path"], anchor["quote"])
     # The verifier compared the anchored text, which may be only a fragment of a rule.
     if rule is not None and LIST_ITEM_RE.sub("", rule["text"], count=1).split() != LIST_ITEM_RE.sub("", anchor["quote"], count=1).split():
+      if unmatched is not None:
+        partial.setdefault(anchor["change_id"], set()).add(rule["id"])
       rule, reason = None, "partial-rule-version"
     anchors.setdefault(anchor["change_id"], []).append((rule, reason, anchor))
   groups = {}
@@ -5525,7 +5528,13 @@ def retro_rule_evidence(repo, store, *, rule_reviews=None):
     choices = anchors.get(row["change_id"], [])
     if not choices or any(rule is None for rule, _reason, _anchor in choices) or len({
         rule["id"] for rule, _reason, _anchor in choices if rule is not None}) != 1:
-      problems.append("unresolved-rule-observation:" + row["observation_id"])
+      if unmatched is None:
+        problems.append("unresolved-rule-observation:" + row["observation_id"])
+      else:
+        # 條文改寫就算新規則，舊條文的觀察不影響現行規則（鍵 None）；對得到的現行規則才保守排除。
+        known = {rule["id"] for rule, _reason, _anchor in choices if rule is not None} | partial.get(row["change_id"], set())
+        for key in known or {None}:
+          unmatched.setdefault(key, []).append(row)
       continue
     rule, _reason, anchor = choices[0]
     groups.setdefault(rule["id"], []).append((history, anchor))
