@@ -25,6 +25,7 @@ GH = "ghp_" + "a" * 36
 JWT = "eyJ" + "x" * 12 + "." + "y" * 12 + "." + "z" * 12
 GOAUTH_ID = "1234567890" + "12-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6" + ".apps.googleusercontent.com"
 GOAUTH_SECRET = "GOCSPX" + "-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S"
+GOAUTH_REFRESH = "1/" + "/0" + "eAb1Cd2Ef3Gh4-Ij5Kl6_Mn7Op8Qr9St0Uv1Wx2Yz3"
 
 
 @pytest.mark.parametrize(
@@ -37,6 +38,7 @@ GOAUTH_SECRET = "GOCSPX" + "-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S"
         (JWT, "jwt"),
         (GOAUTH_ID, "google_oauth_client"),
         (GOAUTH_SECRET, "google_oauth_secret"),
+        (GOAUTH_REFRESH, "google_oauth_refresh"),
     ],
 )
 def test_known_provider_shapes_are_masked(token, kind):

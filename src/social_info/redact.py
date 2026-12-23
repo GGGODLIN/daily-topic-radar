@@ -30,6 +30,7 @@ _KINDS: tuple[tuple[str, str], ...] = (
     # protection flags both halves, so the client id is masked too even though it is public-ish.
     ("google_oauth_client", r"[0-9]{6,}-[a-z0-9]{32}\.apps\.googleusercontent\.com"),
     ("google_oauth_secret", r"GOCSPX-[A-Za-z0-9_-]{20,}"),
+    ("google_oauth_refresh", r"1//0[A-Za-z0-9_-]{30,}"),
     ("slack", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     ("stripe", r"[sr]k_live_[0-9a-zA-Z]{24,}"),
     ("groq", r"gsk_[A-Za-z0-9]{20,}"),
