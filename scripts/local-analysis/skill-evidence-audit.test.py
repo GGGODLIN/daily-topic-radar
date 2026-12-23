@@ -20,7 +20,17 @@ spec = importlib.util.spec_from_file_location(
 sea = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sea)
 
+sys.path.insert(0, str(Path(__file__).parent))
+from ccsi_test_fixture import ccsi_calls, ccsi_env, expected_calls  # noqa: E402
+
 PASS = FAIL = 0
+
+
+def audit_env(home, *, listing=0, paths=None, **extra):
+    root = home / ".claude" / "projects"
+    fixture = ccsi_env(home, root=root, paths=paths, listing=listing)
+    keep = {k: v for k, v in fixture.items() if k.startswith("CCSI_")}
+    return {"HOME": str(home), "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", **keep, **extra}
 
 
 def check(name, want, got):
@@ -182,14 +192,14 @@ with tempfile.TemporaryDirectory() as td:
     (skills_dir / "ok-skill" / "SKILL.md").write_text("純文字", encoding="utf-8")
     res = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).parent / "skill-evidence-audit.py"), "--skills-dir", str(skills_dir)],
-        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
+        env=audit_env(fake_home),
         capture_output=True,
         text=True,
     )
     check("畸形 JSONL 與 null skillOverrides 正常完成", 0, res.returncode)
     res_missing = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).parent / "skill-evidence-audit.py"), "--skills-dir", str(fake_home / "no-such-dir")],
-        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
+        env=audit_env(fake_home),
         capture_output=True,
         text=True,
     )
@@ -232,7 +242,7 @@ with tempfile.TemporaryDirectory() as td:
 
     r_edge = subprocess.run(
         [sys.executable, "-I", str(Path(__file__).parent / "skill-evidence-audit.py"), "--skills-dir", str(skills_dir), "--json"],
-        env={"HOME": str(fh), "PATH": "/usr/bin:/bin", "LC_ALL": "en_US.UTF-8"},
+        env=audit_env(fh, LC_ALL="en_US.UTF-8"),
         capture_output=True, text=True,
     )
     check("UTF-8/分塊/多行程回歸執行成功", 0, r_edge.returncode)
@@ -254,13 +264,37 @@ with tempfile.TemporaryDirectory() as td:
     )
     r_loc = subprocess.run(
         [sys.executable, "-I", str(Path(__file__).parent / "skill-evidence-audit.py"), "--skills-dir", str(skills_dir), "--json"],
-        env={"HOME": str(fh_loc), "PATH": "/usr/bin:/bin", "LC_ALL": "en_US.ISO8859-1", "LANG": "en_US.ISO8859-1"},
+        env=audit_env(fh_loc, LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1"),
         capture_output=True,
     )
     check("Latin-1 locale 正常退出", 0, r_loc.returncode)
     loc_rows = json.loads(r_loc.stdout.decode("latin-1"))
     loc_map = {row["skill"]: row["invokes"] for row in loc_rows}
     check("Latin-1 locale 計進 café 而非 caf", (1, 0), (loc_map.get("café"), loc_map.get("caf")))
+
+print("\n=== 搬到 SD 卡的對話 ===")
+with tempfile.TemporaryDirectory() as td:
+    home = Path(td)
+    skills_dir = home / ".claude" / "skills"
+    (skills_dir / "demo").mkdir(parents=True)
+    (skills_dir / "demo" / "SKILL.md").write_text("x", encoding="utf-8")
+    local, archived = home / ".claude/projects/p/new.jsonl", home / "sd/claude-projects/p/old.jsonl"
+    for p in (local, archived):
+        p.parent.mkdir(parents=True)
+        p.write_text('{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"demo"}}]}}\n')
+
+    def audit(*args, **kw):
+        return subprocess.run([sys.executable, "-B", str(Path(__file__).parent / "skill-evidence-audit.py"),
+                               "--skills-dir", str(skills_dir), *args], env=audit_env(home, **kw), capture_output=True, text=True)
+
+    r = audit("--json", paths=[local, archived])
+    check("本機與 SD 卡的使用次數都算", 2, json.loads(r.stdout)[0]["invokes"])
+    check("清單只問 ccsi、排除 subagent", expected_calls()[:1], ccsi_calls(home))
+    r = audit(listing=3)
+    check("SD 卡不在 → 只留跳過說明，不出少算的報告", (0, True, False),
+          (r.returncode, r.stdout.startswith("SD 卡不在，本週跳過"), "零 invoke" in r.stdout))
+    r = audit(listing=1)
+    check("ccsi 失敗 → 非 0 退出、不印報告", (1, ""), (r.returncode, r.stdout))
 
 print(f"\n---- {PASS} passed, {FAIL} failed ----")
 sys.exit(1 if FAIL else 0)

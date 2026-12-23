@@ -46,8 +46,12 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# session_jsonl 會把 ccsi 的函式庫目錄放進 sys.path，要先載入。
+from session_jsonl import transcript_skip_notice  # noqa: E402, I001
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, list_transcripts  # noqa: E402
+
 HOME = Path.home()
-PROJECTS = HOME / ".claude" / "projects"
 
 SIGNALS = {
     "pit": (re.compile(r"踩過的坑|踩坑|反例|失敗模式"), "踩坑段"),
@@ -101,29 +105,6 @@ def _is_utf8_locale():
         return codecs.lookup(enc).name == "utf-8"
     except LookupError:
         return False
-
-
-def _iter_jsonl_files(root):
-    root_str = os.fspath(root)
-    if "/subagents/" in root_str or root_str.endswith("/subagents"):
-        return
-    stack = [root_str]
-    while stack:
-        d = stack.pop()
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    name = e.name
-                    try:
-                        if e.is_dir(follow_symlinks=False):
-                            if name != "subagents":
-                                stack.append(e.path)
-                        elif name.endswith(".jsonl"):
-                            yield e.path
-                    except OSError:
-                        continue
-        except OSError:
-            continue
 
 
 def _pread_range(fd, start, length):
@@ -363,9 +344,8 @@ def _read_all_fd(fd):
     return b"".join(chunks)
 
 
-def invoke_counts():
+def invoke_counts(files):
     counts = defaultdict(int)
-    files = list(_iter_jsonl_files(PROJECTS))
     if not files:
         return counts
 
@@ -606,7 +586,16 @@ def main():
         print(f"skills directory not found or not a directory: {sd}", file=sys.stderr)
         return 2
     rows = collect(sd)
-    counts = invoke_counts()
+    # 舊對話會搬到 SD 卡，只掃 ~/.claude/projects 會把用過的 skill 算成 0 次，所以清單一律問 ccsi。
+    # 卡不在就整週不出報告：少算的報告會讓人刪掉有在用的 skill。
+    try:
+        counts = invoke_counts(list_transcripts(vendors=["cc"], subagents="exclude"))
+    except TranscriptSourcesUnavailable as exc:
+        print(transcript_skip_notice(exc.stderr), end="")
+        return 0
+    except CcsiError as exc:
+        print(exc, file=sys.stderr)
+        return exc.returncode
     orig = origins(sd)
     for r in rows:
         r["invokes"] = counts.get(r["skill"], 0)
