@@ -6,6 +6,7 @@
 # 量的是「文件有沒有引用證據的痕跡」不是「固化當下有沒有驗證」，限制寫在 py 檔頭與報告開頭。
 
 set -uo pipefail
+export PATH="$HOME/.local/bin:$PATH"  # ccsi 裝在這裡
 S="$(cd "$(dirname "$0")" && pwd)"
 
 DATE="${LOCAL_ANALYSIS_DATE:-$(date +%Y-%m-%d)}"

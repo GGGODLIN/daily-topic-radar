@@ -26,9 +26,9 @@ from ccsi_test_fixture import ccsi_calls, ccsi_env, expected_calls  # noqa: E402
 PASS = FAIL = 0
 
 
-def audit_env(home, *, listing=0, paths=None, **extra):
+def audit_env(home, *, listing=0, recheck=0, paths=None, **extra):
     root = home / ".claude" / "projects"
-    fixture = ccsi_env(home, root=root, paths=paths, listing=listing)
+    fixture = ccsi_env(home, root=root, paths=paths, listing=listing, recheck=recheck)
     keep = {k: v for k, v in fixture.items() if k.startswith("CCSI_")}
     return {"HOME": str(home), "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", **keep, **extra}
 
@@ -289,7 +289,10 @@ with tempfile.TemporaryDirectory() as td:
 
     r = audit("--json", paths=[local, archived])
     check("本機與 SD 卡的使用次數都算", 2, json.loads(r.stdout)[0]["invokes"])
-    check("清單只問 ccsi、排除 subagent", expected_calls()[:1], ccsi_calls(home))
+    check("清單只問 ccsi、排除 subagent，掃完再複查來源", expected_calls(), ccsi_calls(home))
+    r = audit(recheck=3, paths=[local, archived])
+    check("掃描途中 SD 卡消失 → 不出少算的報告", (0, True, False),
+          (r.returncode, r.stdout.startswith("SD 卡不在，本週跳過"), "零 invoke" in r.stdout))
     r = audit(listing=3)
     check("SD 卡不在 → 只留跳過說明，不出少算的報告", (0, True, False),
           (r.returncode, r.stdout.startswith("SD 卡不在，本週跳過"), "零 invoke" in r.stdout))

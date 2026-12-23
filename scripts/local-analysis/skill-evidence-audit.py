@@ -49,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # session_jsonl 會把 ccsi 的函式庫目錄放進 sys.path，要先載入。
 from session_jsonl import transcript_skip_notice  # noqa: E402, I001
-from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, list_transcripts  # noqa: E402
+from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts  # noqa: E402
 
 HOME = Path.home()
 
@@ -589,7 +589,9 @@ def main():
     # 舊對話會搬到 SD 卡，只掃 ~/.claude/projects 會把用過的 skill 算成 0 次，所以清單一律問 ccsi。
     # 卡不在就整週不出報告：少算的報告會讓人刪掉有在用的 skill。
     try:
-        counts = invoke_counts(list_transcripts(vendors=["cc"], subagents="exclude"))
+        query = {"vendors": ["cc"], "subagents": "exclude"}
+        counts = invoke_counts(list_transcripts(**query))
+        check_transcript_sources(**query)  # 掃描要好幾分鐘，途中退卡時讀檔錯誤會被略過
     except TranscriptSourcesUnavailable as exc:
         print(transcript_skip_notice(exc.stderr), end="")
         return 0
@@ -609,7 +611,7 @@ def main():
     print()
     print("量的是 **SKILL.md 有沒有引用證據的痕跡**（踩坑段／量化數字／實測提及／具體日期，4 選 N），")
     print("**不是**「固化當下有沒有獨立驗證過」——後者從 session 歷史還原成本不成比例（實測 73 個約 2 小時）。")
-    print("僅作退役排序參考軸，不是品質裁決。invoke 數只計 Skill tool 自動觸發，手打 slash 不計入。")
+    print("僅作退役排序參考軸，不是品質裁決。invoke 數只計 Skill tool 自動觸發，手打 slash 不計入；期間是全部留存的對話，含 SD 卡封存。")
     print()
     print("⚠️ **分 origin 看**：cloned skill 沒有踩坑段是因為那是自寫慣例、不代表沒驗證，")
     print("所以外部 skill 的弱訊號**不構成退役理由**，只有零使用才是。兩類判準不同、不要混。")
