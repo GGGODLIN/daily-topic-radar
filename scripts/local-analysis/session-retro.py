@@ -3002,8 +3002,8 @@ def reading_proof(checked):
   require(load(checked["actual_report_path"]) == checked["original_report"] and load(checked["validated_path"]) == checked["report"],
           "reading report changed since validation")
   agent_path = Path(checked["agent"])
-  agents = transcript_agents([agent_path.parent])
-  sources = [agent for agent in agents if agent["path"] == str(agent_path)]
+  # One Retro has hundreds of units in a few directories; parsing every sibling per unit took distill past 25 minutes.
+  sources = transcript_agents([agent_path.parent], only=str(agent_path))
   require(len(sources) == 1 and not reading_line_gaps(sources[0], checked["reading_item"]), "reading proof is stale or unavailable")
 
 
@@ -3476,7 +3476,7 @@ def background_agent(path):
   return {"path": str(path.resolve()), "operations": operations, "messages": messages, "tool_ids": {op["tool_id"] for op in operations}}
 
 
-def transcript_agents(directories):
+def transcript_agents(directories, only=None):
   agents = []
   seen = set()
   for directory in directories:
@@ -3486,10 +3486,10 @@ def transcript_agents(directories):
       if path.resolve() not in seen:
         seen.add(path.resolve())
         agent = background_agent(path)
-        if agent:
+        if agent and only in (None, agent["path"]):
           agents.append(agent)
     for path in sorted(root.rglob("agent-*.jsonl")):
-      if path.resolve() in seen:
+      if path.resolve() in seen or only not in (None, str(path.resolve())):
         continue
       seen.add(path.resolve())
       uses = {}
