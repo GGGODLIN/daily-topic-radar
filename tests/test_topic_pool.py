@@ -2,11 +2,13 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from social_info.config import Config, SourceConfig
 from social_info.db import Database
 from social_info.fetchers.base import FetchResult, Item
 from social_info.observation_pool import ObservationPool
-from social_info.pipeline import run_pipeline
+from social_info.pipeline import hydrate_item_content, run_pipeline
 from social_info.topic_radar import (
     RadarHistory,
     analyze,
@@ -82,6 +84,32 @@ def test_failed_linuxdo_is_partial_without_error_text(tmp_path):
     blob = Path(tmp_path / "pool.db").read_bytes()
     assert b"token=secret" not in blob
     pool.close()
+
+
+@pytest.mark.parametrize("source_type, stored", [("twitter", 1), ("reddit", 1), ("rss", 0)])
+def test_one_failed_handle_keeps_the_items_already_fetched(tmp_path, source_type, stored):
+    when = datetime(2026, 10, 13, 0, 0)
+    with ObservationPool(tmp_path / "pool.db") as pool:
+        pool.record_result(_source("tier1", source_type), FetchResult(
+            source_id="tier1", items=[_item()], ok=False, error="1 handle: 502", started_at=when, ended_at=when,
+        ))
+        run = pool.conn.execute("SELECT status, partial FROM source_runs").fetchone()
+        rows = pool.observations_between("2026-10-13", "2026-10-14")
+    assert (run["status"], run["partial"]) == ("failed", stored)
+    assert [row["content"] for row in rows] == ["x" * 240] * stored
+
+
+def test_full_text_survives_a_later_link_only_observation(tmp_path):
+    first = _item(metadata={"content_kind": "post_text"})
+    lead = _item(fetched_at=datetime(2026, 10, 13, 1, 0), content="", excerpt="", source="new_term_radar")
+    shown = _item(content="")
+    with ObservationPool(tmp_path / "pool.db") as pool:
+        for source, item in ((_source(), first), (_source("radar", "new_term_radar"), lead)):
+            pool.record_result(source, FetchResult(
+                source_id=source.id, items=[item], ok=True, started_at=item.fetched_at, ended_at=item.fetched_at,
+            ))
+        hydrate_item_content([shown], pool, "2026-10-13")
+    assert shown.content == "x" * 240
 
 
 def test_one_fetch_reaches_pool_and_state(tmp_path, monkeypatch):

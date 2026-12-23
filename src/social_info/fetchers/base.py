@@ -6,6 +6,9 @@ from typing import Any
 
 from social_info._time import utcnow
 
+# These collect page by page or handle by handle: a failed run still carries items that were validated.
+PARTIAL_CAPABLE_TYPES = frozenset({"linuxdo", "twitter", "reddit"})
+
 
 @dataclass
 class Item:

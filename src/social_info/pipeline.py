@@ -39,7 +39,7 @@ from social_info.fetchers import (
     v2ex,
     wewe_rss,
 )
-from social_info.fetchers.base import FetchResult, Item
+from social_info.fetchers.base import PARTIAL_CAPABLE_TYPES, FetchResult, Item
 from social_info.markdown import render_file
 from social_info.observation_pool import ObservationPool
 from social_info.redact import redact_result
@@ -258,7 +258,7 @@ async def run_pipeline(
                 pool.record_result(source, result)
 
     partial_capable_ids = {
-        s.id for s in enabled if s.type in {"linuxdo", "twitter", "reddit"}
+        s.id for s in enabled if s.type in PARTIAL_CAPABLE_TYPES
     }
     all_items: list[Item] = []
     for r in results:

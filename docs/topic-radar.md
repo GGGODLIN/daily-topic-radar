@@ -1,6 +1,6 @@
 # 共用觀察池與研究選題雷達
 
-`data/topic-pool.db` 在去重前保存每次成功觀察，包含來源已提供的正文。`state.db` 維持既有摘要格式，不新增資料表或欄位。
+`data/topic-pool.db` 在去重前保存每次成功觀察，包含來源已提供的正文；X、Reddit、LINUX DO 只失敗一部分時，已抓到的項目也會存（標記 `partial`）。`state.db` 維持既有摘要格式，不新增資料表或欄位。
 
 `--pool` 預設使用 `data/topic-pool.db`。`--dry-run` 與 `--smoke` 不寫入觀察池。`--analyze-pool` 只分析本機資料，不抓外部來源；`--seed-pool` 將指定日期的既有摘要匯入並標記 `legacy_excerpt`，不假裝它們是完整正文。
 

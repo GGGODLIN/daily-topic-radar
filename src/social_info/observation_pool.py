@@ -16,7 +16,7 @@ from social_info._time import parse_iso_utc
 from social_info.config import Config, SourceConfig
 from social_info.db import Database
 from social_info.fetchers import github_search
-from social_info.fetchers.base import FetchResult, Item
+from social_info.fetchers.base import PARTIAL_CAPABLE_TYPES, FetchResult, Item
 
 # state.db stores the report source name. Radar config uses fetcher types.
 _SOURCE_KIND = {
@@ -189,7 +189,7 @@ class ObservationPool:
 
     def record_result(self, source: SourceConfig, result: FetchResult) -> None:
         fetched_at = (result.ended_at or result.started_at).isoformat()
-        partial = int(source.type == "linuxdo" and not result.ok and bool(result.items))
+        partial = int(source.type in PARTIAL_CAPABLE_TYPES and not result.ok and bool(result.items))
         if result.ok and result.items:
             status = "success"
         elif result.ok:
@@ -320,9 +320,10 @@ class ObservationPool:
         return [dict(row) for row in cur]
 
     def latest_content(self, canonical_url: str, start: str, end: str) -> dict[str, Any] | None:
+        """Newest observation that carries a body: link-only collectors re-observe the same URL later."""
         cur = self.conn.execute(
             "SELECT content, content_status, excerpt, metadata_json, source FROM observations "
-            "WHERE canonical_url = ? AND fetched_at >= ? AND fetched_at < ? "
+            "WHERE canonical_url = ? AND fetched_at >= ? AND fetched_at < ? AND content != '' "
             "ORDER BY fetched_at DESC LIMIT 1",
             (canonical_url, start, end),
         )
