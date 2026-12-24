@@ -48,7 +48,7 @@
 
 這輪不增加排程。現有 shared collector 每日一次；兩套分析可多次讀池，不會因此重抓。若需要比每日更早的感知，另由使用者批准縮短 X 收集間隔；不能把分析頻率等同抓取頻率。
 
-2026-12-21 起 actor 改為 xquik：ScrapeBadger 連兩天沒有可用的 X session，xquik 的 [Apify 公開 metadata](https://api.apify.com/v2/acts/xquik~x-tweet-scraper) 同樣列 US$0.00015／筆，下面的算式不變。以下 ScrapeBadger 數字是 2026-10-14 當時的查詢回件。
+2026-12-24 起 actor 改為 danek：xquik（2026-12-21 至 12-23 使用）改成只給付費 Apify 方案。[danek 的 Apify 公開 metadata](https://api.apify.com/v2/acts/danek~twitter-scraper) 列 US$0.0003／筆、每次啟動 US$0.0001，單價是前兩家的兩倍。2026-12-24 實跑全部 49 個啟用帳號共 448 筆，估約 US$0.14／天、US$4.2／30 日（448 × 0.0003 加約 63 次啟動，不是帳單）。以下 ScrapeBadger 數字是 2026-10-14 當時的查詢回件，算式已不適用現行單價。
 
 公開 actor metadata 回件：[ScrapeBadger API](https://api.apify.com/v2/acts/scrape.badger~twitter-tweets-scraper)，2026-10-14 查詢，最新 startedAt=2026-08-21 的 PAY_PER_EVENT 配置列 FREE 的 tweet event 為 US$0.00015／筆。新增 14 帳號、每帳號最多 10 筆、每日一次、30 日的事件費：14 × 10 × 1 × 30 × 0.00015 = **估計 US$0.63／30 日**，不是完整帳單上限。
 
