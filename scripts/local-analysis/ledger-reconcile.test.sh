@@ -64,6 +64,10 @@ cat > "$TMP/gates.jsonl" <<'EOF'
 {"title":"kept-esc-below","first_seen":"2026-07-01","last_seen":"2026-07-01","count":3,"status":"kept","escalate_at":5,"note":""}
 {"title":"kept-esc-reached","first_seen":"2026-07-01","last_seen":"2026-07-01","count":5,"status":"kept","escalate_at":5,"note":""}
 {"title":"observing-no-esc","first_seen":"2026-07-01","last_seen":"2026-07-01","count":7,"status":"observing","note":""}
+{"title":"observing-due-past","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"observing","next_due":"2026-07-30","note":""}
+{"title":"observing-due-future","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"observing","next_due":"2026-07-31","note":""}
+{"title":"observing-due-past-esc-below","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"observing","next_due":"2026-07-20","escalate_at":5,"note":""}
+{"title":"kept-due-past","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"kept","next_due":"2026-07-20","note":""}
 {"title":"pending-esc-below","first_seen":"2026-07-01","last_seen":"2026-07-01","count":4,"status":"pending","escalate_at":9,"note":""}
 {"title":"due-future","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"pending","next_due":"2026-08-10","note":""}
 {"title":"due-past","first_seen":"2026-07-01","last_seen":"2026-07-01","count":1,"status":"pending","next_due":"2026-07-20","note":""}
@@ -78,6 +82,10 @@ check "kept 無 escalate_at -> silent"      silent      "$(bucket_of "$TMP/g.jso
 check "kept count<escalate_at -> silent"   silent      "$(bucket_of "$TMP/g.json" kept-esc-below)"
 check "kept count>=escalate_at -> high"    forced_high "$(bucket_of "$TMP/g.json" kept-esc-reached)"
 check "observing 無 escalate_at -> silent" silent      "$(bucket_of "$TMP/g.json" observing-no-esc)"
+check "observing 到期日當天 -> 至少中檔" min_medium "$(bucket_of "$TMP/g.json" observing-due-past)"
+check "observing 未到期 -> silent"          silent      "$(bucket_of "$TMP/g.json" observing-due-future)"
+check "observing 到期但另設 escalate_at -> 仍看次數" silent "$(bucket_of "$TMP/g.json" observing-due-past-esc-below)"
+check "kept 到期 -> 仍 silent"              silent      "$(bucket_of "$TMP/g.json" kept-due-past)"
 check "escalate_at 覆蓋 count>=3 門檻"      bottom_only "$(bucket_of "$TMP/g.json" pending-esc-below)"
 check "next_due 未到 -> silent"            silent      "$(bucket_of "$TMP/g.json" due-future)"
 check "next_due 已過 -> 解除靜默"           open        "$(bucket_of "$TMP/g.json" due-past)"

@@ -367,6 +367,9 @@ def gate(entry, date, has_signal_today):
     if due_date is not None and run_date < due_date:
         return {"bucket": "silent", "reason": f"next_due {due} 未到（count 不累加）"}
     if status in ("observing", "kept"):
+        if esc is None and status == "observing" and due_date is not None:
+            # 使用者選「再觀察到某天」就是要那天再看一次；放沉底行等於沒提醒，所以至少中檔。
+            return {"bucket": "min_medium", "reason": f"observing 的 next_due {due} 已到 → 每天提醒，直到使用者拍板"}
         if esc is None:
             return {"bucket": "silent", "reason": f"status={status} 無 escalate_at → 完全靜默"}
         if count < esc:
