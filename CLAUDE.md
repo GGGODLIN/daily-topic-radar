@@ -52,7 +52,7 @@ tail -f logs/cron-$(date +%Y-%m-%d).log
   | 層 | 誰做 | 職責 |
   |---|---|---|
   | 偵測 | channel agent（workflow fan-out）| 掃檔 / 比版本 / 找 marker，並自驗 finding |
-  | 算術與狀態閘 | [`scripts/local-analysis/ledger-reconcile.py`](file:///Users/linhancheng/code/social-info/scripts/local-analysis/ledger-reconcile.py) | `next_due` / `escalate_at` / observing-kept 靜默（observing 只設 `next_due` 的，到期起每天至少中檔）/ count 同日不重複 / 家族計數（讀 `rule-family-health.py`）/ 可查物存在性證據；**`status` 轉換只走 `--decide`** |
+  | 算術與狀態閘 | [`scripts/local-analysis/ledger-reconcile.py`](file:///Users/linhancheng/code/social-info/scripts/local-analysis/ledger-reconcile.py) | `next_due` / `escalate_at` / observing-kept 靜默 / count 同日不重複 / 家族計數（讀 `rule-family-health.py`）/ 可查物存在性證據；**`status` 轉換只走 `--decide`** |
   | 排檔與根因 | main session | 語意比對、三檔 H/M/L、根因判斷、拍板回寫 |
   - **workflow 不再產 digest**（合成 agent 已移除），回傳結構化 channel 清單 + `reconcile_cmd`
   - 排檔規則的**單一來源**是 [`~/.claude/hooks/daily-local-analysis-trigger.sh`](file:///Users/linhancheng/.claude/hooks/daily-local-analysis-trigger.sh) 的 `msg` heredoc（關鍵字觸發時自動注入、走 `/daily-local` 時該 command 叫 main 去讀）；**每條規則的「為什麼」在 workflow script 的「合成 agent 已移除」註解段**，改規則前先讀
