@@ -6114,7 +6114,8 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
           continue
       elif structured and canonical is not None:
         require(any(point["source_line"] == line and strict_match(point, quote_variants(entry["quote"]))
-                    for point in canonical.get(session, [])), "tracking context quote does not match the cited source line")
+                    for point in canonical.get(session, [])),
+                f"tracking context quote does not match the cited source line: [line={line}] {str(entry['quote'])[:200]!r}")
       original = sources.get(session, "")
       source_file = snapshots.get(session, "") if frozen_only or (structured and snapshot_path.is_file()) else original
       # 2026-12-21: after the step-4 cleanup removed the snapshot, every event fell back to "unchecked" without a word

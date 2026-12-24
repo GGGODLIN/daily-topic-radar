@@ -4642,6 +4642,20 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual([(c["outcome"], [(p["source_line"], p["quote"]) for p in c["evidence"]]) for c in claims],
                      [("recurrence", [(2, "ls")]), ("opportunity_met", [(2, "ls"), (3, "delivery was not committed")])])
 
+  def test_reading_names_the_tracking_context_quote_that_misses_its_line(self):
+    # 2026-12-25: s47-u15 was resent with an error that named no quote, so the repair kept the same bad one.
+    path, _ = self.prepare([user(), call("named", RECENT), assistant("Delivery was not committed")])
+    item, = self.stage(path, "reading")["items"]
+    claim = {"issue_id": "issue", "change_id": "change", "outcome": "opportunity_met", "opportunity": "applicable",
+             "behavior": "followed", "evidence": [
+               {"session": "human", "source_line": 2, "quote": "ls", "role": "action"},
+               {"session": "human", "source_line": 3, "quote": "never said here", "role": "context"}]}
+    result = self.validate(path, "reading", [self.transcript(item, self.report(item, tracking_observations=[claim]))], code=2)
+    error, = result["units"][0]["errors"]
+    self.assertIn("tracking context quote does not match the cited source line", error)
+    self.assertIn("[line=3]", error)
+    self.assertIn("never said here", error)
+
   def test_cross_recurrences_that_disagree_on_coverage_need_an_explicit_judgment(self):
     # 2026-12-21: two reading slices wrote one action as recurrence with covered yes/unknown; cross kept both and
     # retro-store ingest refused the batch ("conflicting observation in one run").
