@@ -599,6 +599,27 @@ class RetroCLI(unittest.TestCase):
     errors = next(u["errors"] for u in result["units"] if u["unit"] == main["unit"])
     self.assertTrue(any("own source lookup" in error for error in errors), errors)
 
+  def test_quote_shown_only_json_escaped_on_a_condensed_page_counts_as_seen(self):
+    # Cutting the middle leaves invalid JSON, so the page shows \"passed\" while the reader quotes "passed".
+    inner = json.dumps({"passed": 267, "log": "x" * 3000, "hidden": 41, "tail": "y" * 3000})
+    rows = [user("run the suite"),
+            assistant([{"type": "tool_use", "id": "run", "name": "Bash", "input": {"command": "pytest"}}]),
+            user([{"type": "tool_result", "tool_use_id": "run", "content": inner}]),
+            assistant("done")]
+    for quote, seen in (('"passed": 267', True), ('"hidden": 41', False)):
+      with self.subTest(quote=quote):
+        path, plan = self.prepare(rows, reread=True)
+        condensed, _ = self.condensed_units(plan)
+        shown = "".join(Path(page["path"]).read_text() for page in condensed[0]["pages"])
+        self.assertNotIn(quote, shown)
+        self.assertEqual(json.dumps(quote)[1:-1] in shown, seen)
+        main = next(i for i in self.stage(path, "reading")["items"] if i["unit"] == condensed[0]["id"])
+        finding = {"id": main["unit"] + "-F1", "category": "delivery", "observation": "count", "status": "unresolved",
+                   "outcome_fact": "unknown", "evidence": [{"session": "human", "source_line": 3, "quote": quote}]}
+        result = self.validate(path, "reading", [self.transcript(main, self.report(main, [finding]))], code=2)
+        errors = next(u["errors"] for u in result["units"] if u["unit"] == main["unit"])
+        self.assertEqual(any("own source lookup" in error for error in errors), not seen, errors)
+
   def test_partial_repair_that_looks_up_the_skipped_quote_and_edits_the_report_clears_it(self):
     for looks_up in (True, False):
       with self.subTest(looks_up=looks_up):

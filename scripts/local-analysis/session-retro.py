@@ -3679,6 +3679,14 @@ def source_lookups(agent, item):
   return sum(op["name"] in ("Read", "Grep") and operation_path(op) in sources for op in agent["operations"])
 
 
+def escaped_forms(quotes, depth=4):
+  forms = []
+  for _ in range(depth):
+    quotes = [json.dumps(quote, ensure_ascii=False)[1:-1] for quote in quotes]
+    forms += quotes
+  return forms
+
+
 def unseen_quotes(agent, report, events, view):
   """A quote found only in a skipped middle must come from the reader's own lookup in the source."""
   by_line = {}
@@ -3696,7 +3704,9 @@ def unseen_quotes(agent, report, events, view):
       variants = quote_variants(evidence["quote"]) + quote_variants(evidence.get("corrected_from", {}).get("quote", ""))
       variants = [variant for variant in variants if variant.strip()]
       owners = by_line.get(evidence.get("source_line"), [])
-      if any(strict_match({"text": page_text(event, view)}, variants) for event in owners):
+      shown = [page_text(event, view) for event in owners]
+      # A page cut in the middle is no longer valid JSON, so strict_match cannot decode the \" its reader saw.
+      if any(strict_match({"text": text}, variants) or any(quote in text for quote in escaped_forms(variants)) for text in shown):
         continue
       if not any(strict_match(event, variants) for event in owners):
         continue
