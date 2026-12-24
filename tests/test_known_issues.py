@@ -83,13 +83,13 @@ def test_reddit_and_twitter_hints_match_active_fetchers() -> None:
     assert "top.rss" not in out
     assert "old.reddit.com" not in out
     assert "OAuth API" not in out
-    assert out.count("xquik") == 2
+    assert out.count("danek") == 2
 
 
 def test_twitter_poteto_uses_twitter_hint() -> None:
     out = render([_issue("twitter_poteto", "persistent_error")], NOW)
     assert "twitter_poteto" in out
-    assert "xquik" in out
+    assert "danek" in out
 
 
 

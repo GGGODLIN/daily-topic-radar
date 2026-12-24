@@ -1,3 +1,4 @@
+import html
 import json
 import re
 from datetime import datetime
@@ -10,6 +11,7 @@ from social_info.config import Config, SourceConfig
 from social_info.db import Database
 from social_info.fetchers.relay import MAX_CONCURRENT_APIFY_RUNS
 from social_info.fetchers.twitter import (
+    FREE_PLAN_MAX_RESULTS,
     TwitterFetchError,
     fetch,
 )
@@ -18,9 +20,10 @@ from social_info.fetchers.twitter import (
 )
 from social_info.pipeline import run_pipeline
 
-FIXTURE = Path("tests/fixtures/xquik_tweet_response.json")
-NOTE_TWEET_FIXTURE = Path("tests/fixtures/xquik_note_tweets.json")
-ACTOR_PATH = "/v2/acts/xquik~x-tweet-scraper/run-sync-get-dataset-items"
+FIXTURE = Path("tests/fixtures/danek_tweet_response.json")
+NOTE_TWEET_FIXTURE = Path("tests/fixtures/danek_note_tweets.json")
+RETWEET_FIXTURE = Path("tests/fixtures/danek_retweet.json")
+ACTOR_PATH = "/v2/acts/danek~twitter-scraper/run-sync-get-dataset-items"
 
 
 def _cfg(handles: list[str], **params) -> SourceConfig:
@@ -46,14 +49,15 @@ async def test_fetch_twitter_via_apify(httpx_mock, monkeypatch):
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         json=[{
-            "id": "555",
+            "tweet_id": "555",
             "url": "https://x.com/karpathy/status/555",
-            "author": {"username": "karpathy", "name": "Andrej Karpathy"},
+            "screen_name": "karpathy",
+            "user_info": {"name": "Andrej Karpathy"},
             "text": "notes on agents",
-            "createdAt": "2026-10-09T09:00:03Z",
-            "likeCount": 3,
-            "retweetCount": 1,
-            "replyCount": 0,
+            "created_at": "2026-10-09T09:00:03Z",
+            "favorites": 3,
+            "retweets": 1,
+            "replies": 0,
         }],
     )
 
@@ -65,18 +69,13 @@ async def test_fetch_twitter_via_apify(httpx_mock, monkeypatch):
     requests = httpx_mock.get_requests()
     assert len(requests) == 2
     first, second = (json.loads(req.content) for req in requests)
-    assert first["queryType"] == "Latest"
-    assert first["maxItems"] == 10
-    assert first["include:nativeretweets"] is True
-    assert len(first["searchTerms"]) == 1
-    assert first["searchTerms"][0].startswith("from:sama since:")
-    assert " until:" in first["searchTerms"][0]
-    assert "from:karpathy" not in first["searchTerms"][0]
-    assert " OR " not in first["searchTerms"][0]
-    assert second["searchTerms"][0].startswith("from:karpathy since:")
-    assert second["maxItems"] == 10
-    assert "query" not in first
-    assert "max_results" not in first
+    assert first["search_type"] == "Latest"
+    assert first["max_posts"] == 10
+    assert first["query"].startswith("from:sama since:")
+    assert "from:karpathy" not in first["query"]
+    assert " OR " not in first["query"]
+    assert second["query"].startswith("from:karpathy since:")
+    assert second["max_posts"] == 10
     assert "maxTotalChargeUsd" not in first
     assert requests[0].url.params["maxTotalChargeUsd"] == "0.01"
     assert ACTOR_PATH in str(requests[0].url)
@@ -103,8 +102,8 @@ async def test_fetch_twitter_all_mock_raises(httpx_mock, monkeypatch):
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         json=[
-            {"type": "mock_tweet", "id": -1, "text": "minimum charge..."},
-            {"type": "mock_tweet", "id": -2, "text": "more mock..."},
+            {"type": "mock_tweet", "tweet_id": -1, "text": "minimum charge..."},
+            {"type": "mock_tweet", "tweet_id": -2, "text": "more mock..."},
         ],
         is_reusable=True,
     )
@@ -118,8 +117,7 @@ async def test_fetch_twitter_all_mock_raises(httpx_mock, monkeypatch):
     assert len(requests) == 2
     for req, handle in zip(requests, ["nobody", "else"], strict=True):
         payload = json.loads(req.content)
-        assert len(payload["searchTerms"]) == 1
-        assert payload["searchTerms"][0].startswith(f"from:{handle} since:")
+        assert payload["query"].startswith(f"from:{handle} since:")
         assert "twitterContent" not in payload
 
 
@@ -129,28 +127,20 @@ async def test_fetch_twitter_keeps_native_retweet_under_retweeter(httpx_mock, mo
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
-        json=[{
-            "type": "retweet",
-            "id": "2133632717703037077",
-            "url": "https://x.com/huggingface/status/2133632717703037077",
-            "author": {"username": "huggingface", "name": "Hugging Face"},
-            "text": "RT @ben_burtenshaw: Today, @huggingface is releasing SmolSwarm-9B",
-            "createdAt": "Thu Dec 17 18:37:35 +0000 2026",
-            "isRetweet": True,
-            "likeCount": 0,
-            "retweeted_tweet": {"id": "2133630000000000000", "author": {"username": "ben_burtenshaw"}},
-        }],
+        json=json.loads(RETWEET_FIXTURE.read_text()),
     )
     async with httpx.AsyncClient() as client:
         items = await fetch(_cfg(["huggingface"]), client)
     assert len(items) == 1
     assert items[0].source_handle == "@huggingface"
-    assert items[0].url == "https://x.com/huggingface/status/2133632717703037077"
-    assert items[0].content.startswith("RT @ben_burtenshaw: ")
+    assert items[0].url == "https://x.com/huggingface/status/2135707377122857276"
+    assert items[0].content.startswith("RT @adithya_s_k: ")
+    assert "&gt;" not in items[0].content
+    assert items[0].engagement == {"likes": 0, "comments": 0, "retweets": 9}
 
 
 @pytest.mark.asyncio
-async def test_fetch_twitter_matt_limit_stays_50(httpx_mock, monkeypatch):
+async def test_fetch_twitter_limit_is_clamped_to_free_plan_page(httpx_mock, monkeypatch):
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
@@ -160,8 +150,8 @@ async def test_fetch_twitter_matt_limit_stays_50(httpx_mock, monkeypatch):
     async with httpx.AsyncClient() as client:
         await fetch(cfg, client)
     payload = json.loads(httpx_mock.get_requests()[0].content)
-    assert payload["maxItems"] == 50
-    assert payload["searchTerms"][0].startswith("from:mattpocockuk since:")
+    assert payload["max_posts"] == FREE_PLAN_MAX_RESULTS
+    assert payload["query"].startswith("from:mattpocockuk since:")
 
 
 @pytest.mark.asyncio
@@ -171,24 +161,26 @@ async def test_fetch_twitter_rfc_and_iso_become_utc_naive(httpx_mock, monkeypatc
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         json=[
             {
-                "id": "1",
+                "tweet_id": "1",
                 "url": "https://x.com/example/status/1",
-                "author": {"username": "example", "name": "Example"},
+                "screen_name": "example",
+                "user_info": {"name": "Example"},
                 "text": "rfc",
-                "createdAt": "Fri Oct 09 09:00:03 +0000 2026",
-                "likeCount": 12,
-                "retweetCount": 3,
-                "replyCount": 2,
+                "created_at": "Fri Oct 09 09:00:03 +0000 2026",
+                "favorites": 12,
+                "retweets": 3,
+                "replies": 2,
             },
             {
-                "id": "2",
+                "tweet_id": "2",
                 "url": "https://x.com/example/status/2",
-                "author": {"username": "example", "name": "Example"},
+                "screen_name": "example",
+                "user_info": {"name": "Example"},
                 "text": "iso offset",
-                "createdAt": "2026-10-09T17:00:03+08:00",
-                "likeCount": 1,
-                "retweetCount": 0,
-                "replyCount": 4,
+                "created_at": "2026-10-09T17:00:03+08:00",
+                "favorites": 1,
+                "retweets": 0,
+                "replies": 4,
             },
         ],
     )
@@ -211,10 +203,10 @@ async def test_fetch_twitter_mixed_mock_and_real_keeps_real(httpx_mock, monkeypa
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         json=[
-            {"type": "mock_tweet", "id": -1, "text": "minimum charge..."},
-            {"id": "9", "text": "no username", "author": {"username": ""}},
+            {"type": "mock_tweet", "tweet_id": -1, "text": "minimum charge..."},
+            {"tweet_id": "9", "text": "no username", "screen_name": ""},
             *real,
-            {"type": "mock_tweet", "id": -2, "text": "more mock..."},
+            {"type": "mock_tweet", "tweet_id": -2, "text": "more mock..."},
         ],
     )
     cfg = SourceConfig(
@@ -232,37 +224,43 @@ async def test_fetch_twitter_mixed_mock_and_real_keeps_real(httpx_mock, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_fetch_twitter_empty_dataset_returns_empty(httpx_mock, monkeypatch):
-    """空 dataset 不是失敗。前一個 handle 是空的，仍要打下一個。"""
+async def test_fetch_twitter_empty_is_asked_twice_then_accepted(httpx_mock, monkeypatch):
+    """空 dataset 不是失敗，但 actor 會偶發漏抓：每個空的 handle 多問一次，仍空才算沒有推文。"""
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
         json=[],
-    )
-    httpx_mock.add_response(
-        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
-        json=[],
+        is_reusable=True,
     )
     async with httpx.AsyncClient() as client:
         items = await fetch(_cfg(["nobody", "quiet"]), client)
     assert items == []
-    assert len(httpx_mock.get_requests()) == 2
+    queries = [json.loads(r.content)["query"].split()[0] for r in httpx_mock.get_requests()]
+    assert queries == ["from:nobody", "from:nobody", "from:quiet", "from:quiet"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_twitter_transient_empty_is_recovered(httpx_mock, monkeypatch):
+    monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
+    httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=[])
+    httpx_mock.add_response(
+        url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),
+        json=json.loads(FIXTURE.read_text()),
+    )
+    async with httpx.AsyncClient() as client:
+        items = await fetch(_cfg(["sama"]), client)
+    assert [item.source_handle for item in items] == ["@sama"]
 
 
 def test_note_tweet_content_keeps_full_text():
     """長推文（Note Tweet）的 text 就是全文，正文不可截斷；摘要與標題才截。"""
     rows = json.loads(NOTE_TWEET_FIXTURE.read_text())
-    source = _cfg(["GoogleDeepMind"])
-    now = datetime(2026, 10, 14, 12, 0)
-    items = twitter_to_items(rows, source, now)
-    saved = next(item for item in items if item.url.endswith("2110039277442682916"))
-    raw = next(row for row in rows if str(row["id"]) == "2110039277442682916")
-    assert saved.excerpt == raw["text"][:200]
-    assert saved.title.startswith(raw["text"][:120])
-    assert saved.content == raw["text"].strip()
-    assert len(saved.content) == 403
-    lengths = sorted(len(item.content) for item in items if len(item.content) > 300)
-    assert lengths == [403, 674, 805, 969, 1035, 1105]
+    items = twitter_to_items(rows, _cfg(["dotey"]), datetime(2026, 12, 24, 12, 0))
+    assert [len(item.content) for item in items] == [len(html.unescape(row["text"]).strip()) for row in rows]
+    assert max(len(item.content) for item in items) > 1000
+    for item in items:
+        assert item.excerpt == item.content[:200]
+        assert item.title.startswith(item.content[:120])
 
 
 @pytest.mark.asyncio
@@ -335,12 +333,12 @@ async def test_fetch_twitter_concurrency_402_is_retried_instead_of_stopping(http
         json={"error": {"type": "concurrent-runs-limit-exceeded", "message": "limit of 5 concurrent Actor runs"}},
     )
     httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=fixture)
-    httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=[])
+    httpx_mock.add_response(url=re.compile(r"https://api\.apify\.com/v2/acts/.*"), json=[], is_reusable=True)
 
     async with httpx.AsyncClient() as client:
         items = await fetch(_cfg(["sama", "karpathy"], per_handle_limit=10), client)
 
-    assert len(httpx_mock.get_requests()) == 3
+    assert len(httpx_mock.get_requests()) == 4
     assert len(items) == 1
 
 
@@ -447,8 +445,8 @@ async def test_fetch_twitter_relay_mode_omits_token(httpx_mock, monkeypatch):
     assert req.url.params["maxTotalChargeUsd"] == "0.01"
     assert req.headers.get("Authorization") is None
     payload = json.loads(req.content)
-    assert payload["searchTerms"][0].startswith("from:sama since:")
-    assert payload["maxItems"] == 10
+    assert payload["query"].startswith("from:sama since:")
+    assert payload["max_posts"] == 10
     assert len(items) == 1
     assert items[0].source == "x"
     assert items[0].engagement["likes"] == 734
@@ -477,7 +475,7 @@ async def test_fetch_twitter_run_timeout_fires_before_client_gives_up(httpx_mock
 
 @pytest.mark.asyncio
 async def test_fetch_twitter_non_tweet_rows_raise(httpx_mock, monkeypatch):
-    """xquik 查無推文時回空 dataset；回了列卻沒有一筆能解析，代表 schema 變了，要觸發 0 usable tweets 警報。"""
+    """查無推文時回空 dataset；回了列卻沒有一筆能解析，代表 schema 變了，要觸發 0 usable tweets 警報。"""
     monkeypatch.setenv("APIFY_TOKEN_TWITTER", "fake-token")
     httpx_mock.add_response(
         url=re.compile(r"https://api\.apify\.com/v2/acts/.*"),

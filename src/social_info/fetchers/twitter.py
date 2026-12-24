@@ -1,16 +1,18 @@
-"""X / Twitter fetcher via Apify xquik X Tweet Scraper.
+"""X / Twitter fetcher via Apify danek Twitter Scraper.
 
 每個 handle 各打一發：把多個 handle OR 成一條 query 時，吵的帳號會吃掉其他帳號
 的筆數上限；逐 handle 也讓單一 handle 失敗只影響自己。所有 twitter source 與 Reddit
 備援共用 relay.py 的 Apify run 名額，避免同時啟動打爆帳號的 concurrent-runs 上限（HTTP 402）。
 
-不打第二種 shape，單一 handle 失敗也不重送（例外：撞到同時執行上限時 run 沒有啟動，
-由 relay.py 等待後重送）；多 handle 裡單一 handle 逾時或
+不打第二種 shape，單一 handle 失敗也不重送。兩個例外：撞到同時執行上限時 run 沒有啟動，
+由 relay.py 等待後重送；回 0 則時同一查詢再問一次，因為 actor 偶爾漏抓卻照樣回成功
+（2026-12-24 實測 49 個 handle 有 2 個），空結果只收啟動費 $0.0001。多 handle 裡單一 handle 逾時或
 5xx 會保留其他已抓完的推文並以 TwitterFetchError 回報，避免 pipeline 整包
 重跑重複計費。maxTotalChargeUsd 是 Apify run 的 query 參數，不是 actor input；
 它只限制這次 run 的 actor 計費，不保證平台額外費也被這個數字封頂。
 """
 import asyncio
+import html
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from weakref import WeakKeyDictionary
@@ -23,10 +25,13 @@ from social_info.fetchers.base import Item
 from social_info.fetchers.relay import apify_error_detail, apify_post_url, post_apify_run
 from social_info.url_utils import canonical_url
 
-ACTOR_ID = "xquik~x-tweet-scraper"
+ACTOR_ID = "danek~twitter-scraper"
 API_URL = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
 
-# 現行最大 per_handle_limit 50 * $0.00015 = $0.0075，cap 留一點餘裕。
+# actor 文件：Apify 免費方案每次 run 固定最多 20 則；實測填更小的 max_posts 也照回 20 則。
+FREE_PLAN_MAX_RESULTS = 20
+
+# 20 則 * $0.0003 + 啟動費 $0.0001 = $0.0061，cap 留一點餘裕。
 # 這個數字不是平台附加費的上限。
 _MAX_TOTAL_CHARGE_USD = 0.01
 
@@ -92,11 +97,9 @@ def _format_handle_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _format_window(window_hours: int) -> tuple[str, str]:
-    now = utcnow()
-    since = (now - timedelta(hours=window_hours)).strftime("%Y-%m-%d_%H:%M:%S_UTC")
-    until = now.strftime("%Y-%m-%d_%H:%M:%S_UTC")
-    return since, until
+def _since_date(window_hours: int) -> str:
+    """X 搜尋的 since 只用到日期（UTC）；起點當天較早的推文會多回，跨天重複的由 DB 去重。"""
+    return (utcnow() - timedelta(hours=window_hours)).strftime("%Y-%m-%d")
 
 
 def _parse_tweet_time(value: object) -> datetime | None:
@@ -117,19 +120,11 @@ def _parse_tweet_time(value: object) -> datetime | None:
     return dt.astimezone(UTC).replace(tzinfo=None)
 
 
-def _handle_payload(
-    handle: str, per_handle_limit: int, since: str, until: str
-) -> dict:
-    limit = int(per_handle_limit)
-    if limit < 1:
-        limit = 1
+def _handle_payload(handle: str, per_handle_limit: int, since: str) -> dict:
     return {
-        "searchTerms": [f"from:{handle} since:{since} until:{until}"],
-        "queryType": "Latest",
-        "maxItems": limit,
-        # xquik 預設排除轉推；組織帳號常只用轉推傳出夥伴或員工的發布消息
-        # （例：@huggingface 轉推 SmolSwarm-9B 發布），前一家 ScrapeBadger 也會抓。
-        "include:nativeretweets": True,
+        "query": f"from:{handle} since:{since}",
+        "search_type": "Latest",
+        "max_posts": min(max(1, int(per_handle_limit)), FREE_PLAN_MAX_RESULTS),
     }
 
 
@@ -140,14 +135,13 @@ def _count_mocks(data: list) -> int:
     )
 
 
-def _author(tw: dict) -> dict:
-    author = tw.get("author")
-    return author if isinstance(author, dict) else {}
+def _username(tw: dict) -> str:
+    return str(tw.get("screen_name") or "").strip().lstrip("@")
 
 
 def _tweet_url(tw: dict) -> str:
-    username = str(_author(tw).get("username") or "").strip().lstrip("@")
-    tweet_id = str(tw.get("id") or "").strip()
+    username = _username(tw)
+    tweet_id = str(tw.get("tweet_id") or "").strip()
     if not username or not tweet_id or tweet_id.startswith("-"):
         return ""
     return f"https://x.com/{username}/status/{tweet_id}"
@@ -156,20 +150,23 @@ def _tweet_url(tw: dict) -> str:
 def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
     items: list[Item] = []
     for tw in data:
-        # mock / 缺 id 或 author.username 的列丟掉，其餘留下。
+        # mock / 缺 tweet_id 或 screen_name 的列丟掉，其餘留下。
         if not isinstance(tw, dict) or tw.get("type") == "mock_tweet":
             continue
         raw_text = tw.get("text")
         if not isinstance(raw_text, str):
             continue
-        # 長推文（Note Tweet）的 text 就是全文，沒有另外的 full_text 欄。
-        text = raw_text.strip()
+        # 長推文（Note Tweet）的 text 就是全文；轉推的 text 約 140 字後截斷，actor 沒給原文欄。
+        # actor 會留下 HTML 跳脫字元（&gt; &amp;），這裡還原。
+        text = html.unescape(raw_text).strip()
         tweet_url = _tweet_url(tw)
         if not text or not tweet_url:
             continue
-        username = str(_author(tw).get("username") or "").strip().lstrip("@")
-        posted_at = _parse_tweet_time(tw.get("createdAt")) or now
-        author = str(_author(tw).get("name") or username).strip()
+        username = _username(tw)
+        posted_at = _parse_tweet_time(tw.get("created_at")) or now
+        user_info = tw.get("user_info")
+        name = user_info.get("name") if isinstance(user_info, dict) else None
+        author = str(name or username).strip()
         items.append(Item(
             title=text[:120] + ("…" if len(text) > 120 else ""),
             url=tweet_url,
@@ -185,9 +182,9 @@ def _to_items(data: list, source: SourceConfig, now: datetime) -> list[Item]:
             content=text,
             metadata={"content_kind": "post_text"},
             engagement={
-                "likes": int(tw.get("likeCount") or 0),
-                "comments": int(tw.get("replyCount") or 0),
-                "retweets": int(tw.get("retweetCount") or 0),
+                "likes": int(tw.get("favorites") or 0),
+                "comments": int(tw.get("replies") or 0),
+                "retweets": int(tw.get("retweets") or 0),
             },
         ))
     return items
@@ -224,7 +221,7 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     per_handle_limit = source.params.get("per_handle_limit", 10)
     window_hours = source.params.get("time_window_hours", 36)
 
-    since, until = _format_window(window_hours)
+    since = _since_date(window_hours)
     now = utcnow()
     breaker = _get_breaker()
 
@@ -240,9 +237,11 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
         if breaker.tripped:
             stopped_reason = "HTTP 400 circuit breaker"
             break
-        payload = _handle_payload(handle, per_handle_limit, since, until)
+        payload = _handle_payload(handle, per_handle_limit, since)
         try:
             data = await _post(http, url, query, payload)
+            if not data:
+                data = await _post(http, url, query, payload)
         except _CircuitBreakerOpen:
             stopped_reason = "HTTP 400 circuit breaker"
             break

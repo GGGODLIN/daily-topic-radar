@@ -265,10 +265,12 @@ sources:
     language: en
     limit: 15
 
-  # === X / Twitter (Apify actor xquik~x-tweet-scraper) ===
-  # 不是 twitterapi.io，也不是已停用的 KaitoEasyAPI 或 ScrapeBadger。實作見 fetchers/twitter.py。
-  # 按回傳筆數計費（公開價 $0.00015/tweet），沒有 Kaito 的最低 20 筆，也不做第二種 query fallback。
-  # 每個 handle 各一發。空 dataset 當正常空結果；有資料但全解析失敗才 raise 進 KNOWN_ISSUES。
+  # === X / Twitter (Apify actor danek~twitter-scraper) ===
+  # 不是 twitterapi.io，也不是已停用的 KaitoEasyAPI、ScrapeBadger 或 xquik（2026-12-23 起只給付費方案）；
+  # lance_api 連續跑約 15 次後會把限流回成「查無資料」，不要換過去。實作見 fetchers/twitter.py。
+  # 按回傳筆數計費（公開價 $0.0003/tweet），也不做第二種 query fallback。
+  # Apify 免費方案每個 handle 最多回 20 則，下面 per_handle_limit 的 50 會被 fetcher 壓到 20。
+  # 每個 handle 各一發。空 dataset 會重問一次，仍空才當正常空結果；有資料但全解析失敗才 raise 進 KNOWN_ISSUES。
   - id: twitter_tier1
     type: twitter
     enabled: true
@@ -380,7 +382,7 @@ sources:
   # 欄位確認（2026-08-03）。同名陷阱見下面 youtube_matt 註解。
   # per_handle_limit 維持 50：他回覆量極大，36h 窗口用 10 會被截斷
   # （2026-08-03 實跑 20 則全部落在不到 2 小時）。新 actor 不會再把 10 抬到 20。
-  # 50 則結果費 ≈ $0.0075/次（$0.00015/tweet）。maxTotalChargeUsd=0.01 只蓋這次 run 的 actor 費。
+  # 2026-12-24 換 danek 後實際上限是 20 則（免費方案），他恢復發文時可能被截斷。
   # ⚠️ 待觀察：若 raw md 每天都剛好 50 則，代表仍在撞上限、要再往上調。
   # ⏸ 2026-12-10 使用者告知：Matt 近期休息、暫離 X。raw md 自 2026-11-28 起連續 0 則
   # mattpocockuk 貼文，`sources_empty` 列出 twitter_matt 屬預期、不是 fetcher 故障，

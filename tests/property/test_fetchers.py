@@ -40,12 +40,10 @@ word_st = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=3, m
     limit=st.integers(min_value=-5, max_value=100),
 )
 def test_twitter_handle_payload_clamps_min_limit_and_isolates_single_handle(handle, limit):
-    """Contract (6494859, f61022c): maxItems >= 1, single handle per query, no OR."""
-    payload = twitter._handle_payload(handle, limit, "2026-11-04_00:00:00_UTC", "2026-11-05_00:00:00_UTC")
-    assert payload["maxItems"] == max(1, limit)
-    assert len(payload["searchTerms"]) == 1
-    assert payload["searchTerms"][0].startswith(f"from:{handle} since:")
-    assert " OR " not in payload["searchTerms"][0]
+    """Contract (6494859, f61022c): 1 <= max_posts <= 免費方案上限, single handle per query, no OR."""
+    payload = twitter._handle_payload(handle, limit, "2026-11-04")
+    assert payload["max_posts"] == min(max(1, limit), twitter.FREE_PLAN_MAX_RESULTS)
+    assert payload["query"] == f"from:{handle} since:2026-11-04"
 
 
 @SETTINGS
@@ -63,17 +61,17 @@ def test_twitter_to_items_keeps_full_text_and_filters_mock_tweets(handle, tweet_
     - title <= 121 chars, excerpt <= 200 chars."""
     full_text = f"{short_text.strip()} {extra_text.strip()}"
     rows = [
-        {"type": "mock_tweet", "id": -i - 1, "author": {"username": handle}, "text": "mock"}
+        {"type": "mock_tweet", "tweet_id": -i - 1, "screen_name": handle, "text": "mock"}
         for i in range(n_mocks)
     ]
     rows.append({
-        "id": str(tweet_id),
-        "author": {"username": f"@{handle}"},
+        "tweet_id": str(tweet_id),
+        "screen_name": f"@{handle}",
         "text": full_text,
-        "createdAt": "2026-11-05T01:00:00Z",
-        "likeCount": 5,
-        "replyCount": 2,
-        "retweetCount": 1,
+        "created_at": "2026-11-05T01:00:00Z",
+        "favorites": 5,
+        "replies": 2,
+        "retweets": 1,
     })
     cfg = SourceConfig(id="twitter_tier1", type="twitter", enabled=True, tier=1, params={})
     items = twitter._to_items(rows, cfg, FIXED_NOW)
