@@ -3467,7 +3467,8 @@ def background_agent(path):
       if any(re.search(r"(?:^|\n)" + re.escape(frame) + r"(?=\n|$)", sent) for frame in (framed, legacy)):
         operations.append({"name": "Read", "input": {"file_path": str(file)}, "tool_id": f"{rid}:read:{index}",
                            "text": "\n".join(f"{n}\t{line}" for n, line in enumerate(content.split("\n"), 1))})
-    if model_json(model_output_text(response)) == json.loads(receipt["report_text"]):
+    raw = model_output_text(response)
+    if receipt["report_text"] == raw or model_json(raw) == json.loads(receipt["report_text"]):
       operations.append({"name": "Write", "input": {"file_path": receipt["report_path"], "content": receipt["report_text"]},
                          "text": "", "tool_id": f"{rid}:write"})
     usage = response.get("usage") or {}

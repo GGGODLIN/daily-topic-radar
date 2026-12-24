@@ -65,5 +65,41 @@ class BackgroundReading(unittest.TestCase):
       self.assertEqual(retro.model_json(retro.model_output_text(response)), report)
 
 
+  def reply_run(self, tmp, reply):
+    out = Path(tmp).resolve() / "bg"
+    page = Path(tmp).resolve() / "p01.txt"
+    page.write_text("[line=1] hello\nEND_PAGE", encoding="utf-8")
+    item = {"unit": "s01-u01", "session": "s", "report_path": str(Path(tmp).resolve() / "reports/s01-u01.json")}
+    request = out / "requests/s01-u01.json"
+    bg.save(request, bg.request_body("shared", "prompt", [str(page)], "high", "8h"))
+    state = {"s01-u01": {"attempt": "a", "status": "queued", "window": "8h", "request_path": str(request)}}
+    response = {"id": "resp_1", "status": "completed", "usage": {},
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": reply}]}]}
+    bg.finish(out, retro, item, response, [str(page)], state)
+    return out, item, state
+
+  def test_broken_json_reply_is_kept_as_the_returned_report_so_it_can_be_repaired(self):
+    broken = '{"unit": "s01-u01", "session": "s", "findings": [".replace}'
+    with tempfile.TemporaryDirectory() as tmp:
+      out, item, state = self.reply_run(tmp, broken)
+      self.assertEqual(Path(item["report_path"]).read_text(encoding="utf-8"), broken)
+      self.assertEqual(state["s01-u01"]["status"], "completed")
+      agent = retro.background_agent(out / "bg-receipt-s01-u01.json")
+      self.assertEqual([op["name"] for op in agent["operations"]], ["Read", "Write"])
+
+  def test_reply_for_another_unit_is_still_held_for_inspection(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      out, item, state = self.reply_run(tmp, '{"unit": "s09-u09", "session": "s", "status": "complete"}')
+      self.assertEqual(state["s01-u01"]["status"], "receipt-needs-inspection")
+      self.assertFalse(Path(item["report_path"]).exists())
+      self.assertFalse((out / "bg-receipt-s01-u01.json").exists())
+
+  def test_repair_sends_only_confirmed_failures_and_leaves_units_awaiting_readback(self):
+    items = [{"unit": unit} for unit in ("s01-u01", "s02-u01", "s03-u01")]
+    dispatches = {"s01-u01": {"kind": "confirmed-retry"}, "s02-u01": {"kind": "background-readback"},
+                  "s03-u01": {"kind": "confirmed-retry"}}
+    errors = {"s01-u01": ["quote"], "s02-u01": ["no report"]}
+    self.assertEqual([item["unit"] for item in bg.repair_items(items, dispatches, errors)], ["s01-u01"])
+
 if __name__ == "__main__":
   unittest.main(verbosity=2)

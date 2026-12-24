@@ -140,17 +140,24 @@ def finish(out, retro, item, response, sent_files, state):
     state[unit] = {**state[unit], "status": response.get("status")}
     log(out, {"unit": unit, "phase": "not_completed", "status": response.get("status"), "usage": usage})
     return
+  raw = retro.model_output_text(response)
   try:
-    report = retro.model_json(retro.model_output_text(response))
-    if not isinstance(report, dict) or report.get("unit") != unit or report.get("session") != item["session"]:
+    try:
+      report = retro.model_json(raw)
+    except ValueError:
+      if not raw.strip():
+        raise
+      # Validation counts an unparsable report file as returned but failed; without it --repair waits forever.
+      report = None
+    if report is not None and (not isinstance(report, dict) or report.get("unit") != unit or report.get("session") != item["session"]):
       raise ValueError("reading report identity mismatch")
-    if report.get("status") not in {"complete", "partial", "failed"}:
+    if report is not None and report.get("status") not in {"complete", "partial", "failed"}:
       raise ValueError("reading report outcome unavailable")
   except ValueError as error:
     state[unit] = {**state[unit], "status": "receipt-needs-inspection"}
     log(out, {"unit": unit, "phase": "receipt-needs-inspection", "reason": str(error), "usage": usage})
     return
-  report_text = json.dumps(report, ensure_ascii=False, indent=1)
+  report_text = raw if report is None else json.dumps(report, ensure_ascii=False, indent=1)
   Path(item["report_path"]).parent.mkdir(parents=True, exist_ok=True)
   Path(item["report_path"]).write_text(report_text, encoding="utf-8")
   save(out / f"bg-receipt-{unit}.json", {
@@ -159,8 +166,16 @@ def finish(out, retro, item, response, sent_files, state):
     "request_path": str(request_path), "response_path": str(response_path),
     "report_path": item["report_path"], "report_text": report_text, "inlined_files": sent_files, "usage": usage})
   state[unit] = {**state[unit], "status": "completed"}
+  if report is None:
+    log(out, {"unit": unit, "phase": "done-unparsable", "usage": usage})
+    return
   log(out, {"unit": unit, "phase": "done", "findings": len(report.get("findings") or []),
             "tracking": len(report.get("tracking_observations") or []), "report_status": report.get("status"), "usage": usage})
+
+
+def repair_items(items, dispatches, errors):
+  # A unit still awaiting readback keeps its original attempt and receipt directory; mixing it in blocks the rest.
+  return [item for item in items if errors.get(item["unit"]) and dispatches[item["unit"]]["kind"] == "confirmed-retry"]
 
 
 def main():
@@ -223,15 +238,15 @@ def run_reading(a, retro, plan_path, plan, run):
   wanted = set(a.units.split(",")) if a.units else None
   items = [item for item in args["items"] if wanted is None or item["unit"] in wanted]
   errors = {failure["unit"]: failure.get("errors") or [] for failure in args.get("failures", [])}
+  dispatches = {row["unit"]: row for row in args["reading_dispatch"]}
   if a.repair:
-    items = [item for item in items if errors.get(item["unit"])]
+    items = repair_items(items, dispatches, errors)
     if not items:
       sys.exit("no failed units to repair; run validate for the reading stage first")
   if not items:
     print(json.dumps({"units": 0, "reading_gaps": args["reading_gaps"]}))
     return
   require_current_approval()
-  dispatches = {row["unit"]: row for row in args["reading_dispatch"]}
   attempt_ids = {dispatches[item["unit"]]["attempt"] for item in items}
   mapping_path = run / "private/background-output.json"
   mapping = retro.load(mapping_path) if mapping_path.exists() else {}
@@ -266,6 +281,11 @@ def run_reading(a, retro, plan_path, plan, run):
     if previous and previous.get("attempt") not in (attempt, None):
       sys.exit("receipt directory already contains another attempt for " + unit)
     status = previous.get("status")
+    if status == "receipt-needs-inspection" and not a.count_only:
+      stored = json.loads((out / "responses" / Path(previous["request_path"]).name).read_text(encoding="utf-8"))
+      finish(out, retro, item, stored, shared_files + unit_files(item)[0], state)
+      retro.atomic_json(state_path, state)
+      continue
     if status and status not in {"queued", "in_progress", "readback", "rejected", "failed", "incomplete"}:
       log(out, {"unit": unit, "phase": "not-redispatched", "status": status})
       continue
