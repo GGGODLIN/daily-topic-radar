@@ -41,9 +41,9 @@ See full reference in [docs/superpowers/specs/2026-04-26-daily-ai-aggregator-des
 uv run python -m social_info                              # full pipeline, write today's report
 uv run python -m social_info --dry-run                    # don't write db / md
 uv run python -m social_info --source hn                  # subset
-uv run python -m social_info --date 2026-04-25            # backfill / specific date
+uv run python -m social_info --date 2026-04-25            # rebuild that day's report from stored items (overwrites it; does not fetch old posts)
 uv run python -m social_info --retry-failures             # re-run only sources whose last run failed
-uv run python -m social_info --smoke                      # real API, limit=3, print stdout
+uv run python -m social_info --smoke                      # real API, prints 3 items per source; sources still fetch (and may bill) as usual
 uv run python -m social_info --analyze-pool --date 2026-11-12  # recompute local topic radar into raw md
 uv run python -m social_info.health --problems-only       # read-only 7-day source health (empty / stale / failing)
 uv run python -m social_info.health --resonance           # cross-check GitHub star spikes vs community mentions

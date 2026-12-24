@@ -73,7 +73,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--smoke",
         action="store_true",
-        help="real API + limit=3 per source + print to stdout, no write",
+        help="real API, print 3 items per source, no write; sources still fetch (and may bill) as usual",
     )
     p.add_argument(
         "--retry-failures",
