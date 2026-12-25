@@ -69,6 +69,26 @@ tmp2=$(mktemp -d); echo "殘留" > "$tmp2/ALERT-push-failed.md"; mk_git 0
 [ ! -f "$tmp2/ALERT-push-failed.md" ] && ok "舊 ALERT 檔被清掉" || bad "舊 ALERT 檔沒被清掉（會誤導）"
 rm -rf "$tmp2"
 
+echo "── 別的 session 已暫存的檔不跟著每日提交公開 ──"
+commit_step=$(sed -n '/^    git add state.db/,/^    git commit/p' scripts/run-daily.sh)
+tmp3=$(mktemp -d)
+( set -euo pipefail
+  cd "$tmp3"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null DATE="2026-12-25"
+  git init -q . && git config user.email t@example.com && git config user.name t
+  mkdir reports && echo 1 > state.db && echo a > reports/old.md && echo x > other.txt
+  git add . && git commit -qm init
+  echo 2 > state.db && echo b > reports/new.md && rm reports/old.md
+  echo draft > other.txt && echo draft > draft.txt && git add other.txt draft.txt
+  eval "$commit_step" ) > "$tmp3.log" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "提交步驟成功" || bad "提交步驟 exit ${rc}：$(cat "$tmp3.log")"
+got=$(git -C "$tmp3" show --name-only --no-renames --format= HEAD | sort | tr '\n' ' ')
+[ "$got" = "reports/new.md reports/old.md state.db " ] && ok "提交只含 state.db 與 reports/" || bad "提交夾帶別的檔：$got"
+staged=$(git -C "$tmp3" diff --cached --name-only | sort | tr '\n' ' ')
+[ "$staged" = "draft.txt other.txt " ] && ok "別人暫存的檔仍留在暫存區" || bad "暫存區被動到：$staged"
+rm -rf "$tmp3" "$tmp3.log"
+
 echo
 echo "══ PASS=$PASS FAIL=$FAIL ══"
 [ "$FAIL" -eq 0 ]

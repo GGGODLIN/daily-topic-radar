@@ -128,7 +128,8 @@ ALERTEOF
 
   if [ -n "$(git status --porcelain state.db reports/)" ]; then
     git add state.db reports/
-    git commit -m "chore: daily aggregate $DATE"
+    # 限定路徑：這個 checkout 有多個 session 共用，不限定會把別人暫存到一半的檔一起推上公開 repo。
+    git commit -m "chore: daily aggregate $DATE" -- state.db reports/
     # ── PUSH_GUARD_START ───────────────────────────────────────────────────────
     # push 失敗不是 silent：2026-10-17 GitHub push protection 擋下貼文裡的第三方 API key，
     # commit 留在本機一整天沒人知道。比照 VPN pre-check：log 一行＋ALERT 檔＋桌面通知，不擋後續。
