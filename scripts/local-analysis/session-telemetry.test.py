@@ -511,6 +511,19 @@ class SessionTelemetryTest(unittest.TestCase):
             ],
         )
 
+        # Workflow 派出的子代理多一層 workflows/<run>/；同層的 journal.jsonl 是流程紀錄，不是子代理。
+        wf_dir = sub_dir / "workflows" / "wf_1"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "agent-3.meta.json").write_text(json.dumps({"agentType": "deep-explore", "inWorkflowRun": True}), encoding="utf-8")
+        write_jsonl(
+            wf_dir / "agent-3.jsonl",
+            [asst_usage_msg(iso_at("2026-11-17", 27), "sub-m4", "claude-haiku-4-5", 100, 0, 0, 200)],
+        )
+        write_jsonl(
+            wf_dir / "journal.jsonl",
+            [asst_usage_msg(iso_at("2026-11-17", 28), "journal-m", "claude-haiku-4-5", 9000, 0, 0, 9000)],
+        )
+
         # 無法讀取的壞檔（測試 skipped 計數）
         unreadable = proj / "unreadable.jsonl"
         write_jsonl(unreadable, [user_msg(iso_at("2026-11-17", 0), "x", promptSource="typed")])
@@ -537,17 +550,19 @@ class SessionTelemetryTest(unittest.TestCase):
         self.assertEqual(m4["main"]["total"], 1200)
         self.assertEqual(m4["main"]["pure_output_pct"], 41.67)
 
-        # sub = sub-m1 (50,50,100,200 = 400) + sub-m2 (20,0,80,100 = 200) + sub-m3 (10,0,40,50 = 100) -> (80,50,220,350 = 700)
-        self.assertEqual(m4["subagent"]["input_tokens"], 80)
+        # sub = sub-m1 (50,50,100,200 = 400) + sub-m2 (20,0,80,100 = 200) + sub-m3 (10,0,40,50 = 100)
+        #     + workflow 的 sub-m4 (100,0,0,200 = 300) -> (180,50,220,550 = 1000)
+        self.assertEqual(m3["subagent_meta_roles"]["recon"], 1)
+        self.assertEqual(m4["subagent"]["input_tokens"], 180)
         self.assertEqual(m4["subagent"]["cache_creation_input_tokens"], 50)
         self.assertEqual(m4["subagent"]["cache_read_input_tokens"], 220)
-        self.assertEqual(m4["subagent"]["output_tokens"], 350)
-        self.assertEqual(m4["subagent"]["total"], 700)
-        self.assertEqual(m4["subagent"]["pure_output_pct"], 50.0)
+        self.assertEqual(m4["subagent"]["output_tokens"], 550)
+        self.assertEqual(m4["subagent"]["total"], 1000)
+        self.assertEqual(m4["subagent"]["pure_output_pct"], 55.0)
 
-        self.assertEqual(m4["combined"]["total"], 1900)
-        self.assertEqual(m4["combined"]["output_tokens"], 850)
-        self.assertEqual(m4["combined"]["pure_output_pct"], 44.74)
+        self.assertEqual(m4["combined"]["total"], 2200)
+        self.assertEqual(m4["combined"]["output_tokens"], 1050)
+        self.assertEqual(m4["combined"]["pure_output_pct"], 47.73)
 
         # 模型族群（gpt-5.4-pro 歸 gpt，不歸 opus/pro）
         fams = m4["by_model_family"]
@@ -555,7 +570,7 @@ class SessionTelemetryTest(unittest.TestCase):
         self.assertEqual(fams["argon"]["total"], 200)
         self.assertEqual(fams["gpt"]["total"], 400)
         self.assertEqual(fams["sonnet/flash"]["total"], 200)
-        self.assertEqual(fams["haiku"]["total"], 100)
+        self.assertEqual(fams["haiku"]["total"], 400)
         self.assertEqual(fams["other"]["total"], 0)
 
         # 品質收據

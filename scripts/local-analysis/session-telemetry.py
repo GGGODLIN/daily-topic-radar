@@ -776,6 +776,18 @@ def _session_results(tasks, workers):
         yield from map(process_session, tasks)
 
 
+def subagents_dir(path: Path):
+    """子代理紀錄所屬的 <session>/subagents；不是子代理紀錄就回 None。
+
+    Workflow 派出的子代理多一層 subagents/workflows/<run>/，同層的 journal.jsonl 是流程紀錄。
+    """
+    if path.parent.name == "subagents":
+        return path.parent
+    if path.parent.parent.name == "workflows" and path.parents[2].name == "subagents" and path.name != "journal.jsonl":
+        return path.parents[2]
+    return None
+
+
 def analyze_projects(
     projects_dir: Path,
     days: int = 30,
@@ -809,8 +821,9 @@ def analyze_projects(
     subagents_by_dir = defaultdict(list)
     for path in paths:
         f = Path(path)
-        if f.parent.name == "subagents":
-            subagents_by_dir[f.parent].append(f)
+        sub_dir = subagents_dir(f)
+        if sub_dir is not None:
+            subagents_by_dir[sub_dir].append(f)
         elif "subagents" not in f.parts and f.parent.name not in NON_SESSION_PROJECT_DIRS:
             main_paths.append(f)
     if restrict_to_root:
