@@ -9,6 +9,8 @@
 import importlib.util
 import json
 import os
+import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -68,6 +70,82 @@ class QueryBase(unittest.TestCase):
       "--rule-path", path, "--rule-quote", quote, "--since", since, code=code,
     )
     return json.loads(done.stdout) if code == 0 else done.stderr
+
+
+def audit_module():
+  spec = importlib.util.spec_from_file_location("session_audit_under_test", AUDIT)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+class SinglePassLookupTest(unittest.TestCase):
+  """每場只讀一次段落的寫法，要和原本逐列子查詢的結果逐筆相同。"""
+
+  def setUp(self):
+    self.audit = audit_module()
+
+  def test_segment_lookups_match_the_correlated_sql(self):
+    rng = random.Random(20261225)
+    for _ in range(40):
+      db = sqlite3.connect(":memory:")
+      self.addCleanup(db.close)
+      db.row_factory = sqlite3.Row
+      db.execute("CREATE TABLE segments (inode TEXT, generation INTEGER, doc_start INTEGER, line INTEGER, role TEXT, tool_use_id TEXT)")
+      db.execute("CREATE TABLE windows (inode TEXT, generation INTEGER, doc_start INTEGER, doc_end INTEGER)")
+      db.execute("CREATE TABLE tags (inode TEXT, generation INTEGER, source_line INTEGER)")
+      pick = lambda: (rng.choice("ab"), rng.randrange(2))
+      db.executemany("INSERT INTO segments VALUES (?,?,?,?,?,?)", [
+        (*pick(), rng.randrange(60), rng.randrange(1, 15), rng.choice(["assistant", "user"]), rng.choice(["", "-", "t1", "t2", "t3"]))
+        for _ in range(rng.randrange(50))])
+      db.executemany("INSERT INTO windows VALUES (?,?,?,?)", [
+        (*pick(), start := rng.randrange(60), start + rng.randrange(25)) for _ in range(12)])
+      db.executemany("INSERT INTO tags VALUES (?,?,?)", [(*pick(), rng.randrange(1, 16)) for _ in range(12)])
+      windows = db.execute("""SELECT *, (SELECT MAX(line) FROM segments s WHERE s.inode = w.inode AND s.generation = w.generation
+        AND s.doc_start >= w.doc_start AND s.doc_start < w.doc_end) AS expected FROM windows w""").fetchall()
+      self.assertEqual(self.audit.window_last_lines(db, windows), [row["expected"] for row in windows])
+      tags = db.execute("""SELECT *, (SELECT GROUP_CONCAT(DISTINCT s.tool_use_id) FROM segments s WHERE s.inode = t.inode
+          AND s.generation = t.generation AND s.line = t.source_line AND s.tool_use_id NOT IN ('', '-')) AS ids,
+        (SELECT MIN(a.line) FROM segments a WHERE a.inode = t.inode AND a.generation = t.generation AND a.role = 'assistant'
+          AND a.tool_use_id NOT IN ('', '-') AND a.tool_use_id IN (SELECT c.tool_use_id FROM segments c WHERE c.inode = t.inode
+            AND c.generation = t.generation AND c.line = t.source_line) HAVING COUNT(DISTINCT a.line) = 1) AS call_line
+        FROM tags t""").fetchall()
+      expected = [(sorted(row["ids"].split(",")) if row["ids"] else [], row["call_line"]) for row in tags]
+      self.assertEqual(self.audit.cited_calls(db, tags), expected)
+
+  def test_line_times_take_the_nearest_readable_timestamp(self):
+    def reference(lines, wanted):
+      moments = []
+      for line in lines:
+        try:
+          obj = json.loads(line)
+        except ValueError:
+          obj = None
+        moments.append(self.audit.parse_time(obj.get("timestamp")) if isinstance(obj, dict) else None)
+      found = {}
+      for number in set(wanted):
+        if number > len(lines):
+          continue
+        before = [m for m in moments[:number] if m is not None]
+        after = [m for m in moments[number:] if m is not None]
+        if before or after:
+          found[number] = before[-1] if before else after[0]
+      return found
+
+    rng = random.Random(7)
+    self.audit.TIMESTAMP_LINES_HELD = 3
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder) / "session.jsonl"
+      for _ in range(200):
+        lines = []
+        for n in range(rng.randrange(1, 25)):
+          stamp = f"2026-10-11T{n % 24:02d}:00:00Z"
+          lines.append(rng.choice([
+            json.dumps({"timestamp": stamp}), json.dumps({"timestamp": None}), json.dumps({"timestamp": "bad"}),
+            '{"timestamp": broken', json.dumps({"nested": {"timestamp": stamp}}), json.dumps(["timestamp"]), "{}"]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        wanted = [rng.randrange(1, len(lines) + 3) for _ in range(rng.randrange(1, 6))]
+        self.assertEqual(self.audit.line_times(path, wanted), reference(lines, wanted), (lines, wanted))
 
 
 ALPHA_QUOTE = "ALPHA_RULE 使用 ?? 而非 || 做 value fallback"

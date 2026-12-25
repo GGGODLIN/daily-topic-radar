@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +50,7 @@ LEVELS = (1, 2, 3, 4)
 SIDE_EFFECTS = ("checked", "unchecked")
 CHANGE_KINDS = ("always_on_rule", "skill", "command", "hook", "script")
 PROPOSAL_KINDS = ("make_hook", "retract", "modify")
+AUDIT_QUERY_WORKERS = 4
 PROPOSAL_DECISIONS = ("accepted", "rejected")
 TRACKING_FIELDS = {
   "observation": ("condition",),
@@ -1998,8 +2000,7 @@ def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None, store=DE
       latest[key]["effective_at"], "effective_at"
     ):
       latest[key] = item
-  proposed = []
-  unchecked = []
+  queries = []
   for (path, quote), item in latest.items():
     since = item["effective_at"]
     decision = proposals.get(("make_hook", "rule:" + path + "|" + quote))
@@ -2009,8 +2010,14 @@ def make_hook_pending(rows, audit_state, rules_repo, *, proposals=None, store=DE
       # 拒絕只重置這一個提議的起點：之後又累積到門檻才再提。
       if moment(decision["decided_at"], "decided_at") > moment(since, "since"):
         since = decision["decided_at"]
+    queries.append((path, quote, item, since))
+  # 每條規則各開一個只讀子程序；逐條等待曾讓摘要跑 12 分鐘。
+  with ThreadPoolExecutor(max_workers=AUDIT_QUERY_WORKERS) as pool:
+    results = list(pool.map(lambda query: audit_query(audit_state, rules_repo, query[2], query[3], store), queries))
+  proposed = []
+  unchecked = []
+  for (path, quote, item, since), result in zip(queries, results, strict=True):
     rule = {"path": path, "quote": quote}
-    result = audit_query(audit_state, rules_repo, item, since, store)
     if result is None:
       unchecked.append({"rule": rule, "change_id": item["change_id"], "reason": "query-failed"})
     elif not result.get("found"):

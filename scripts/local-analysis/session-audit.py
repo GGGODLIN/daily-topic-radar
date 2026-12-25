@@ -9,6 +9,7 @@ finish_reason=stop, returned_model=xiaomi/mimo-v2.6-flash. That is one leg, once
 """
 
 import argparse
+import bisect
 import contextvars
 import fcntl
 import functools
@@ -5453,6 +5454,9 @@ def resolve_rule(repo, path, quote):
   return found[0], None
 
 
+TIMESTAMP_LINES_HELD = 64
+
+
 def line_times(path, wanted):
   # 事件時間 = 該行自己的時間戳；沒有就取前面最近一筆，前面都沒有才取後面第一筆。
   # 讀不到來源就不回這幾行，由呼叫端標成「時間未解析」，不拿 session 開始時間頂替。
@@ -5463,23 +5467,41 @@ def line_times(path, wanted):
   found = {}
   waiting = []
   last = None
+  unparsed = []
   at = 0
+
+  def stamp(line):
+    try:
+      obj = json.loads(line)
+    except json.JSONDecodeError:
+      return None
+    return parse_time(obj.get("timestamp")) if isinstance(obj, dict) else None
+
+  def newest(fallback):
+    # Only the nearest readable timestamp counts, so parse backwards and drop the older lines unread.
+    while unparsed:
+      moment = stamp(unparsed.pop())
+      if moment is not None:
+        unparsed.clear()
+        return moment
+    return fallback
+
   for number, _start, _end, line in iter_lines(raw):
     if at >= len(targets) and not waiting:
       break
-    moment = None
     if b'"timestamp"' in line:
-      try:
-        obj = json.loads(line)
-      except json.JSONDecodeError:
-        obj = None
-      moment = parse_time(obj.get("timestamp")) if isinstance(obj, dict) else None
-    if moment is not None:
-      last = moment
-      for item in waiting:
-        found[item] = moment
-      waiting = []
+      if last is None:
+        last = stamp(line)
+        if last is not None:
+          for item in waiting:
+            found[item] = last
+          waiting = []
+      else:
+        unparsed.append(line)
+        if len(unparsed) >= TIMESTAMP_LINES_HELD:
+          last = newest(last)
     while at < len(targets) and targets[at] == number:
+      last = newest(last)
       if last is not None:
         found[number] = last
       else:
@@ -5600,6 +5622,45 @@ def retro_opportunities(histories, since=None, excluded=()):
   }
 
 
+def window_last_lines(connection, windows):
+  # 一場 session 有上千個視窗、上萬個段落；逐視窗下子查詢會把整場段落重掃上千次（2026-12-25 單條規則 65 秒）。
+  grouped = {}
+  for at, window in enumerate(windows):
+    grouped.setdefault((window["inode"], window["generation"]), []).append(at)
+  last = [None] * len(windows)
+  for source, members in grouped.items():
+    segments = connection.execute(
+      "SELECT doc_start, line FROM segments WHERE inode = ? AND generation = ? ORDER BY doc_start", source).fetchall()
+    starts = [segment["doc_start"] for segment in segments]
+    for at in members:
+      low = bisect.bisect_left(starts, windows[at]["doc_start"])
+      high = bisect.bisect_left(starts, windows[at]["doc_end"])
+      last[at] = max((segments[n]["line"] for n in range(low, high)), default=None)
+  return last
+
+
+def cited_calls(connection, rows):
+  # 每筆標記對回同一行的工具呼叫 id，以及那些 id 唯一的 assistant 呼叫行；同樣每場只讀一次段落。
+  grouped = {}
+  for at, row in enumerate(rows):
+    grouped.setdefault((row["inode"], row["generation"]), []).append(at)
+  cited = [None] * len(rows)
+  for source, members in grouped.items():
+    by_line = {}
+    calls = {}
+    for segment in connection.execute(
+        "SELECT line, role, tool_use_id FROM segments WHERE inode = ? AND generation = ? AND tool_use_id NOT IN ('', '-')",
+        source):
+      by_line.setdefault(segment["line"], set()).add(segment["tool_use_id"])
+      if segment["role"] == "assistant":
+        calls.setdefault(segment["tool_use_id"], set()).add(segment["line"])
+    for at in members:
+      ids = by_line.get(rows[at]["source_line"], set())
+      lines = set().union(*(calls.get(tool, ()) for tool in ids))
+      cited[at] = (sorted(ids), next(iter(lines)) if len(lines) == 1 else None)
+  return cited
+
+
 def rule_query(connection, repo, path, quote, since, retro=None):
   base = {"command": "rule-violations", "rule_path": rule_relative_path(repo, path), "since": iso_utc(since)}
   rule, reason = resolve_rule(repo, path, quote)
@@ -5634,9 +5695,7 @@ def rule_query(connection, repo, path, quote, since, retro=None):
     # 視窗末行的事件時間落在 since 之後才算；檔案 mtime 只作預篩，追加的新段落不會替舊段落的覆蓋背書。
     query = """
       SELECT sources.path, sources.session_id, sources.inode, rule_sessions.commit_sha,
-        (SELECT MAX(segments.line) FROM segments
-          WHERE segments.inode = rule_coverage.inode AND segments.generation = rule_coverage.generation
-            AND segments.doc_start >= rule_coverage.doc_start AND segments.doc_start < model_replies.doc_end) AS last_line
+        rule_coverage.generation, rule_coverage.doc_start, model_replies.doc_end
       FROM sources
       JOIN rule_sessions ON rule_sessions.inode = sources.inode
       JOIN rule_coverage ON rule_coverage.inode = sources.inode AND rule_coverage.generation = sources.generation
@@ -5646,12 +5705,14 @@ def rule_query(connection, repo, path, quote, since, retro=None):
         AND sources.status IN ('complete', 'partial') AND sources.mtime >= ?
         AND rule_sessions.unavailable = '' AND rule_sessions.commit_sha != ''
     """
-    windows = [row for row in connection.execute(query, (since.timestamp(),)) if row["last_line"] is not None and loaded_with_rule(row["commit_sha"])]
-    ends = {}
-    for path_name in {row["path"] for row in windows}:
-      ends[path_name] = line_times(path_name, [row["last_line"] for row in windows if row["path"] == path_name])
-    for row in windows:
-      moment = ends[row["path"]].get(row["last_line"])
+    windows = [row for row in connection.execute(query, (since.timestamp(),)) if loaded_with_rule(row["commit_sha"])]
+    windows = [(row, last) for row, last in zip(windows, window_last_lines(connection, windows), strict=True) if last is not None]
+    wanted = {}
+    for row, last in windows:
+      wanted.setdefault(row["path"], []).append(last)
+    ends = {path_name: line_times(path_name, lines) for path_name, lines in wanted.items()}
+    for row, last in windows:
+      moment = ends[row["path"]].get(last)
       if moment is not None and moment >= since and row["inode"] not in pending_inodes:
         session = row["session_id"] or row["inode"]
         covered.append((session, moment))
@@ -5665,18 +5726,8 @@ def rule_query(connection, repo, path, quote, since, retro=None):
   new = retro_opportunities(selected, since, synthetic_sessions(connection)) if selected or problems else None
   rows = connection.execute(
     """
-    SELECT rule_tags.inode, rule_tags.source_line, rule_tags.source_ref, rule_tags.quote, rule_tags.commit_sha,
-           sources.path, sources.session_id,
-           (SELECT GROUP_CONCAT(DISTINCT segments.tool_use_id) FROM segments
-             WHERE segments.inode = rule_tags.inode AND segments.generation = rule_tags.generation
-               AND segments.line = rule_tags.source_line AND segments.tool_use_id NOT IN ('', '-')) AS tool_ids,
-           (SELECT MIN(action.line) FROM segments AS action
-             WHERE action.inode = rule_tags.inode AND action.generation = rule_tags.generation
-               AND action.role = 'assistant' AND action.tool_use_id NOT IN ('', '-')
-               AND action.tool_use_id IN (SELECT cited.tool_use_id FROM segments AS cited
-                 WHERE cited.inode = rule_tags.inode AND cited.generation = rule_tags.generation
-                   AND cited.line = rule_tags.source_line)
-             HAVING COUNT(DISTINCT action.line) = 1) AS call_line
+    SELECT rule_tags.inode, rule_tags.generation, rule_tags.source_line, rule_tags.source_ref, rule_tags.quote,
+           rule_tags.commit_sha, sources.path, sources.session_id
     FROM rule_tags JOIN sources ON sources.inode = rule_tags.inode AND sources.generation = rule_tags.generation
     JOIN rule_sessions ON rule_sessions.inode = sources.inode AND rule_sessions.commit_sha = rule_tags.commit_sha
     WHERE rule_tags.rule_id = ? AND rule_tags.verdict = 'violated' AND rule_sessions.unavailable = ''
@@ -5684,20 +5735,20 @@ def rule_query(connection, repo, path, quote, since, retro=None):
     """,
     (rule["id"],),
   ).fetchall() if covered else []
-  times = {}
-  for path_name in {row["path"] for row in rows}:
-    times[path_name] = line_times(path_name, [line for row in rows if row["path"] == path_name
-      for line in (row["source_line"], row["call_line"]) if line is not None])
+  cited = cited_calls(connection, rows)
+  wanted = {}
+  for row, (_tool_ids, call_line) in zip(rows, cited, strict=True):
+    wanted.setdefault(row["path"], []).extend(line for line in (row["source_line"], call_line) if line is not None)
+  times = {path_name: line_times(path_name, lines) for path_name, lines in wanted.items()}
   kept = []
   unresolved = 0
   old = {}
-  for row in rows:
+  for row, (tool_ids, call_line) in zip(rows, cited, strict=True):
     session = row["session_id"]
-    tool_ids = (row["tool_ids"] or "").split(",")
-    key = tool_ids[0] if len(tool_ids) == 1 and tool_ids[0] else (
-      f"{session}:{row['source_line']}" if tool_ids == [""] and Path(row["path"]).stem == session else None)
+    key = tool_ids[0] if len(tool_ids) == 1 else (
+      f"{session}:{row['source_line']}" if not tool_ids and Path(row["path"]).stem == session else None)
     # For an unambiguous tool call the result is a citation, not a second action.
-    action_line = row["call_line"] if key in tool_ids and row["call_line"] is not None else row["source_line"]
+    action_line = call_line if key in tool_ids and call_line is not None else row["source_line"]
     moment = times[row["path"]].get(action_line)
     if moment is None or not loaded_with_rule(row["commit_sha"]):
       unresolved += 1
