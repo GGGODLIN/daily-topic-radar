@@ -3565,6 +3565,9 @@ class SessionAuditCliTest(unittest.TestCase):
       (f"p=os.path.expanduser(\"~/.config/acmefish/api-key\")\nopen(p,\"w\").write(\"{key}\")", key),
       (f"先使用{key}", key),
       ("Received sk-acme-Ab1-CD2efghijklmnopqrstuv.", "CD2efghijklmnopqrstuv"),
+      # OpenRouter 的廠商段只有兩個字母。
+      ("key is sk-or-v1-" + "0a1b2c3d" * 8, "0a1b2c3d" * 8),
+      ("echo sk-or-v1-" + "0a1b2c3d" * 8 + " | pbcopy", "0a1b2c3d" * 8),
     ):
       out = mod.redact_text(leak)
       self.assertNotIn(secret, out, f"vendor key leaked: {leak!r}")
@@ -3576,6 +3579,7 @@ class SessionAuditCliTest(unittest.TestCase):
       "See /srv/docs/sk-video-super-resolution-v2026/README.md.",
       "sk-video-super-resolution-v2026 is the model folder",
       "pip install scikit-learn sk-video",
+      "sk-or-something-with-plain-words-only",
       "task-force-alpha-2026-11-27-meeting-notes",
     ):
       self.assertEqual(mod.redact_text(keep), keep, f"non-secret over-redacted: {keep!r}")

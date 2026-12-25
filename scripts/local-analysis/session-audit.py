@@ -141,9 +141,10 @@ TOKEN_RE = re.compile(
   r"|\bbW9kYWwgdG9rZW4gc2V0[A-Za-z0-9+/=]{16,}(?![A-Za-z0-9+/=_-]))"
 )
 # 其他廠商沿用 `sk-<廠商>-` 字首（2026-11-27 retro P4：新手引導頁金鑰在頁面文字與寫檔字面值原樣留下）。
+# 廠商段最短兩個字母（OpenRouter 是 `sk-or-v1-`）。
 # 前面接英數、`/`、`.`、`-` 的是分支名或路徑片段；後面接 `/` 的是目錄名，都不算。
 # 是不是金鑰由 _generic_sk_key 再看尾段有沒有亂碼狀的長段，一般連字詞（`super-resolution-v2026`）過不了。
-GENERIC_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9_./-])sk-[a-z][a-z0-9]{2,}-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_/-])")
+GENERIC_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9_./-])sk-[a-z][a-z0-9]+-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_/-])")
 JSON_SECRET_NAME = (
   r"[A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|active[_-]?key|access[_.-]+key|management[_-]?key|token|secret"
   r"|private[_-]?key|privatekey|vapid[_-]?private|cookie|authorization"
