@@ -403,7 +403,7 @@ async def test_hn_fetch_one_comment_extreme_epoch_and_non_dict(httpx_mock, paylo
 @pytest.mark.asyncio
 async def test_hn_fetch_null_hits_and_plus0800_utc_conversion(httpx_mock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date.*"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?.*"),
         json={"hits": None},
     )
     async with httpx.AsyncClient() as client:
@@ -411,7 +411,7 @@ async def test_hn_fetch_null_hits_and_plus0800_utc_conversion(httpx_mock):
     assert items == []
 
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date.*"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?.*"),
         json={
             "hits": [
                 {

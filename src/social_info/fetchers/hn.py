@@ -2,7 +2,7 @@
 import asyncio
 import html
 import re
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 import httpx
 
@@ -11,7 +11,11 @@ from social_info.config import SourceConfig
 from social_info.fetchers.base import Item
 from social_info.url_utils import canonical_url
 
-API_URL = "https://hn.algolia.com/api/v1/search_by_date"
+# /search 沒給關鍵字時按熱門程度排；search_by_date 只會拿到開跑前剛投稿、還沒人看過的文章。
+API_URL = "https://hn.algolia.com/api/v1/search"
+# 比每日間隔多 6 小時：開跑前才投稿的文章當天分數還低，隔天要再看得到；重複的由跨天去重擋掉。
+WINDOW_HOURS = 30
+CANDIDATES = 200
 FIREBASE_URL = "https://hacker-news.firebaseio.com/v0/item/{id}.json"
 MAX_COMMENTS = 5
 COMMENT_MAX_CHARS = 300
@@ -20,11 +24,18 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
+def _keyword_re(keyword: str) -> re.Pattern[str]:
+    """全大寫縮寫要認得 OpenAI、ChatGPT 這類複合字，但不能命中 Ukraine、RAID；其他字只認開頭。"""
+    escaped = re.escape(keyword)
+    if keyword.isupper():
+        return re.compile(rf"{escaped}(?![A-Z])|(?i:(?<![a-z0-9]){escaped}s?(?![a-z0-9]))")
+    return re.compile(rf"(?i)(?<![a-z0-9]){escaped}")
+
+
 def _matches_any_keyword(title: str, keywords: list[str]) -> bool:
     if not keywords:
         return True
-    lower = title.lower()
-    return any(k.lower() in lower for k in keywords)
+    return any(_keyword_re(k).search(title) for k in keywords)
 
 
 def _clean_comment_text(raw: str) -> str:
@@ -82,14 +93,14 @@ async def _fetch_comments_for_story(
 async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     keywords = source.params.get("keywords", [])
     limit = source.params.get("limit", 30)
-    since_ts = int((utcnow() - timedelta(hours=24)).timestamp())
+    since = utcnow().replace(tzinfo=UTC) - timedelta(hours=WINDOW_HOURS)
 
     resp = await http.get(
         API_URL,
         params={
             "tags": "story",
-            "numericFilters": f"created_at_i>{since_ts}",
-            "hitsPerPage": limit,
+            "numericFilters": f"created_at_i>{int(since.timestamp())}",
+            "hitsPerPage": max(limit, CANDIDATES),
         },
         timeout=30.0,
     )
@@ -104,6 +115,8 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     items: list[Item] = []
     now = utcnow()
     for hit in hits:
+        if len(items) >= limit:
+            break
         if not isinstance(hit, dict):
             continue
         title = hit.get("title") or ""

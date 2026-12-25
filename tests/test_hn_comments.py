@@ -63,7 +63,7 @@ def _source() -> SourceConfig:
 
 async def test_fetch_attaches_top5_comments_to_item(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("100"),
     )
     httpx_mock.add_response(
@@ -101,7 +101,7 @@ async def test_fetch_attaches_top5_comments_to_item(httpx_mock: HTTPXMock):
 
 async def test_fetch_skips_deleted_and_dead_comments(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("101"),
     )
     httpx_mock.add_response(
@@ -130,7 +130,7 @@ async def test_fetch_skips_deleted_and_dead_comments(httpx_mock: HTTPXMock):
 
 async def test_fetch_continues_when_one_kid_call_fails(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("102"),
     )
     httpx_mock.add_response(
@@ -159,7 +159,7 @@ async def test_fetch_continues_when_one_kid_call_fails(httpx_mock: HTTPXMock):
 
 async def test_fetch_handles_story_with_no_kids(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("103"),
     )
     httpx_mock.add_response(
@@ -175,7 +175,7 @@ async def test_fetch_handles_story_with_no_kids(httpx_mock: HTTPXMock):
 
 async def test_fetch_handles_story_call_failure(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("104"),
     )
     httpx_mock.add_response(
@@ -192,7 +192,7 @@ async def test_fetch_handles_story_call_failure(httpx_mock: HTTPXMock):
 
 async def test_fetch_unescapes_html_entities(httpx_mock: HTTPXMock):
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("106"),
     )
     httpx_mock.add_response(
@@ -213,7 +213,7 @@ async def test_fetch_unescapes_html_entities(httpx_mock: HTTPXMock):
 async def test_fetch_strips_html_and_trims_text(httpx_mock: HTTPXMock):
     long = "x" * (COMMENT_MAX_CHARS + 200)
     httpx_mock.add_response(
-        url=re.compile(r"https://hn\.algolia\.com/api/v1/search_by_date"),
+        url=re.compile(r"https://hn\.algolia\.com/api/v1/search\?"),
         json=_algolia_response("105"),
     )
     httpx_mock.add_response(
