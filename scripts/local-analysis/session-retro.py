@@ -288,6 +288,7 @@ def read_coverage_completion(path):
 # 2026-12-21: one first-run completion.json held every event's text inline and reached 4.6 GB, and each store summary
 # re-read it whole (F51, F57). Events now sit beside the receipt and are read only when a selection compares them.
 COVERAGE_EVENTS = "coverage-events.json"
+SAMPLED_OUT_EVENTS = "coverage-sampled-out.json"
 
 
 def coverage_events(record):
@@ -748,12 +749,13 @@ def coverage_selection(data, scope, history, audit):
     return summary, []
   start = moment(summary["continuous_cutoff"])
   verified = {}
-  ignored = {}
+  known = {}
   # A receipt written late cannot make an older snapshot replace a newer observed version.
   for record in sorted(history, key=lambda r: r["captured_at"]):
     events, preexisting = coverage_events(record)
     verified.update((event_key(event), event) for event in events)
-    ignored.update((event_key(event), event) for event in preexisting)
+    # A session read once and sampled out later is known in its newer version, not only the one that was read.
+    known.update((event_key(event), event) for event in (*preexisting, *events))
   present, reused = set(), set()
   current_versions = {}
   selected = []
@@ -784,7 +786,7 @@ def coverage_selection(data, scope, history, audit):
       key = event_key(event)
       stamp = moment(event["event_time"])
       version = event_version(event)
-      prior = verified.get(key) or ignored.get(key)
+      prior = known.get(key)
       unchanged = prior is not None and event_version(prior) == version
       if not readable and not unchanged:
         present.add(key)
@@ -932,7 +934,7 @@ def scan_session(source, snapshot, cutoff, extent):
   row = {"session": session, "source": str(source), "project": str(Path(project or source.parent).expanduser().resolve()),
          "project_confirmed": project is not None, "snapshot": str(snapshot) if snapshot is not None else None,
          "classification": category, "reasons": reasons,
-         "activity": activities, "slash_only": human and slash_only, "limitations": limits,
+         "activity": activities, "human_typed": human, "slash_only": human and slash_only, "limitations": limits,
          "estimated_chars": estimated_chars, "private_calls": sorted(private_calls)}
   return row, latest_activity
 
@@ -1649,7 +1651,7 @@ def child_estimate(events):
   return {"reader_units": len(groups), "pages": sum(map(len, groups)), "body_chars": len(text)}
 
 
-def select_subagents(data, private, scope, start, cutoff, tracking, policy, audit):
+def select_subagents(data, private, scope, start, cutoff, tracking, policy, audit, *, skipped_parents=frozenset()):
   if not data.get("subagents"):
     return [], {}, []
   path = private / "subagents.json"
@@ -1659,6 +1661,8 @@ def select_subagents(data, private, scope, start, cutoff, tracking, policy, audi
   candidates = []
   for child in frozen["children"]:
     parent = parents[child["parent_source"]]
+    if parent["source"] in skipped_parents:
+      continue
     if not source_in_scope(parent, scope) or not (readable_session(parent, scope) or parent["classification"] == "unknown"):
       continue
     if {child["session"], child["agent_id"]}.intersection(scope["excluded_sessions"]):
@@ -1866,6 +1870,35 @@ def prepare_rule_basis(audit, row, out):
   return {**basis, "commit": commit, "chars": len(text)}
 
 
+BATCH_SAMPLE = 10
+
+
+def batch_root(row):
+  """The shared temp folder of a scripted batch of forwarded workers, e.g. one set of blind exam papers."""
+  if row["reasons"] != ["forwarded"] or row.get("human_typed") or not isinstance(row.get("project"), str):
+    return None
+  parts = Path(row["project"]).parts
+  names = parts[3:] if parts[:3] == ("/", "private", "tmp") else parts[2:] if parts[:2] == ("/", "tmp") else ()
+  # claude-<uid> holds every session's scratchpad, so its workers are separate errands.
+  return names[0] if names and not names[0].startswith("claude-") else None
+
+
+def sample_batches(selection, limit, seed):
+  """Keep a random few sessions of each large batch; everything a person or a single errand produced stays."""
+  batches = {}
+  for row, *_ in selection:
+    if (root := batch_root(row)) is not None:
+      batches.setdefault(root, {})[row["source"]] = row["session"]
+  samples, skipped = [], set()
+  for root, sources in sorted(batches.items()):
+    if limit and len(sources) > limit:
+      dropped = set(sources) - set(random.Random(f"{seed}:{root}").sample(sorted(sources), limit))
+      skipped |= dropped
+      samples.append({"batch": root, "total": len(sources), "kept": limit, "skipped": sorted(sources[source] for source in dropped)})
+  return ([item for item in selection if item[0]["source"] not in skipped],
+          [item for item in selection if item[0]["source"] in skipped], samples)
+
+
 def prepare(args):
   data = load(args.inventory)
   require(data.get("schema_version") == 1, "unsupported inventory schema")
@@ -1936,14 +1969,26 @@ def prepare(args):
   for alias in data.get("rejected_aliases", []):
     if alias["reason"] != "source-alias-outside-primary-root" and alias["session"] not in scope_key["excluded_sessions"]:
       coverage["source_gaps"].append(source_gap(alias, alias["reason"]))
+  preview_id = uuid4().hex
+  selection, sampled_out, batch_samples = sample_batches(selection, args.batch_sample, preview_id)
+  gone = {row["source"] for row, *_ in sampled_out}
+  if sampled_out:
+    names = {row["session"] for row, *_ in sampled_out} - {row["session"] for row, *_ in selection}
+    coverage["selected_sessions"] = [name for name in coverage["selected_sessions"] if name not in names]
+    if "supplements" in coverage:
+      coverage["supplements"] = [entry for entry in coverage["supplements"] if entry["session"] not in names]
+    unread = Counter(coverage["omissions"])
+    for _row, _events, _context, omissions in sampled_out:
+      unread.subtract(omissions)
+    coverage["omissions"] = dict(unread)
   policy = subagent_policy(args.subagent_policy)
-  child_rows, child_evidence, child_selection = select_subagents(data, private, scope_key, start, cutoff, full_tracking, policy, audit)
+  child_rows, child_evidence, child_selection = select_subagents(data, private, scope_key, start, cutoff, full_tracking, policy, audit,
+                                                                   skipped_parents=gone)
   out = new_dir(args.out)
   sessions = []
   canonical = {}
   reading_chars = 0
   written = []
-  preview_id = uuid4().hex
   for number, (row, events, context_events, _) in enumerate(selection + child_selection, 1):
     canonical.setdefault(row["session"], []).extend(events)
     category = "subagent" if "agent_id" in row else "human" if row["classification"] == "human" else "forwarded"
@@ -2017,6 +2062,14 @@ def prepare(args):
       reason = "forwarded-excluded-by-user"
     if reason is not None and possible_activity(row, start):
       plan["preview_exclusions"].append({"session": row["session"], "reason": reason})
+  if batch_samples:
+    plan["batch_samples"] = batch_samples
+    plan["excluded"] = [row for row in plan["excluded"] if row["source"] not in gone]
+    plan["preview_exclusions"].extend({"session": name, "reason": "batch-sampled-out"}
+                                      for sample in batch_samples for name in sample["skipped"])
+    # Completion files these as seen but unread; otherwise the next round would take them for late arrivals.
+    save(out / SAMPLED_OUT_EVENTS, [coverage_event_record(event) for _row, events, _context, _omissions in sampled_out
+                                    for event in events if event["scope"] == "window"])
   plan["subagents"] = child_rows
   plan["subagent_count"] = len(child_rows)
   (out / "private").mkdir(mode=0o700)
@@ -2043,7 +2096,7 @@ SUPPLEMENT_TITLE = "Retro 補讀預覽 "
 REASON_TEXT = {"sdk-without-human": "沒有真人參與的 SDK 對話", "local-command-only": "只有本機指令",
                "operation-impact-unknown": "操作影響不明", "delivery-outcome-unknown": "交付結果不明",
                "subagent-origin-unconfirmed": "出處未確認", "forwarded-excluded-by-user": "你選擇不含轉發 worker",
-               "project-outside-scope": "不在選定專案", "session-excluded-by-user": "你指定排除",
+               "batch-sampled-out": "同批工作抽樣略過", "project-outside-scope": "不在選定專案", "session-excluded-by-user": "你指定排除",
                "source-alias-outside-primary-root": "對話目錄外的捷徑"}
 TAIPEI = timezone(timedelta(hours=8))
 
@@ -2078,6 +2131,8 @@ def preview_lines(plan, preview, shown_sessions, supplemental):
     skipped = [row["reason"] for row in sources["excluded"]]
     lines.append(f"不讀：{sources['excluded_count']:,} 場" + (f"（{reason_counts(skipped)}）" if skipped else "")
                  + (f"；身分不明 {sources['unknown_count']:,} 場" if sources["unknown_count"] else ""))
+    lines.extend(f"抽樣：{sample['batch']} 這批 {sample['total']:,} 場隨機抽 {sample['kept']:,} 場，略過 {len(sample['skipped']):,} 場；"
+                 + ("略過的下次也不會再讀" if preview["coverage_status"] == "eligible" else "這輪只能交部分結果，下次會重新抽") for sample in plan.get("batch_samples", []))
     group = sources.get("subagents", {})
     if "counts" in group:
       tiers = group["counts"]
@@ -6604,6 +6659,8 @@ def publish_completion(plan, run, completion):
       events = [coverage_event_record(event) for session, rows in canonical.items() if session not in children
                 for event in rows if event["scope"] == "window"]
       preexisting = [coverage_event_record(event) for event in load(run / "coverage-preexisting.json")] if first else []
+      if plan.get("batch_samples"):
+        preexisting.extend(load(run / SAMPLED_OUT_EVENTS))
       save(run / COVERAGE_EVENTS, {"events": events, "preexisting": preexisting})
       completion["coverage"] = {"version": 1, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
                                 "intervals": intervals, "events_path": COVERAGE_EVENTS, "event_count": len(events),
@@ -6618,6 +6675,25 @@ def publish_completion(plan, run, completion):
 
 
 DECISION_QUESTION_LIMIT = 5
+
+
+PROSE_SUFFIXES = {".md", ".markdown", ".txt", ".rst", ".log", ".jsonl", ".html"}
+
+
+def program_fix(check):
+  """A fix the current-source seat tied to a program file it opened, with a way to tell whether it worked."""
+  target = check.get("fix_target")
+  if not isinstance(target, dict) or not all(isinstance(target.get(key), str) and target[key].strip() for key in ("path", "check")):
+    return False
+
+  def location(value):
+    return Path(value).expanduser().resolve()
+
+  opened = {location(entry["path"]) for entry in check.get("current_evidence") or []
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str)}
+  path = location(target["path"])
+  # Many of the user's own tools have no suffix, so prose is ruled out instead of program suffixes listed.
+  return path in opened and path.suffix.lower() not in PROSE_SUFFIXES
 
 
 def main_item_review(cross, validation, parts=()):
@@ -6638,6 +6714,7 @@ def main_item_review(cross, validation, parts=()):
       entry[key] and entry[key]["verdict"] == "CONFIRMED" for key in ("source_check", "current_check"))]
   candidates.sort(key=lambda entry: (
     not entry.get("qualification", {}).get("irreversible_data_loss", False),
+    not program_fix(entry["current_check"]),
     -len(entry.get("qualification", {}).get("cumulative_sessions", entry.get("source_sessions", []))),
   ))
   ordered = [entry["id"] for entry in candidates]
@@ -6732,6 +6809,8 @@ def parser():
     command.add_argument("--exclude-forwarded", dest="include_forwarded", action="store_false")
   # window re-reads only the last request before the window; full re-read ~half of each daily run (2026-10-31..11-04).
   prep.add_argument("--depth", choices=["full", "window"], default="window")
+  prep.add_argument("--batch-sample", type=int, default=BATCH_SAMPLE, metavar="N",
+                    help="read N random sessions of each forwarded batch sharing one temp folder; 0 reads every session")
   prep.add_argument("--focus", default="全面")
   prep.add_argument("--reread", action="store_true", help="show separately selected rereading in the human confirmation preview")
   # Magpie Google 通道為 concurrency=1、排隊逾時 600s；大背景單每輪約 200s，並行超過 2 席會讓後段請求排隊逾時斷線。

@@ -1603,6 +1603,77 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     _, equivalent = self.coverage_plan(other_inv, "last-success")
     self.assertEqual(equivalent["coverage"], summary["coverage"])
 
+  def test_one_exam_batch_is_sampled_and_the_skipped_sessions_do_not_return_next_round(self):
+    # 2026-12-25: 208 of 283 sessions were one batch of blind exam papers and filled 9 of 27 main items.
+    first, second = "2026-06-01T12:00:00Z", "2026-06-02T12:00:00Z"
+    exam = [f"exam-{n:02d}" for n in range(14)]
+    for name in exam:
+      self.source(name, [user("[main] paper", first, uuid=name, cwd=f"/private/tmp/exam-batch-20260601/{name}")])
+    scratch = [f"scratch-{n:02d}" for n in range(12)]
+    for name in scratch:
+      self.source(name, [user("[main] errand", first, uuid=name, cwd=f"/private/tmp/claude-501/{name}")])
+    self.source("talk", [user("a person asks", first, uuid="talk")])
+    folder = "/private/tmp/exam-batch-20260601/corrected"
+    self.source("corrected", [user("[main] paper", first, uuid="c1", cwd=folder), user("no, stop that", first, uuid="c2", cwd=folder)])
+    inventory, _ = self.coverage_inventory(first)
+    plan, summary = self.coverage_plan(inventory, "day")
+    selected = self.coverage_selected(plan)
+    self.assertEqual(len([name for name in selected if name in exam]), 10)
+    self.assertEqual([name for name in selected if name not in exam], sorted([*scratch, "corrected", "talk"]))
+    skipped = sorted(set(exam) - set(selected))
+    self.assertIn("抽樣：exam-batch-20260601 這批 14 場隨機抽 10 場，略過 4 場", summary["preview"]["presentation"])
+    self.assertIn("同批工作抽樣略過 4", summary["preview"]["presentation"])
+    self.assertEqual(sorted(row["session"] for row in summary["preview"]["sources"]["excluded"]), skipped)
+    self.assertFalse(set(skipped) & set(summary["coverage"]["selected_sessions"]))
+    self.coverage_finish(plan)
+    self.source("talk", [user("a person asks", first, uuid="talk"), user("asks again", second, uuid="again")])
+    for name in exam:
+      with (self.projects / "work" / f"{name}.jsonl").open("a") as handle:
+        handle.write("")
+    later, _ = self.coverage_inventory(second, "--full-snapshot")
+    following, summary = self.coverage_plan(later, "last-success")
+    self.assertEqual(self.coverage_selected(following), ["talk"])
+    self.assertEqual((summary["coverage"]["supplements"], summary["coverage"]["source_gaps"]), ([], []))
+    everything, _ = self.coverage_plan(inventory, "day", "--batch-sample", "0")
+    self.assertEqual(self.coverage_selected(everything), sorted([*exam, *scratch, "corrected", "talk"]))
+
+  def test_a_batch_session_read_before_and_sampled_out_later_stays_out(self):
+    first, second, third = (f"2026-06-0{day}T12:00:00Z" for day in (1, 2, 3))
+    exam = [f"exam-{n:02d}" for n in range(14)]
+    def papers(text):
+      for name in exam:
+        self.source(name, [user(f"[main] {text}", first, uuid=name, cwd=f"/private/tmp/exam-batch/{name}")])
+    papers("paper")
+    inventory, _ = self.coverage_inventory(first)
+    plan, _ = self.coverage_plan(inventory, "day", "--batch-sample", "0")
+    self.coverage_finish(plan)
+    papers("paper, reworded")
+    inventory, _ = self.coverage_inventory(second, "--full-snapshot")
+    plan, summary = self.coverage_plan(inventory, "last-success")
+    self.assertEqual(len(self.coverage_selected(plan)), 10)
+    self.assertEqual(len(summary["coverage"]["supplements"]), 10)
+    self.coverage_finish(plan)
+    self.source("talk", [user("a person asks", third, uuid="talk")])
+    inventory, _ = self.coverage_inventory(third, "--full-snapshot")
+    plan, _ = self.coverage_plan(inventory, "last-success")
+    self.assertEqual(self.coverage_selected(plan), ["talk"])
+
+  def test_a_skipped_batch_session_takes_its_failed_children_with_it(self):
+    exam = [f"exam-{n:02d}" for n in range(12)]
+    for name in exam:
+      calls = self.child_calls(f"child-{name}", name, state="failed")
+      cwd = f"/private/tmp/exam-batch/{name}"
+      parent = self.source(name, [user("[main] paper", uuid=name, cwd=cwd), *calls])
+      self.child_source(parent, f"child-{name}", end="failed")
+    inventory, _ = self.inventory()
+    def parents(*options):
+      out = self.new("run")
+      result = self.cli("prepare", "--inventory", inventory, "--out", out, "--window", "day", *options)
+      plan = json.loads(Path(result["plan_path"]).read_text())
+      return len([s for s in plan["sessions"] if s["origin_category"] == "forwarded"]), plan["subagent_count"]
+    self.assertEqual(parents("--batch-sample", "0"), (12, 12))
+    self.assertEqual(parents(), (10, 10))
+
   def test_completion_keeps_coverage_events_beside_it_and_old_inline_receipts_still_read(self):
     # 2026-12-21: inline events made one completion.json 4.6 GB, and every store summary re-read it (F51, F57).
     first, second = "2026-06-01T12:00:00Z", "2026-06-02T12:00:00Z"
@@ -3504,6 +3575,30 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual(recalled["recall"]["source_sessions"], ["a", "b", "c", "d"])
     self.assertIn("not a low-harm item", self.cli("review-results", "--plan", path, "--recall", "P1", code=2)["error"])
     self.assertEqual(self.cli("finish", "--plan", path)["main_item_review"]["decision_questions"], summary["decision_questions"])
+
+  def test_questions_put_a_checked_program_fix_before_more_frequent_habits(self):
+    # 2026-12-25: ranking by sessions alone filled all five questions with habits no rule had fixed.
+    review = self.retro().main_item_review
+    def pattern(name, sessions, loss=False):
+      return {"id": name, "qualification": {"reaches_threshold": True, "irreversible_data_loss": loss,
+                                            "cumulative_sessions": [str(n) for n in range(sessions)]}}
+    tool = {"path": "/repo/scripts/tool.py", "line": 3, "observation": "still slow"}
+    fixes = {
+      "P1": None, "P2": {"path": tool["path"], "check": "time the command"},
+      "P3": {"path": "/repo/rules/common/style.md", "check": "reword"},
+      "P4": {"path": "/repo/scripts/unread.py", "check": "never opened"},
+      "P5": {"path": tool["path"], "check": " "}, "P6": None,
+      "P7": {"path": "~/.local/bin/tri-recall", "check": "run it"}}
+    cross = {"patterns": [pattern("P1", 9), pattern("P2", 2), pattern("P3", 8), pattern("P4", 7), pattern("P5", 6),
+                          pattern("P6", 1, loss=True), pattern("P7", 1)]}
+    rows = [{"pattern_id": name, "verdict": "CONFIRMED", "fix_target": fix,
+             "current_evidence": [tool, {"path": str(Path.home() / ".local/bin/tri-recall"), "line": 1, "observation": "no suffix"}, {"path": "/repo/rules/common/style.md", "line": 1, "observation": "rule"}]}
+            for name, fix in fixes.items()]
+    validation = {"pass": True, "units": [{"unit": unit, "pass": True, "report": {"findings": rows}}
+                                          for unit in ("verify-source", "verify-current")]}
+    result = review(cross, validation)
+    self.assertEqual(result["decision_questions"], ["P6", "P2", "P7", "P1", "P3"])
+    self.assertEqual(result["decision_summary"], ["P4", "P5"])
 
   def compose_main_item_round(self, path, cross, report):
     run = path.parent
