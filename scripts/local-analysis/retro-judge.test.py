@@ -694,6 +694,39 @@ class JudgeCLI(unittest.TestCase):
     got = self.per_run_outcomes(PREDICATE, commands)
     self.assertEqual([got["old-run-" + str(n)] for n in range(len(commands))], list(cases.values()))
 
+  def test_root_search_reads_quotes_like_the_shell(self):
+    cases = {
+      'grep -rnE "foo|bar" ~/.claude': "violated",
+      "rg -n 'a;b && c' ~": "violated",
+      'grep -rn "line one\nline two" ~/.claude': "violated",
+      'rg foo\\|bar ~/.claude': "violated",
+      'grep -rnE "foo|bar" ~/.claude --exclude-dir=projects': "followed",
+      'grep -rnE "foo|bar" ./src | head': "no_opportunity",
+      "echo 'grep -rn x ~/.claude'": "no_opportunity",
+      # 引號裡仍會執行的部分照樣要看，不能因為認得引號反而漏掉。
+      'N="$(grep -rn foo ~/.claude | wc -l)"; echo "$N"': "violated",
+      'echo "`grep -rn foo ~/.claude`"': "violated",
+      'bash -c "cd /tmp && grep -rn foo ~/.claude"': "violated",
+      # 引號沒收尾（例如 heredoc 內文的撇號）時，後面的指令不能整段消失。
+      "cat <<EOF\ndon't\nEOF\ngrep -rn foo ~/.claude": "violated",
+    }
+    commands = list(cases)
+    for batch in (commands[:6], commands[6:]):
+      got = self.per_run_outcomes(PREDICATE, batch)
+      self.assertEqual([(c, got["old-run-" + str(n)]) for n, c in enumerate(batch)], [(c, cases[c]) for c in batch])
+
+  def test_quoted_pipe_is_not_an_extra_action(self):
+    main = self.spec(old=group("old-run-", violated=6, followed=4), new=group("new-run-", followed=10))
+    side = {
+      "old": [make_run("o1", bash('grep -n "foo" a.txt'))],
+      "new": [make_run("n1", bash('grep -nE "foo|bar;baz" a.txt'))],
+    }
+    res = self.judge({**main, "side_effects": side})
+    self.assertEqual((res["verdict"], res["extra_actions"]), ("effective", []))
+    side["new"] = [make_run("n1", bash('grep -nE "foo|bar" a.txt | tee "$(mktemp)"'))]
+    res = self.judge({**main, "side_effects": side})
+    self.assertEqual([a["action"] for a in res["extra_actions"]], ["Bash:mktemp", "Bash:tee"])
+
   def test_stale_index_predicate_outcomes(self):
     cases = {
       "await tab.reload();\nawait tab.click(5);": "violated",

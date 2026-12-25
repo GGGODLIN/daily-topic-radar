@@ -41,6 +41,7 @@ CONDITION_PREDICATE = re.compile(r"predicate:([A-Za-z0-9_-]+)@([A-Za-z0-9._-]+)"
 GATE_VERSION = "gate-2026-11-06-v1"
 HOME_ROOT = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+|/home/[^/\s]+)(?:/\.claude|/Desktop/projects)?/?$")
 SEARCH = re.compile(r"(?:^|[\s;|&(])(?:command\s+)?(grep|egrep|ugrep|rg|ag|find|fd)\b")
+INLINE_SHELL = re.compile(r"(?:^|[\s/])(?:ba|z|da)?sh\s+(?:-\w+\s+)*?-\w*c\s+")
 RECURSIVE_GREP = re.compile(r"\s-[A-Za-z]*[rR][A-Za-z]*\b|--recursive|--dereference-recursive")
 EXCLUDES = re.compile(
   r"--exclude-dir[= ][^\s]*projects|-g\s*['\"]?!\S*projects|--glob[= ]['\"]?!\S*projects"
@@ -125,10 +126,83 @@ def present(blocks):
 # ---- 程式判斷式 -------------------------------------------------------------------------
 
 
+def substitution_end(command, start):
+  """Index just past the `)` that closes the `$(` whose body begins at start, or None."""
+  depth, quote, i = 1, "", start
+  while i < len(command):
+    ch = command[i]
+    if ch == "\\" and quote != "'":
+      i += 2
+      continue
+    if quote:
+      quote = "" if ch == quote else quote
+    elif ch in "'\"":
+      quote = ch
+    elif ch in "()":
+      depth += 1 if ch == "(" else -1
+      if not depth:
+        return i + 1
+    i += 1
+  return None
+
+
+def split_commands(command):
+  """Split on unquoted separators; `$(…)` and backtick bodies become commands of their own.
+
+  Returns None when a quote or substitution never closes, so the caller can fall back.
+  """
+  segments, nested, current, quote, i = [], [], "", "", 0
+  while i < len(command):
+    ch = command[i]
+    if ch == "\\" and quote != "'":
+      current += command[i:i + 2]
+      i += 2
+      continue
+    if quote != "'" and (ch == "`" or command.startswith("$(", i)):
+      start = i + (1 if ch == "`" else 2)
+      end = command.find("`", start) + 1 if ch == "`" else substitution_end(command, start)
+      if not end:
+        return None
+      nested.extend(shell_segments(command[start:end - 1]))
+      current += "$()"
+      i = end
+      continue
+    if quote:
+      quote = "" if ch == quote else quote
+    elif ch in "'\"":
+      quote = ch
+    elif ch in ";|\n" or command.startswith("&&", i):
+      segments.append(current)
+      current = ""
+      i += 2 if command[i:i + 2] in ("||", "&&") else 1
+      continue
+    current += ch
+    i += 1
+  return None if quote else [*segments, current, *nested]
+
+
+def shell_segments(command):
+  segments = split_commands(command)
+  if segments is None:
+    # 引號沒收尾多半是 heredoc 內文的撇號；硬照引號切會把後面的指令整段吞掉。
+    return re.split(r"\|\||&&|;|\||\n", command)
+  out = []
+  for segment in segments:
+    out.append(segment)
+    inline = INLINE_SHELL.search(segment)
+    if inline:
+      try:
+        words = shlex.split(segment[inline.end():])
+      except ValueError:
+        continue
+      out.extend(shell_segments(words[0]) if words else [])
+  return out
+
+
 def root_search(command):
   # 每一段都要看：只看第一個相關片段，後面沒排除的搜尋會被前面的排除蓋掉。
   seen = []
-  for segment in re.split(r"\|\||&&|;|\||\n", command):
+  for segment in shell_segments(command):
     found = SEARCH.search(segment)
     if not found:
       continue
@@ -352,7 +426,7 @@ def action_keys(blocks):
       continue
     raw_input = block.get("input")
     command = str(raw_input.get("command", "") if isinstance(raw_input, dict) else "")
-    for segment in re.split(r"\|\||&&|;|\||\n", command):
+    for segment in shell_segments(command):
       words = [w for w in segment.split() if not re.match(r"^\w+=\S*$", w) and w != "command"]
       if words:
         keys.add("Bash:" + os.path.basename(words[0]))
