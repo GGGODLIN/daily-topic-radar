@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -1698,6 +1699,66 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     inline_view = json.loads(inline_inventory.read_text())
     self.assertEqual(inline_view["last_success"], split_view["last_success"])
     self.assertIsNotNone(split_view["last_success"])
+
+  def test_prepare_does_not_materialize_unrelated_coverage_history(self):
+    first, second = "2026-06-01T12:00:00Z", "2026-06-02T12:00:00Z"
+    original = user('same 📖 }, ] " \\ ' + 'x' * 150000, first, uuid="one")
+    self.source("stable", [original, user("before", first, uuid="two")])
+    seed, _ = self.coverage_inventory(first)
+    plan, _ = self.coverage_plan(seed, "day")
+    self.coverage_finish(plan)
+    path = plan.parent / "coverage-events.json"
+    body = json.loads(path.read_text())
+    # The first receipt carries older, never-reviewed sessions as well as the reviewed window.
+    old = dict(body["events"][0], event_time="2026-05-18T01:00:00Z", text="x" * 16384)
+    self.source("stable", [original, user("after", first, uuid="two"), user("new", second, uuid="three")])
+    retro = self.retro()
+
+    def prepare_peak(count):
+      dump(path, {"preexisting": [dict(old, session=f"archived-{i}") for i in range(count)], "events": body["events"]})
+      inventory, result = self.coverage_inventory(second, "--full-snapshot")
+      self.assertEqual([s["kind"] for s in result["coverage"]["supplements"]], ["correction"])
+      out = self.new("prepared")
+      args = retro.parser().parse_args(["prepare", "--inventory", str(inventory), "--out", str(out), "--window", "last-success"])
+      tracemalloc.start()
+      try:
+        prepared = retro.prepare(args)
+        _, peak = tracemalloc.get_traced_memory()
+      finally:
+        tracemalloc.stop()
+      self.assertEqual(prepared["coverage"], result["coverage"])
+      self.assertEqual([e["text"] for e in json.loads((out / "canonical.json").read_text())["stable"]], ["after", "new"])
+      return peak
+
+    # Loading the sanitizer has a fixed cost, independent of the history being compared.
+    baseline = prepare_peak(0)
+    peak = prepare_peak(2048)
+    self.assertLess(peak - baseline, path.stat().st_size // 4, "unrelated history grew the working set")
+
+  def test_prepare_rejects_broken_history_even_after_a_valid_event(self):
+    receipt = self.reports / "earlier" / "completion.json"
+    completed_window(receipt, self.projects, OLD, RECENT)
+    header = json.loads(receipt.read_text())
+    proof = header["coverage"]
+    del proof["events"], proof["preexisting"]
+    proof["events_path"] = "coverage-events.json"
+    dump(receipt, header)
+    history = receipt.parent / proof["events_path"]
+    event = {"session": "lost", "source_line": 7, "event_time": RECENT, "source_identity": ["record", "a", 0],
+             "label": "user", "text": "missing source"}
+    dump(history, {"events": [event], "preexisting": []})
+    self.source("new", [user("review this", NOW)])
+    inventory, result = self.inventory()
+    self.assertEqual(result["coverage"]["source_gaps"][0]["reason"], "unmatched-previously-reviewed")
+    valid = history.read_text()
+    for broken in (valid[:-1], valid + "{}", valid.replace("[]", "[{},]"), valid.replace("[]", "null"),
+                   valid.replace("[]", json.dumps([dict(event, event_time=NOW)]))):
+      with self.subTest(suffix=broken[-30:]):
+        history.write_text(broken)
+        out = self.new("invalid")
+        error = self.cli("prepare", "--inventory", inventory, "--out", out, "--window", "last-success", code=2)
+        self.assertFalse(error["pass"])
+        self.assertFalse((out / "plan.json").exists())
 
   def test_coverage_freezes_snapshots_and_reports_unmatched_shrink_without_guessing_time(self):
     first, second, third = (f"2026-06-0{day}T12:00:00Z" for day in (1, 2, 3))

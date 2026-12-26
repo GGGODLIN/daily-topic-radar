@@ -29,7 +29,12 @@ if sys.flags.safe_path:
   sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude" / "scripts" / "lib"))
 # 隔離入口須先關閉位元碼寫入並設定本機模組路徑，避免唯讀盤點寫入來源樹。
-from ccsi_transcripts import CcsiError, TranscriptSourcesUnavailable, check_transcript_sources, list_transcripts  # noqa: E402
+from ccsi_transcripts import (  # noqa: E402
+  CcsiError,
+  TranscriptSourcesUnavailable,
+  check_transcript_sources,
+  list_transcripts,
+)
 from session_jsonl import project_transcript_paths, transcript_skip_notice  # noqa: E402
 
 PAGE_CHARS = 240000
@@ -291,21 +296,74 @@ COVERAGE_EVENTS = "coverage-events.json"
 SAMPLED_OUT_EVENTS = "coverage-sampled-out.json"
 
 
+def split_coverage_rows(handle):
+  # A single non-BMP character can widen the entire multi-GB file on read_text().
+  # Parse only the two array boundaries here; the JSON decoder owns each complete object.
+  decode = json.JSONDecoder().raw_decode
+  whitespace = re.compile(r"[ \t\r\n]*")
+  text, pos = "", 0
+
+  def peek():
+    nonlocal text, pos
+    while True:
+      pos = whitespace.match(text, pos).end()
+      if pos < len(text):
+        return text[pos]
+      text, pos = handle.read(65536), 0
+      if not text:
+        return ""
+
+  def expect(token):
+    nonlocal pos
+    require(peek() == token, "invalid completion coverage events")
+    pos += 1
+
+  def value():
+    nonlocal text, pos
+    while True:
+      try:
+        result, pos = decode(text, pos)
+        return result
+      except json.JSONDecodeError as error:
+        # Only an incomplete token at the buffer edge can be fixed by another read.
+        if error.pos + 6 < len(text) and not error.msg.startswith("Unterminated string"):
+          raise
+        more = handle.read(max(65536, len(text) - pos))
+        if not more:
+          raise
+        text, pos = text[pos:] + more, 0
+
+  expect("{")
+  remaining = {"events", "preexisting"}
+  for index in range(2):
+    if index:
+      expect(",")
+    require(peek() == '"', "missing coverage array name")
+    name = value()
+    require(name in remaining, "completion coverage events are missing")
+    remaining.remove(name)
+    expect(":")
+    expect("[")
+    if peek() != "]":
+      while True:
+        require(peek() == "{", "invalid covered event")
+        yield name, value()
+        if peek() == "]":
+          break
+        expect(",")
+    expect("]")
+  expect("}")
+  require(not peek(), "trailing data in completion coverage events")
+
+
 def coverage_events(record):
-  """The covered and preexisting events of one completion receipt, read and checked on demand."""
   if "events" in record and "preexisting" in record:
-    body = {"events": record["events"], "preexisting": record["preexisting"]}
+    for name in ("events", "preexisting"):
+      for event in record[name]:
+        yield name, event
   else:
-    body = load(Path(record["receipt"]).parent / record["events_path"])
-  require(isinstance(body, dict) and isinstance(body.get("events"), list) and isinstance(body.get("preexisting"), list),
-          "completion coverage events are missing")
-  for event in (*body["events"], *body["preexisting"]):
-    require(isinstance(event, dict) and isinstance(event.get("source_identity"), list) and event["source_identity"],
-            "invalid covered event")
-    event_pointer(event)
-    event_key(event)
-    require(moment(event["event_time"]) <= record["end"], "covered event after cutoff")
-  return body["events"], body["preexisting"]
+    with (Path(record["receipt"]).parent / record["events_path"]).open(encoding="utf-8") as handle:
+      yield from split_coverage_rows(handle)
 
 
 def split_inline_coverage(path):
@@ -748,28 +806,40 @@ def coverage_selection(data, scope, history, audit):
   if summary["continuous_cutoff"] is None:
     return summary, []
   start = moment(summary["continuous_cutoff"])
+  sources = [row for row in data["sessions"] if source_in_scope(row, scope)
+             and (readable_session(row, scope) or row["classification"] == "unknown")]
+  copied = {row["session"] for row in sources if row["snapshot"] is not None}
+  # Sources last written before the frontier were deliberately not copied, not lost.
+  uncopied = {row["session"] for row in sources if row["snapshot"] is None}
   verified = {}
   known = {}
   # A receipt written late cannot make an older snapshot replace a newer observed version.
   for record in sorted(history, key=lambda r: r["captured_at"]):
-    events, preexisting = coverage_events(record)
-    verified.update((event_key(event), event) for event in events)
-    # A session read once and sampled out later is known in its newer version, not only the one that was read.
-    known.update((event_key(event), event) for event in (*preexisting, *events))
+    reviewed = set()
+    for name, event in coverage_events(record):
+      require(isinstance(event, dict) and isinstance(event.get("source_identity"), list) and event["source_identity"],
+              "invalid covered event")
+      pointer = event_pointer(event)
+      key = event_key(event)
+      require(moment(event["event_time"]) <= record["end"], "covered event after cutoff")
+      if name == "events":
+        verified[key] = pointer
+      if event["session"] in copied:
+        # Within one receipt reviewed events win regardless of JSON field order. A later
+        # receipt may still carry a newer version of an event sampled out of that run.
+        if name == "events":
+          reviewed.add(key)
+        elif key in reviewed:
+          continue
+        known[key] = event_version(event)
   present, reused = set(), set()
   current_versions = {}
   selected = []
-  sources = []
   total_omissions = Counter()
-  for row in data["sessions"]:
-    readable = readable_session(row, scope)
-    if not source_in_scope(row, scope) or not (readable or row["classification"] == "unknown"):
-      continue
-    sources.append(row)
+  for row in sources:
     if row["snapshot"] is None:
-      # Not copied because it was last written before the frontier: its reviewed events are still there.
-      present.update(key for key in verified if key[0] == row["session"])
       continue
+    readable = readable_session(row, scope)
     ordinary = []
     context = []
     try:
@@ -787,7 +857,7 @@ def coverage_selection(data, scope, history, audit):
       stamp = moment(event["event_time"])
       version = event_version(event)
       prior = known.get(key)
-      unchanged = prior is not None and event_version(prior) == version
+      unchanged = prior == version
       if not readable and not unchanged:
         present.add(key)
         summary["source_gaps"].append({**event_pointer(event), "reason": "human-origin-unconfirmed"})
@@ -809,9 +879,9 @@ def coverage_selection(data, scope, history, audit):
       ordinary.append({**event, "scope": "window"})
     if ordinary:
       selected.append((row, ordinary, context, omissions))
-  for key, event in verified.items():
-    if key not in present and moment(event["event_time"]) <= cutoff:
-      summary["source_gaps"].append({**event_pointer(event), "reason": "unmatched-previously-reviewed"})
+  for key, pointer in verified.items():
+    if key not in present and key[0] not in uncopied and moment(pointer["event_time"]) <= cutoff:
+      summary["source_gaps"].append({**pointer, "reason": "unmatched-previously-reviewed"})
   for row in sources:
     for limit in row["limitations"]:
       summary["source_gaps"].append({"session": row["session"], "source_line": limit["line"], "event_time": None,
@@ -1821,7 +1891,7 @@ def write_reading_session(out, number, row, events, context_events, start, cutof
     context_ref = {"context_document": str(context_document)}
   shards = []
   groups = shard_page_chunks(body)
-  for unit_number, (page_chunks, spans) in enumerate(zip(groups, spans_for_groups(events, range(len(events)), groups, view)), 1):
+  for unit_number, (page_chunks, spans) in enumerate(zip(groups, spans_for_groups(events, range(len(events)), groups, view), strict=False), 1):
     shard = write_reading_unit(out, home, unit_number, row["session"], document, context_ref, start, cutoff, page_chunks, index_paths)
     if any(page_text(events[n], view) != events[n]["text"] for n, _, _ in spans):
       shard["condensed"] = True
@@ -1897,6 +1967,13 @@ def sample_batches(selection, limit, seed):
       samples.append({"batch": root, "total": len(sources), "kept": limit, "skipped": sorted(sources[source] for source in dropped)})
   return ([item for item in selection if item[0]["source"] not in skipped],
           [item for item in selection if item[0]["source"] in skipped], samples)
+
+
+def write_prepared_events(path, events):
+  # Avoid building a second, whole-file Unicode string alongside the selected events.
+  with path.open("x", encoding="utf-8") as handle:
+    json.dump(events, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
 
 
 def prepare(args):
@@ -2068,8 +2145,9 @@ def prepare(args):
     plan["preview_exclusions"].extend({"session": name, "reason": "batch-sampled-out"}
                                       for sample in batch_samples for name in sample["skipped"])
     # Completion files these as seen but unread; otherwise the next round would take them for late arrivals.
-    save(out / SAMPLED_OUT_EVENTS, [coverage_event_record(event) for _row, events, _context, _omissions in sampled_out
-                                    for event in events if event["scope"] == "window"])
+    write_prepared_events(out / SAMPLED_OUT_EVENTS,
+                          [coverage_event_record(event) for _row, events, _context, _omissions in sampled_out
+                           for event in events if event["scope"] == "window"])
   plan["subagents"] = child_rows
   plan["subagent_count"] = len(child_rows)
   (out / "private").mkdir(mode=0o700)
@@ -2080,9 +2158,9 @@ def prepare(args):
     save(out / "private" / "tracking-context.json", full_tracking)
     save(out / "tracking-context.json", tracking)
     (out / "tracking-index.txt").write_text(tracking_index_text(tracking), encoding="utf-8")
-  save(out / "canonical.json", canonical)
+  write_prepared_events(out / "canonical.json", canonical)
   if coverage["continuous_cutoff"] is None:
-    save(out / "coverage-preexisting.json", preexisting)
+    write_prepared_events(out / "coverage-preexisting.json", preexisting)
   save(out / "plan.json", plan)
   return {"plan_path": str(out / "plan.json"), "session_count": plan["session_count"], "shard_count": plan["shard_count"],
           "page_count": plan["page_count"], "models": models, "window": {"window_start": iso(start), "cutoff": iso(cutoff)},
@@ -2941,7 +3019,7 @@ def reading_layout(plan, canonical):
     routine = [unit for unit in session["shards"] if "sample_of" not in unit]
     chunks = shard_page_chunks(render_events_body(events, view))
     require(len(chunks) == len(routine), "fixed reading shards differ from source")
-    layouts.update(zip((unit["id"] for unit in routine), spans_for_groups(events, range(len(events)), chunks, view)))
+    layouts.update(zip((unit["id"] for unit in routine), spans_for_groups(events, range(len(events)), chunks, view), strict=False))
     samples = {}
     for unit in session["shards"]:
       if "sample_of" in unit:
@@ -2950,7 +3028,7 @@ def reading_layout(plan, canonical):
       indices = sorted({n for n, _, _ in layouts[paired]})
       groups = shard_page_chunks(allocation_text(events, full_spans(events, indices)))
       require(len(groups) == len(units), "full-text sample differs from source")
-      layouts.update(zip(units, spans_for_groups(events, indices, groups, "full")))
+      layouts.update(zip(units, spans_for_groups(events, indices, groups, "full"), strict=False))
   return layouts
 
 
@@ -5035,7 +5113,7 @@ def check_dispositions(report, item, stage):
       if any(excluded):
         if not all(excluded):
           problems.append(f"session-merge must keep credential or redaction findings separate: {label} cites "
-                          f"{[key for key, flag in zip(refs, excluded) if flag]} with {[key for key, flag in zip(refs, excluded) if not flag]}")
+                          f"{[key for key, flag in zip(refs, excluded, strict=False) if flag]} with {[key for key, flag in zip(refs, excluded, strict=False) if not flag]}")
         record["category"] = EXCLUDED_RETRO_CATEGORY
       if "irreversible_data_loss" in record or any("irreversible_data_loss" in by_id[key] for key in refs):
         record["irreversible_data_loss"] = any(by_id[key].get("irreversible_data_loss") is True and
