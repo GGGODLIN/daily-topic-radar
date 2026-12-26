@@ -13,6 +13,7 @@ import tempfile
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ccsi_test_fixture import UNAVAILABLE, ccsi_calls, ccsi_env, expected_calls
 
@@ -2606,6 +2607,52 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertTrue(taken_over["reading_gaps"])
     self.assertTrue(offered[1]["reading_gaps"])
     print("dispatch-and-amounts", json.dumps([{key: run[key] for key in ("reading_dispatch", "reading_gaps")} for run in offered]))
+
+  def test_reading_dispatch_bounds_history_across_attempts_and_still_checks_the_tail(self):
+    first, second = self.overlapping_runs()
+    item, = self.stage(first, "reading")["items"]
+    failed = self.transcript(item, self.report(item, status="partial"))
+    self.validate(first, "reading", [failed], code=2)
+    self.assertEqual(self.stage(first, "reading")["reading_dispatch"][0]["kind"], "confirmed-retry")
+    history = first.parent / "canonical.json"
+    shared = json.loads(history.read_text())
+    archived = dict(shared["human"][0], session="archived", text="x" * 16384 + '📖 \\ }, ] "')
+    env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.home / ".claude")}
+    retro = self.retro()
+    args = retro.parser().parse_args(["stage-args", "--plan", str(second), "--stage", "reading",
+                                      "--approval-line", "2", "--reading-preview-only"])
+    original_open = Path.open
+
+    def measure(count):
+      dump(history, {"archived": [archived] * count, **shared, "tail": []})
+      reads = []
+
+      def observe(path, *args, **kwargs):
+        if path == history:
+          reads.append(path)
+        return original_open(path, *args, **kwargs)
+
+      with patch.dict(os.environ, env), patch.object(Path, "open", observe):
+        tracemalloc.start()
+        try:
+          offer = retro.stage_args(args)
+          _, peak = tracemalloc.get_traced_memory()
+        finally:
+          tracemalloc.stop()
+      deliveries = self.received_stage(offer)
+      self.assertEqual(re.findall(r"source [ABC]", "".join(page for d in deliveries for page in d["body"])), ["source C"])
+      self.assertTrue(offer["reading_gaps"])
+      return peak, len(reads)
+
+    baseline, _ = measure(0)
+    peak, reads = measure(1024)
+    self.assertLess(peak - baseline, history.stat().st_size // 2)
+    self.assertEqual(reads, 1)
+    with history.open("a") as handle:
+      handle.write("!")
+    blocked = self.stage(second, "reading")
+    self.assertEqual(blocked["items"], [])
+    self.assertEqual([gap["status"] for gap in blocked["reading_gaps"]], ["dispatch-evidence-unavailable"])
 
   def test_simultaneous_prepared_runs_and_same_run_takeover_have_one_receiver(self):
     self.source("human", [user("shared concurrent row", uuid="race")])

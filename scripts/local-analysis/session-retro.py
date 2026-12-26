@@ -296,9 +296,9 @@ COVERAGE_EVENTS = "coverage-events.json"
 SAMPLED_OUT_EVENTS = "coverage-sampled-out.json"
 
 
-def split_coverage_rows(handle):
+def event_arrays(handle):
+  """Stream a JSON object of event arrays. Consume each array before advancing."""
   # A single non-BMP character can widen the entire multi-GB file on read_text().
-  # Parse only the two array boundaries here; the JSON decoder owns each complete object.
   decode = json.JSONDecoder().raw_decode
   whitespace = re.compile(r"[ \t\r\n]*")
   text, pos = "", 0
@@ -315,7 +315,7 @@ def split_coverage_rows(handle):
 
   def expect(token):
     nonlocal pos
-    require(peek() == token, "invalid completion coverage events")
+    require(peek() == token, "invalid event arrays")
     pos += 1
 
   def value():
@@ -333,27 +333,31 @@ def split_coverage_rows(handle):
           raise
         text, pos = text[pos:] + more, 0
 
-  expect("{")
-  remaining = {"events", "preexisting"}
-  for index in range(2):
-    if index:
+  def rows():
+    if peek() == "]":
+      return
+    while True:
+      require(peek() == "{", "invalid event in array")
+      yield value()
+      if peek() == "]":
+        return
       expect(",")
-    require(peek() == '"', "missing coverage array name")
+
+  expect("{")
+  seen = set()
+  while peek() != "}":
+    if seen:
+      expect(",")
+    require(peek() == '"', "missing event array name")
     name = value()
-    require(name in remaining, "completion coverage events are missing")
-    remaining.remove(name)
+    require(name not in seen, "duplicate event array")
+    seen.add(name)
     expect(":")
     expect("[")
-    if peek() != "]":
-      while True:
-        require(peek() == "{", "invalid covered event")
-        yield name, value()
-        if peek() == "]":
-          break
-        expect(",")
+    yield name, rows()
     expect("]")
   expect("}")
-  require(not peek(), "trailing data in completion coverage events")
+  require(not peek(), "trailing data after event arrays")
 
 
 def coverage_events(record):
@@ -362,8 +366,14 @@ def coverage_events(record):
       for event in record[name]:
         yield name, event
   else:
+    remaining = {"events", "preexisting"}
     with (Path(record["receipt"]).parent / record["events_path"]).open(encoding="utf-8") as handle:
-      yield from split_coverage_rows(handle)
+      for name, rows in event_arrays(handle):
+        require(name in remaining, "invalid completion coverage events")
+        remaining.remove(name)
+        for event in rows:
+          yield name, event
+    require(not remaining, "completion coverage events are missing")
 
 
 def split_inline_coverage(path):
@@ -2998,9 +3008,20 @@ def atomic_json(path, payload):
     pending.unlink(missing_ok=True)
 
 
-def reading_canonical(plan, run):
-  canonical = canonical_for_plan(load(run / "canonical.json"), plan)
+def reading_canonical(plan, run, *, sessions=None):
+  canonical = {}
+  with (run / "canonical.json").open(encoding="utf-8") as handle:
+    for session, rows in event_arrays(handle):
+      if sessions is None or session in sessions:
+        canonical[session] = list(rows)
+      else:
+        # A broken donor must still block dispatch, even after the last matching session.
+        for _ in rows:
+          pass
+  canonical = canonical_for_plan(canonical, plan)
   requested = set(plan.get("supplement", {}).get("requested", []))
+  if sessions is not None:
+    requested.intersection_update(sessions)
   if requested.difference(canonical):
     evidence = load(run / "private/subagent-evidence.json")
     start, cutoff = (moment(plan[key]) for key in ("window_start", "cutoff"))
@@ -3174,6 +3195,13 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
   stale_sessions = set()
   current = {item["session"] for item in items}
   path = str(path)
+  # Attempts from the same plan can cover disjoint sessions. Share their source only
+  # within this locked comparison; a later validation must reopen the evidence.
+  needed = {}
+  for record in attempts:
+    needed.setdefault(record["plan_path"], set()).update(
+      entry["item"]["session"] for entry in record["units"] if entry["item"]["session"] in current)
+  by_plan = {path: canonical}
   for record in attempts:
     other_path = record["plan_path"]
     if other_path == path:
@@ -3184,7 +3212,9 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
     try:
       other, other_run = plan_context(other_path)
       require(other["preview_id"] == record["preview_id"], "dispatch plan changed")
-      other_events = reading_canonical(other, other_run)
+      if other_path not in by_plan:
+        by_plan[other_path] = reading_canonical(other, other_run, sessions=needed[other_path])
+      other_events = by_plan[other_path]
     except (OSError, ValueError, KeyError, TypeError):
       stale_sessions.update(entry["item"]["session"] for entry in entries)
       continue
@@ -3259,7 +3289,7 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
         require(record["reference_texts"] == reading_reference_texts(donor) == reading_reference_texts(plan),
                 "reading references changed")
         reading_proof(donor_unit)
-        donor_events = reading_canonical(donor, donor_run)[session]
+        donor_events = by_plan[record["plan_path"]][session]
         donor_view = entry.get("view", "full")
         check_allocated_pages(load(entry["item"]["packet_path"]),
                               *(allocation_text(donor_events, entry["spans"], index=b, view=donor_view) for b in (False, True)))
