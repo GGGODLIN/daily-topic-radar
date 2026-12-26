@@ -1701,6 +1701,32 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(inline_view["last_success"], split_view["last_success"])
     self.assertIsNotNone(split_view["last_success"])
 
+  def test_completion_streams_coverage_and_replaces_an_interrupted_write(self):
+    self.source("stable", [user("review 📖", uuid="one")])
+    inventory, _ = self.coverage_inventory(RECENT)
+    path, _ = self.coverage_plan(inventory, "day")
+    retro = self.retro()
+    plan, run = retro.plan_context(path)
+    event = retro.coverage_event_record(retro.load(run / "canonical.json")["stable"][0])
+    older = [dict(event, session=f"older-{i}", event_time=OLD, text="x" * 8192) for i in range(512)]
+    dump(run / "coverage-preexisting.json", older)
+    proof = run / retro.COVERAGE_EVENTS
+    proof.write_text('{"events": [')
+    receipt = {key: plan[key] for key in ("schema_version", "run_id", "scope", "window_start", "cutoff")}
+    receipt.update(status="complete", validation_pass=True)
+    tracemalloc.start()
+    try:
+      retro.publish_completion(plan, run, receipt)
+      _, peak = tracemalloc.get_traced_memory()
+    finally:
+      tracemalloc.stop()
+    expected = json.dumps({"events": [event], "preexisting": older}, ensure_ascii=False, indent=2) + "\n"
+    self.assertTrue(proof.read_bytes() == expected.encode(), "coverage differs after retry")
+    coverage = retro.read_coverage_completion(run / "completion.json")
+    self.assertEqual((coverage["event_count"], coverage["preexisting_count"]), (1, len(older)))
+    # One non-BMP character must not widen two whole copies of both lists during serialization.
+    self.assertLess(peak, 5 * proof.stat().st_size)
+
   def test_prepare_does_not_materialize_unrelated_coverage_history(self):
     first, second = "2026-06-01T12:00:00Z", "2026-06-02T12:00:00Z"
     original = user('same 📖 }, ] " \\ ' + 'x' * 150000, first, uuid="one")

@@ -1979,9 +1979,9 @@ def sample_batches(selection, limit, seed):
           [item for item in selection if item[0]["source"] in skipped], samples)
 
 
-def write_prepared_events(path, events):
+def write_prepared_events(path, events, *, replace=False):
   # Avoid building a second, whole-file Unicode string alongside the selected events.
-  with path.open("x", encoding="utf-8") as handle:
+  with path.open("w" if replace else "x", encoding="utf-8") as handle:
     json.dump(events, handle, ensure_ascii=False, indent=2)
     handle.write("\n")
 
@@ -6769,7 +6769,8 @@ def publish_completion(plan, run, completion):
       preexisting = [coverage_event_record(event) for event in load(run / "coverage-preexisting.json")] if first else []
       if plan.get("batch_samples"):
         preexisting.extend(load(run / SAMPLED_OUT_EVENTS))
-      save(run / COVERAGE_EVENTS, {"events": events, "preexisting": preexisting})
+      # A retry under the lock may find an interrupted write without a published receipt.
+      write_prepared_events(run / COVERAGE_EVENTS, {"events": events, "preexisting": preexisting}, replace=True)
       completion["coverage"] = {"version": 1, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
                                 "intervals": intervals, "events_path": COVERAGE_EVENTS, "event_count": len(events),
                                 "preexisting_count": len(preexisting)}
