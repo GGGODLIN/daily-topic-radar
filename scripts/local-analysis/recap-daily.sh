@@ -420,7 +420,7 @@ mkdir -p "$OUT_DIR" "$LOG_DIR"
 } >> "$LOG"
 
 # 先收到暫存檔：不合規或中途失敗時 $OUT 還是昨天的有效報告，不會先被截成空檔。
-STAGED="$(mktemp "${TMPDIR:-/tmp}/recap-staged.XXXXXX")"
+STAGED="$(mktemp "$OUT_DIR/.recap-staged.XXXXXX")"
 
 set +e
 run_recap > "$STAGED" 2>> "$LOG"
@@ -436,7 +436,41 @@ fi
 
 check_transcript_sources "$WINDOW_START"
 report_window
-mv "$STAGED" "$OUT"
+python3 -I - "$STAGED" "$OUT" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+staged, report = map(Path, sys.argv[1:])
+source = Path(os.environ['SESSION_PATHS_FILE'])
+# 清單是索引給的候選，不是窗內有訊息或實際掃過別名的場次。
+roster = {
+    'window_start': os.environ['WINDOW_START'], 'window_end': os.environ['WINDOW_END'],
+    'candidate_sessions': [Path(p).stem for p in os.fsdecode(source.read_bytes()).split('\n') if p],
+}
+# 每次成功報告各自指向一份名冊，同日重跑時舊報告不會讀到新名冊。
+handle = tempfile.NamedTemporaryFile('w', dir=report.parent, prefix=report.stem + '-sessions-',
+                                     suffix='.json', encoding='utf-8', delete=False)
+saved = Path(handle.name)
+try:
+    with handle:
+        json.dump(roster, handle, indent=2)
+        handle.write('\n')
+    link = saved.resolve().as_uri()
+    body = staged.read_bytes().decode('utf-8')
+    for path in {source.absolute(), source.resolve()}:
+        for target in (str(path), path.as_uri()):
+            body = body.replace(f']({target})', f']({link})')
+    if link not in body:
+        body += f'\n[本輪候選場次名冊]({link})\n'
+    staged.write_bytes(body.encode('utf-8'))
+    os.replace(staged, report)
+except Exception:
+    saved.unlink(missing_ok=True)
+    raise
+PY
 STAGED=''
 
 {

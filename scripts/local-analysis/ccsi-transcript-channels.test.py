@@ -1,14 +1,14 @@
 import base64
 import json
 import os
-from datetime import datetime
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from datetime import datetime
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = {
@@ -222,7 +222,10 @@ class Channels(unittest.TestCase):
             manifest = json.loads((self.out / f'{DATE}-evidence-level-manifest.json').read_text())
             self.assertEqual([(row['session'], row['path']) for row in manifest['samples']], [('fixture', str(self.archived))])
         if self.item == 'M9':
-            self.assertEqual(self.report(self.item).read_text(), f'{NORMAL_REPORT}\n')
+            report = self.report(self.item).read_text()
+            rosters = list(self.out.glob('*.json'))
+            self.assertEqual(len(rosters), 1, 'missing saved roster')
+            self.assertEqual(report, f'{NORMAL_REPORT}\n\n[本輪候選場次名冊]({rosters[0].resolve().as_uri()})\n')
             self.assertIn(str(self.archived), self.prompt.read_text())
             session_paths, listed = json.loads(self.paths_capture.read_text())
             self.assertEqual((session_paths, listed), (
@@ -266,9 +269,8 @@ class Channels(unittest.TestCase):
         self.assert_failures_preserve_state(refresh=0, check=7)
 
 
-for item in SCRIPTS:
-    globals()[item] = type(item, (Channels,), {'item': item})
-del Channels, item
+M6, M7, M8, M9, M10 = (type(item, (Channels,), {'item': item}) for item in SCRIPTS)
+del Channels
 
 
 def distill_errors_codex_test(self):
@@ -317,13 +319,56 @@ def recap_real_python_skip_test(self):
     refresh, recheck = self.recorded()
     self.assertEqual(refresh, self.args('M9'))
     self.assertEqual(recheck[:2], ['ls', '--strict'])
-    self.assertEqual(dict(zip(recheck[2::2], recheck[3::2])),
+    self.assertEqual(dict(zip(recheck[2::2], recheck[3::2], strict=True)),
                      {'--vendor': 'cc', '--since': '2026-08-13T12:00:00+00:00', '--subagents': 'exclude'})
     self.assertEqual(self.report('M9').read_text(), SKIP)
     self.assertFalse(self.prompt.exists())
 
 
 M9.test_python_recheck_skip_is_published_without_launching_report_model = recap_real_python_skip_test
+
+
+def recap_roster_test(self):
+    # The 12/26 report referenced the same temporary list in both the overview and alias handoff.
+    fake = self.bin / 'claude'
+    self.executable(fake, '''#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+source = Path(os.environ['SESSION_PATHS_FILE'])
+Path(os.environ['PATHS_CAPTURE']).write_text(str(source))
+text = f"# Daily Recap fixture\\n[名冊]({source})\\n## 2026-08-14\\n[再查]({source.as_uri()})"
+print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': text}]}}))
+print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False}))
+''')
+    report = self.report('M9')
+    for paths in ([self.local, self.archived], []):
+        self.calls.write_text('')
+        result = self.invoke('M9', vendor_paths=[('cc', path) for path in paths])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = Path(self.paths_capture.read_text())
+        self.assertFalse(source.parent.exists())
+        links = re.findall(r'\]\(([^)]+)\)', report.read_text())
+        self.assertEqual(len(links), 2)
+        rosters = {file.resolve().as_uri(): file for file in self.out.glob('*.json')}
+        self.assertIn(links[0], rosters, 'link does not point to a retained roster')
+        self.assertEqual(links[0], links[1])
+        roster = rosters[links[0]]
+        self.assertEqual(roster.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(roster.read_text()), {
+            'window_start': WINDOW_START, 'window_end': '2026-08-14T12:00:00Z',
+            'candidate_sessions': [path.stem for path in paths],
+        })
+        before = {p: p.read_bytes() for p in self.out.iterdir()}
+        self.calls.write_text('')
+        self.assertEqual(self.invoke('M9', check=7).returncode, 7)
+        self.assertEqual({p: p.read_bytes() for p in self.out.iterdir()}, before)
+    self.executable(fake, '#!/bin/bash\nexit 9\n')
+    self.calls.write_text('')
+    self.assertEqual(self.invoke('M9').returncode, 9)
+    self.assertEqual({p: p.read_bytes() for p in self.out.iterdir()}, before)
+
+
+M9.test_recaps_link_the_exact_candidate_roster_after_cleanup = recap_roster_test
 
 
 def rba_publication_test(self):

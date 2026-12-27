@@ -83,14 +83,17 @@ import re
 import sys
 
 prompt = sys.argv[1]
-match = re.search(r'^USER_MESSAGES_MANIFEST=(.+)$', prompt, re.M)
-assert match, 'wrapper did not prepare user-message batches'
-manifest = json.loads(Path(match.group(1)).read_text())
+match = re.search(r'^SESSION_PATHS_FILE=(.+)$', prompt, re.M)
+assert match, 'wrapper did not supply the candidate list'
+paths = Path(match.group(1))
+assert [Path(p).name for p in paths.read_text().splitlines()] == ['session.jsonl']
+# 糾正改由 Retro 處理，備料仍在本機，但不再把訊息批次交給每日回顧模型。
+manifest = json.loads((paths.parent / 'messages/manifest.json').read_text())
 assert manifest['message_count'] == 1
 batch = manifest['batches'][0]
 messages = [json.loads(line) for line in Path(batch['path']).read_text().splitlines()]
 assert [row['text'] for row in messages] == ['沒看到workflow啊']
-assert batch['path'] in prompt
+assert 'USER_MESSAGES_MANIFEST=' not in prompt and batch['path'] not in prompt
 PY
 if [[ -n "${RECAP_STREAM_FILE:-}" ]]; then
   cat "$RECAP_STREAM_FILE"
@@ -163,7 +166,7 @@ require("WINDOW_START < timestamp <= WINDOW_END" in sections["session_prompt"], 
 require('-newermt "$WINDOW_START" ! -newermt "$WINDOW_END"' in sections["memory_entry"], "memory mtime must retain both bounds")
 require(prompt.count('--since="$WINDOW_START" --until="$WINDOW_END"') == 3, "git source/revert bounds differ")
 require(prompt.count('-newermt "$WINDOW_START" ! -newermt "$WINDOW_END"') == 1, "only memory mtime should have both bounds")
-for text in ("WINDOW_START < timestamp <= WINDOW_END", "只當候選預篩", "不得重新取 now", "os.environ", "原檔絕對 path", "實際 basename", "真人 timestamp", "連續 quote", "既有要求原文位置", "assistant 違規原句位置", "少任一項", "證據對照", "不自行輸入 UUID"):
+for text in ("WINDOW_START < timestamp <= WINDOW_END", "只當候選預篩", "不得重新取 now", "os.environ", "每日活動不要逐則挖糾正", "原檔路徑、行號與各次出現位置", "固定窗口與實際掃過的 session 清單", "本輪別名候選 JSON、證據位置與掃描交接"):
   require(text in prompt, "prompt missing: " + text)
 for text in ("recap 只交候選", "main 核對後才追加", "scan_marker", "掃描未完成", "不得 append、覆寫或刪除兩份 ledger", "禁止用 Read 全檔讀取兩份 .jsonl 帳本"):
   require(text in prompt, "candidate handoff missing: " + text)
@@ -468,45 +471,47 @@ assert_file_has "$STREAM_OUT" '3 session / 2 commit / 1 個新 memory / 跨 2 �
 assert_file_has "$STREAM_OUT" '數字總覽開頭的匿名主題'
 assert_file_lacks "$STREAM_OUT" '先整理四條來源'
 
+assert_published_body() {
+  local expected="$1"
+  ((++checks))
+  if ! python3 -I - "$STREAM_OUT" "$expected" <<'PY'
+from pathlib import Path
+import sys
+
+report, expected = map(Path, sys.argv[1:])
+roster, = report.parent.glob('*.json')
+footer = f'\n[本輪候選場次名冊]({roster.resolve().as_uri()})\n'.encode()
+assert report.read_bytes() == expected.read_bytes() + footer, '正文或名冊連結不同'
+PY
+  then
+    print -ru2 -- "report body was not preserved byte-for-byte: $expected"
+    ((++failures))
+  fi
+}
+
 annotated_expected="$fixture/annotated-overview.expected"
 printf '%s\n' "$ANNOTATED_OVERVIEW_REPORT" > "$annotated_expected"
 run_stream_case annotated-overview "" "$(assistant_event "$ANNOTATED_OVERVIEW_REPORT")" "$closing_result"
 assert_status annotated-overview "$STREAM_STATUS" 0
-((++checks))
-if ! cmp -s "$STREAM_OUT" "$annotated_expected"; then
-  print -ru2 -- 'annotated overview report was not preserved byte-for-byte'
-  ((++failures))
-fi
+assert_published_body "$annotated_expected"
 
 plural_expected="$fixture/plural-overview.expected"
 printf '%s\n' "$PLURAL_ENTRY_OVERVIEW_REPORT" > "$plural_expected"
 run_stream_case plural-entry-overview "" "$preface_block" "$(assistant_event "$PLURAL_ENTRY_OVERVIEW_REPORT")" "$closing_result"
 assert_status plural-entry-overview "$STREAM_STATUS" 0
-((++checks))
-if ! cmp -s "$STREAM_OUT" "$plural_expected"; then
-  print -ru2 -- 'plural entry overview report was not preserved byte-for-byte'
-  ((++failures))
-fi
+assert_published_body "$plural_expected"
 
 work_repo_expected="$fixture/work-repo-overview.expected"
 printf '%s\n' "$WORK_REPO_OVERVIEW_REPORT" > "$work_repo_expected"
 run_stream_case work-repo-overview "" "$preface_block" "$(assistant_event "$WORK_REPO_OVERVIEW_REPORT")" "$closing_result"
 assert_status work-repo-overview "$STREAM_STATUS" 0
-((++checks))
-if ! cmp -s "$STREAM_OUT" "$work_repo_expected"; then
-  print -ru2 -- 'work repo overview report was not preserved byte-for-byte'
-  ((++failures))
-fi
+assert_published_body "$work_repo_expected"
 
 slash_memory_expected="$fixture/slash-memory-overview.expected"
 printf '%s\n' "$SLASH_MEMORY_OVERVIEW_REPORT" > "$slash_memory_expected"
 run_stream_case slash-memory-overview "" "$preface_block" "$(assistant_event "$SLASH_MEMORY_OVERVIEW_REPORT")" "$closing_result"
 assert_status slash-memory-overview "$STREAM_STATUS" 0
-((++checks))
-if ! cmp -s "$STREAM_OUT" "$slash_memory_expected"; then
-  print -ru2 -- 'slash memory overview report was not preserved byte-for-byte'
-  ((++failures))
-fi
+assert_published_body "$slash_memory_expected"
 
 for prefaced_report in "$GOOD_REPORT" "$ANNOTATED_OVERVIEW_REPORT"; do
   run_stream_case inline-preface "" "$(assistant_event "$PREFACE"$'\n\n'"$prefaced_report")" "$closing_result"
