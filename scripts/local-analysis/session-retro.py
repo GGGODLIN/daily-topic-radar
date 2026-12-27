@@ -178,6 +178,20 @@ def human_input(row):
   return bool(text) and not text.startswith(SKIP_PREFIXES) and (typed or text.startswith(("<command-name>", "<command-message>")))
 
 
+def nonhuman_queue(row):
+  if not queued(row):
+    return False
+  attachment = row["attachment"]
+  origin = attachment.get("origin")
+  kind = origin.get("kind") if isinstance(origin, dict) else None
+  return kind in ("peer", "agent", "subagent", "task-notification") or attachment.get("commandMode") == "task-notification"
+
+
+def inventory_human_input(row):
+  # 舊錄製沒有附件來源，仍按文字判斷。取消與糾正帳本另用原本的 human_input。
+  return human_input(row) and not nonhuman_queue(row)
+
+
 def local_command_row(row):
   return row.get("type") == "user" and not queued(row) and (
     row.get("isMeta") is True or content_text(row_message(row).get("content", row.get("content", ""))).lstrip().startswith(
@@ -211,7 +225,7 @@ def add_exclusion_reasons(reasons, row):
     reasons.add("forwarded")
 
 
-def classify(reasons, human, sdk, activities, local_only, limits):
+def classify(reasons, human, sdk, activities, local_only, limits, *, nonhuman_queue_only=False):
   if reasons:
     return "excluded", sorted(reasons)
   if human:
@@ -223,6 +237,8 @@ def classify(reasons, human, sdk, activities, local_only, limits):
       return "excluded", ["no-active-messages"]
     if local_only:
       return "excluded", ["local-command-only"]
+    if nonhuman_queue_only:
+      return "excluded", ["nonhuman-queue-only"]
   return "unknown", ["human-origin-unconfirmed"]
 
 
@@ -652,7 +668,7 @@ def snapshot_events(snapshot):
       continue
     stamp = moment(row["timestamp"])
     event_time = iso(stamp)
-    human = human_input(row) or forwarded_input(row)
+    human = inventory_human_input(row) or forwarded_input(row)
     message_id = row_message(row).get("id")
     for index, (label, text) in enumerate(blocks):
       if label.startswith("assistant") and message_id:
@@ -786,7 +802,7 @@ def review_events(row, audit, cutoff, start):
         seen.add(dedup)
       identity = ["record", uuid, index] if uuid else ["message", message_id, index] if message_id else ["unkeyed", index]
       events.append({"session": row["session"], "source_line": line, "event_time": event_time, "label": label,
-                     "text": text, "source_identity": identity, "human": human_input(obj) or forwarded_input(obj)})
+                     "text": text, "source_identity": identity, "human": inventory_human_input(obj) or forwarded_input(obj)})
   return events, omissions
 
 
@@ -952,7 +968,7 @@ def scan_session(source, snapshot, cutoff, extent):
   identities = set()
   private_calls = set()
   human = sdk = False
-  slash_only = local_only = True
+  slash_only = local_only = nonhuman_queue_only = True
   last_cwd = None
   human_cwd = None
   estimated_chars = 0
@@ -982,7 +998,7 @@ def scan_session(source, snapshot, cutoff, extent):
         identities.add(session_id)
       if row.get("type") == "assistant":
         private_calls.update(key for key, block in tool_ids(row)[0] if key and block.get("name") in DELEGATION_TOOLS)
-      is_human = human_input(row)
+      is_human = inventory_human_input(row)
       if is_human:
         human = True
         slash_only = slash_only and not queued(row) and content_text(row_message(row).get("content", "")).lstrip().startswith(("<command-name>", "<command-message>"))
@@ -998,6 +1014,7 @@ def scan_session(source, snapshot, cutoff, extent):
         if latest_activity is None or stamp > latest_activity:
           latest_activity = stamp
         local_only = local_only and local_command_row(row)
+        nonhuman_queue_only = nonhuman_queue_only and nonhuman_queue(row)
   if any(part in {"eval-roots", "synthetic-eval"} or "-T-skill-up-" in part or "-collie-canary-project" in part for part in source.parts):
     reasons.add("evaluation-path")
   # Claude Code stamps every record it writes; parsed records that never carry a time come from test
@@ -1008,7 +1025,7 @@ def scan_session(source, snapshot, cutoff, extent):
     limits.append({"line": None, "reason": "conflicting-source-session-ids"})
     category, reasons = "unknown", ["conflicting-source-session-ids"]
   else:
-    category, reasons = classify(reasons, human, sdk, activities, local_only, limits)
+    category, reasons = classify(reasons, human, sdk, activities, local_only, limits, nonhuman_queue_only=nonhuman_queue_only)
   project = human_cwd if human_cwd is not None else last_cwd
   session = next(iter(identities)) if len(identities) == 1 else source.stem
   row = {"session": session, "source": str(source), "project": str(Path(project or source.parent).expanduser().resolve()),
@@ -2182,6 +2199,7 @@ SUPPLEMENT_TITLE = "Retro 補讀預覽 "
 
 
 REASON_TEXT = {"sdk-without-human": "沒有真人參與的 SDK 對話", "local-command-only": "只有本機指令",
+               "nonhuman-queue-only": "只有其他 agent 訊息或任務通知",
                "operation-impact-unknown": "操作影響不明", "delivery-outcome-unknown": "交付結果不明",
                "subagent-origin-unconfirmed": "出處未確認", "forwarded-excluded-by-user": "你選擇不含轉發 worker",
                "batch-sampled-out": "同批工作抽樣略過", "project-outside-scope": "不在選定專案", "session-excluded-by-user": "你指定排除",

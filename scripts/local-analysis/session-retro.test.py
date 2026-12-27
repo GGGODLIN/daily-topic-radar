@@ -1223,6 +1223,43 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(day["default_window_estimated_pages"], 1)
     self.assertEqual(day["long_sessions"], [])
 
+  def test_inventory_uses_queued_attachment_origin_without_losing_short_or_legacy_replies(self):
+    def queued_reply(text, **fields):
+      return {"type": "attachment", "timestamp": RECENT,
+              "attachment": {"type": "queued_command", "prompt": text, **fields}}
+
+    human = queued_reply("A", commandMode="prompt", origin={"kind": "human"})
+    peer = queued_reply("peer message", commandMode="prompt", origin={"kind": "peer"})
+    notice = queued_reply([{"type": "text", "text": "plain notice"}], origin={"kind": "task-notification"})
+    self.source("short", [human])
+    self.source("legacy", [queued_reply("B")])
+    self.source("slash", [user("<command-name>/help</command-name>", promptSource=None), peer])
+    self.source("only-peer", [peer])
+    self.source("only-notice", [notice])
+    self.source("sdk-notice", [user(promptSource="sdk"), notice])
+    self.source("sdk-mode", [user(promptSource="sdk"), queued_reply("done", commandMode="task-notification")])
+    self.source("mixed", [human, peer, notice])
+    inv, data = self.inventory()
+    rows = {s["session"]: s for s in data["sessions"]}
+    self.assertEqual({s for s, row in rows.items() if row["human_typed"]}, {"short", "legacy", "slash", "mixed"})
+    self.assertTrue(rows["slash"]["slash_only"])
+    for name in ("only-peer", "only-notice"):
+      self.assertEqual(rows[name]["classification"], "excluded")
+    for name in ("sdk-notice", "sdk-mode"):
+      self.assertEqual(rows[name]["reasons"], ["sdk-without-human"])
+    out = self.new("run")
+    result = self.cli("prepare", "--inventory", inv, "--out", out, "--window", "day")
+    self.assertCountEqual(result["preview"]["sources"]["human"]["sessions"], ["short", "legacy", "slash", "mixed"])
+    self.assertEqual(result["preview"]["coverage_status"], "eligible")
+    session = next(s for s in json.loads((out / "plan.json").read_text())["sessions"] if s["session"] == "mixed")
+    doc = Path(session["document"]).read_text()
+    requests = Path(session["human_context"]).read_text()
+    self.assertIn("\nA\n", requests)
+    for text in ("peer message", "plain notice"):
+      self.assertIn(text, doc)
+      self.assertNotIn(text, requests)
+    self.assertEqual([e[-1] for e in self.retro().snapshot_events(rows["mixed"]["snapshot"])], [True, False, False])
+
   def test_queued_block_content_is_classified_and_rendered_as_text(self):
     self.source("queued-blocks", [{"type": "attachment", "timestamp": RECENT,
       "attachment": {"type": "queued_command", "prompt": [{"type": "text", "text": "queued block request"}]}}])
@@ -1985,6 +2022,8 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       ([shown, user([{"type": "tool_result", "content": approved}, {"type": "text", "text": approved}], timestamp=stamp)], 2),
       ([shown, answer, user(cancelled, timestamp=stamp)], 2),
       ([shown, answer, queued_reply(cancelled, shown_ms + 2000)], 2),
+      ([shown, answer, {"type": "attachment", "timestamp": late, "attachment": {
+        "type": "queued_command", "origin": {"kind": "peer"}, "prompt": cancelled}}], 2),
       ([shown, user(cancelled, timestamp=stamp), answer], 3),
       ([shown, answer, assistant(second["preview"]["presentation"], timestamp=stamp)], 2),
       ([shown, queued_reply(approved, shown_ms - 60000)], 2),
