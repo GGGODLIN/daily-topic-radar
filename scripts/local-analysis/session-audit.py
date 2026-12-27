@@ -5515,7 +5515,7 @@ def iso_utc(moment):
   return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def retro_rule_evidence(repo, store, *, rule_reviews=None, unmatched=None):
+def retro_rule_evidence(repo, store, *, unmatched, rule_reviews=None):
   # The accumulator is the single writer and owns the correction history. Do not reconstruct it from reports.
   try:
     done = subprocess.run(
@@ -5540,8 +5540,7 @@ def retro_rule_evidence(repo, store, *, rule_reviews=None, unmatched=None):
     rule, reason = resolve_rule(repo, anchor["path"], anchor["quote"])
     # The verifier compared the anchored text, which may be only a fragment of a rule.
     if rule is not None and LIST_ITEM_RE.sub("", rule["text"], count=1).split() != LIST_ITEM_RE.sub("", anchor["quote"], count=1).split():
-      if unmatched is not None:
-        partial.setdefault(anchor["change_id"], set()).add(rule["id"])
+      partial.setdefault(anchor["change_id"], set()).add(rule["id"])
       rule, reason = None, "partial-rule-version"
     anchors.setdefault(anchor["change_id"], []).append((rule, reason, anchor))
   groups = {}
@@ -5551,13 +5550,10 @@ def retro_rule_evidence(repo, store, *, rule_reviews=None, unmatched=None):
     choices = anchors.get(row["change_id"], [])
     if not choices or any(rule is None for rule, _reason, _anchor in choices) or len({
         rule["id"] for rule, _reason, _anchor in choices if rule is not None}) != 1:
-      if unmatched is None:
-        problems.append("unresolved-rule-observation:" + row["observation_id"])
-      else:
-        # 條文改寫就算新規則，舊條文的觀察不影響現行規則（鍵 None）；對得到的現行規則才保守排除。
-        known = {rule["id"] for rule, _reason, _anchor in choices if rule is not None} | partial.get(row["change_id"], set())
-        for key in known or {None}:
-          unmatched.setdefault(key, []).append(row)
+      # 條文改寫就算新規則，舊條文的觀察不影響現行規則（鍵 None）；對得到的現行規則才保守排除。
+      known = {rule["id"] for rule, _reason, _anchor in choices if rule is not None} | partial.get(row["change_id"], set())
+      for key in known or {None}:
+        unmatched.setdefault(key, []).append(row)
       continue
     rule, _reason, anchor = choices[0]
     groups.setdefault(rule["id"], []).append((history, anchor))
@@ -5722,7 +5718,10 @@ def rule_query(connection, repo, path, quote, since, retro=None):
     "sessions": len({session for session, _moment in covered}),
     "latest": iso_utc(max(moment for _session, moment in covered)) if covered else None,
   }
-  histories, problems = (retro or ({}, []))
+  histories, problems, unmatched = retro or ({}, [], {})
+  # 只有碰到這條規則的對不上觀察才讓它待查；對到別條或已改寫條文的（2026-12-27 有 9,052 筆）曾讓每條規則都待查。
+  problems = [*problems, *("unresolved-rule-observation:" + row["observation_id"] for row in unmatched.get(rule["id"], [])
+    if (at := parse_time(row.get("event_time"))) is None or at >= since)]
   selected = histories.get(rule["id"], [])
   new = retro_opportunities(selected, since, synthetic_sessions(connection)) if selected or problems else None
   rows = connection.execute(
@@ -5799,6 +5798,7 @@ def rule_query(connection, repo, path, quote, since, retro=None):
   return {
     **base, **extra, "found": True, "status": status,
     **({"legacy_pending": pending} if pending else {}),
+    **({"skipped_observations": len(unmatched[None])} if unmatched.get(None) else {}),
     **({"label": "尚未分析"} if status == "not_analyzed" else {}),
     "violating_sessions": len({item["session_id"] for item in kept}) if status in ("analyzed", "partial") else None,
     "violations": kept, "coverage": coverage, "unresolved_time": unresolved,
@@ -5814,8 +5814,9 @@ def cmd_rule_violations(args):
   connection = read_connection(args)
   repo = Path(args.rules_repo).expanduser()
   try:
-    retro = retro_rule_evidence(repo, args.retro_store)
-    result = rule_query(connection, repo, args.rule_path, args.rule_quote, since, retro)
+    unmatched = {}
+    histories, problems = retro_rule_evidence(repo, args.retro_store, unmatched=unmatched)
+    result = rule_query(connection, repo, args.rule_path, args.rule_quote, since, (histories, problems, unmatched))
   finally:
     if connection is not None:
       connection.close()

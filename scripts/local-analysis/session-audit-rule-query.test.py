@@ -6,7 +6,9 @@
 不讀正式 state、摩擦檔或累積庫。
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -17,6 +19,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).parent
 AUDIT = HERE / "session-audit.py"
@@ -77,6 +80,72 @@ def audit_module():
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   return module
+
+
+class RetroEvidenceScopeTest(QueryBase):
+  """對不到現行規則的 Retro 觀察，不得連累其他規則。"""
+
+  ALPHA = "- ALPHA_RULE 使用 ?? 而非 || 做 value fallback"
+  BETA = "- BETA_RULE 使用 2 空格縮排"
+
+  def anchor(self, change, quote):
+    return {"change_id": change, "path": str(self.fx.rules_repo / "CLAUDE.md"), "quote": quote, "effective_at": EFFECTIVE}
+
+  def seen(self, change, number, session):
+    return [{
+      "id": f"observation:{change}-{number}", "observation_id": f"{change}-{number}", "change_id": change,
+      "event_time": f"2026-10-12T0{number}:00:00Z", "event_key": f"call-{change}-{number}", "session": session,
+      "loaded": "loaded", "basis": "instructions_attachment", "outcome": "recurrence",
+      "evidence": {"session": session, "source_line": number, "quote": "原文"},
+    }]
+
+  def ask(self, quote, anchors, observations, incomplete=()):
+    module = audit_module()
+    payload = json.dumps({"anchors": anchors, "observations": observations, "incomplete_batches": list(incomplete)})
+    real = module.subprocess.run
+
+    def run(command, *args, **kwargs):
+      if any(str(part).endswith("retro-store.py") for part in command):
+        return subprocess.CompletedProcess(command, 0, payload, "")
+      return real(command, *args, **kwargs)
+
+    out = io.StringIO()
+    argv = ["session-audit.py", "rule-violations", "--state", str(self.root / "no-state"), "--rules-repo", str(self.fx.rules_repo),
+            "--rule-path", str(self.fx.rules_repo / "CLAUDE.md"), "--rule-quote", quote, "--since", EFFECTIVE]
+    with mock.patch.object(module.subprocess, "run", run), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+      self.assertIn(module.main(), (0, None))
+    return json.loads(out.getvalue())
+
+  def alpha(self):
+    return [self.anchor("alpha", self.ALPHA)], [self.seen("alpha", n, f"s{n}") for n in (1, 2, 3)]
+
+  def test_observations_of_a_rewritten_rule_do_not_block_other_rules(self):
+    anchors, seen = self.alpha()
+    anchors.append(self.anchor("old", "- 早就改寫掉的舊條文"))
+    seen += [self.seen("old", 4, "s4"), self.seen("no-anchor", 5, "s5")]
+    out = self.ask(self.ALPHA, anchors, seen)
+    self.assertEqual((out["status"], out["violating_sessions"]), ("partial", 3))
+    self.assertEqual(out["retro_evidence"]["problems"], [])
+    self.assertEqual(out["skipped_observations"], 2)
+
+  def test_fragment_observations_hold_back_only_the_rule_they_touch(self):
+    anchors, seen = self.alpha()
+    anchors.append(self.anchor("piece", "BETA_RULE 使用"))
+    seen.append(self.seen("piece", 4, "s4"))
+    self.assertEqual(self.ask(self.ALPHA, anchors, seen)["status"], "partial")
+    beta = self.ask(self.BETA, anchors, seen)
+    self.assertEqual((beta["status"], beta["violating_sessions"]), ("needs_review", None))
+    self.assertEqual(beta["retro_evidence"]["problems"], ["unresolved-rule-observation:piece-4"])
+
+  def test_fragment_observations_from_before_the_change_are_ignored(self):
+    anchors, seen = self.alpha()
+    anchors.append(self.anchor("piece", "ALPHA_RULE 使用"))
+    seen.append([{**self.seen("piece", 4, "s4")[0], "event_time": "2026-10-01T00:00:00Z"}])
+    self.assertEqual(self.ask(self.ALPHA, anchors, seen)["status"], "partial")
+
+  def test_half_ingested_store_still_needs_review(self):
+    out = self.ask(self.ALPHA, *self.alpha(), incomplete=["run-1"])
+    self.assertEqual((out["status"], out["violating_sessions"]), ("needs_review", None))
 
 
 class SinglePassLookupTest(unittest.TestCase):
