@@ -361,7 +361,7 @@ if __name__ == "__main__":
   main_only.add_argument("--kind", choices=sorted(ISSUE_KINDS), default="rule_violation")
   main_only.add_argument("--requirement-line", type=int, help="the independently checked earlier user or rule-load line in the original session")
   main_only.add_argument("--requirement-quote", help="verbatim text of the earlier requirement")
-  main_only.add_argument("--rule-source", help="exact rule file path from the original instructions attachment, not the current file")
+  main_only.add_argument("--rule-source", help="exact rule file path from the original instructions attachment, or output-styles/<name>.md for a loaded output style; not the current file")
   main_only.add_argument("--rule", default="")
   main_only.add_argument("--rule-family", choices=sorted(FAMILIES), default="unclassified")
   main_only.add_argument("--supersedes", type=int, help="latest ledger line for this correction, from report")

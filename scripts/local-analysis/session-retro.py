@@ -6045,7 +6045,16 @@ def rule_loads(rows, before, source_path=None):
   loads = []
   for number, row, _ in rows:
     attachment = row.get("attachment") if row else None
-    if number >= before or not isinstance(attachment, dict) or attachment.get("type") != "instructions":
+    if number >= before or not isinstance(attachment, dict):
+      continue
+    if source_path and attachment.get("type") == "output_style_instructions":
+      # An output style records its name, not its path, so it only answers for output-styles/<name>.md.
+      style = attachment.get("style") if isinstance(attachment.get("style"), dict) else {}
+      path = Path(source_path)
+      if path.parent.name == "output-styles" and path.name == f"{style.get('name')}.md" and isinstance(style.get("prompt"), str):
+        loads.append((number, row.get("timestamp"), [style["prompt"]]))
+      continue
+    if attachment.get("type") != "instructions":
       continue
     files = attachment.get("files")
     texts = [file["content"] for file in files if isinstance(file, dict) and isinstance(file.get("content"), str)
