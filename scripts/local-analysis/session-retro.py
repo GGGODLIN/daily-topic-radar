@@ -2259,8 +2259,10 @@ def preview_lines(plan, preview, shown_sessions, supplemental):
   if "condensed" in reading:
     sampled = reading["full_text_samples"]
     picks = len({u["sample_of"] for s in shown_sessions for u in s["shards"] if "sample_of" in u})
+    lookup = ("背景閱讀席只能讀附件，未附原文無法自行回查，疑點列為待查"
+              if preview["models"]["read"].startswith("openai-background/") else "可疑處回原文查")
     lines.append(f"讀法：一般單位讀濃縮版，每筆工具輸入和輸出只留頭尾共 {reading['condensed']['keep_chars']:,} 字，"
-                 f"對話壓縮摘要略過，可疑處回原文查；另從有略過內容的單位抽 {picks} 個讀全文比對，"
+                 f"對話壓縮摘要略過，{lookup}；另從有略過內容的單位抽 {picks} 個讀全文比對，"
                  f"全文抽查 {sampled['units']:,} 個單位、{sampled['pages']:,} 頁")
   if reading.get("explicit_reread"):
     lines.append("重讀：本批是你明選的重讀")

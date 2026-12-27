@@ -528,6 +528,22 @@ class RetroCLI(unittest.TestCase):
     self.assertNotIn('{"', text)
     self.assertNotIn(plan["sessions"][0]["session"] + '"', text)
 
+  def test_condensed_preview_limits_source_lookup_to_readers_with_tools(self):
+    for model in ("group/gpt-sol:high[1m]", "openai-background/gpt-6.2-sol:high[8h]"):
+      with self.subTest(model=model):
+        path, _ = self.prepare(self.condensed_rows(), read_model=model)
+        preview = self.cli("preview", "--plan", path)["preview"]
+        text = preview["presentation"]
+        self.assertIn("全文抽查 1 個單位", text)
+        self.assertIn(preview["replies"]["approve"], text)
+        self.assertIn(preview["replies"]["cancel"], text)
+        if model.startswith("openai-background/"):
+          self.assertIn("背景閱讀席只能讀附件，未附原文無法自行回查，疑點列為待查", text)
+          self.assertNotIn("可疑處回原文查", text)
+        else:
+          self.assertIn("可疑處回原文查", text)
+          self.assertNotIn("只能讀附件", text)
+
   def test_tool_reference_in_a_tool_result_is_read_as_text(self):
     rows = [user("find the tool"),
             assistant([{"type": "tool_use", "id": "search", "name": "ToolSearch", "input": {"query": "select:Lookup"}}]),
@@ -1222,6 +1238,17 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(day["default_estimated_pages"], 1)
     self.assertEqual(day["default_window_estimated_pages"], 1)
     self.assertEqual(day["long_sessions"], [])
+
+  def test_inventory_distinguishes_identical_queued_text_by_sender(self):
+    # 訊息內文沒有前綴時，只能由附件辨認發話者。
+    for kind, text in (("peer", "fixture text"), ("human", "fixture text"),
+                       ("task-notification", "fixture notice")):
+      self.source(kind, [{"type": "attachment", "timestamp": RECENT, "attachment": {
+        "type": "queued_command", "prompt": text, "commandMode": "prompt", "origin": {"kind": kind},
+      }}])
+    _, data = self.inventory()
+    actual = {row["session"]: row["human_typed"] for row in data["sessions"]}
+    self.assertEqual(actual, {"human": True, "peer": False, "task-notification": False})
 
   def test_inventory_uses_queued_attachment_origin_without_losing_short_or_legacy_replies(self):
     def queued_reply(text, **fields):
