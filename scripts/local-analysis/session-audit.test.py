@@ -3347,6 +3347,14 @@ class SessionAuditCliTest(unittest.TestCase):
 
     backtick_pass = "quality_check exit0 `all_pass=True` hard-fail 全 PASS"
     self.assertEqual(mod.redact_text(backtick_pass), backtick_pass, "backtick all_pass=True was over-redacted")
+    for kept_count in ("設 `max_tokens=4096`，39 個檔案", "max_tokens=4096，後文還在", "`max_tokens: 4096`。下一句"):
+      self.assertEqual(mod.redact_text(kept_count), kept_count, "token count before CJK punctuation was over-redacted")
+    self.assertEqual(
+      mod.redact_text("`max_tokens=4096`，DB_PASS=DemoSecret99"), "`max_tokens=4096`，DB_PASS=[REDACTED]",
+    )
+    for not_a_count in ("max_tokens=4096DemoSecret99，後文", "`DB_PASS=4096`，後文", "api_token=DemoSecret99，後文"):
+      self.assertNotIn("4096", mod.redact_text(not_a_count))
+      self.assertNotIn("DemoSecret99", mod.redact_text(not_a_count))
     backtick_secret = "check `DB_PASS=True` and `DB_PASS=DemoSecret99`"
     backtick_secret_out = mod.redact_text(backtick_secret)
     self.assertEqual(backtick_secret_out, "check `DB_PASS=[REDACTED]` and `DB_PASS=[REDACTED]`")
@@ -3816,8 +3824,7 @@ class SessionAuditCliTest(unittest.TestCase):
     )
     self.assertIn('"render_pass": "[REDACTED]"', mod.redact_obj({"content": '{\n  "render_pass": true\n}'})["content"])
     out = mod.redact_text("（`DEMO_MAX_TOKENS=4096`，來源：測試設定）")
-    self.assertIn("DEMO_MAX_TOKENS=[REDACTED]", out)
-    self.assertNotIn("，來源：", out)
+    self.assertEqual(out, "（`DEMO_MAX_TOKENS=4096`，來源：測試設定）")
     # 真正的憑證值仍要遮，缺口不能靠放寬這些規則來補。
     self.assertEqual(mod.redact_text("TOKEN=D3moCredential42"), "TOKEN=[REDACTED]")
     self.assertEqual(mod.redact_text("RECOVERY_TOKENS=58294173"), "RECOVERY_TOKENS=[REDACTED]")

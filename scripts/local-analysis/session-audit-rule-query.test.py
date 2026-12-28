@@ -452,7 +452,7 @@ class RuleQueryTest(QueryBase):
 
   def test_rules_instruction_declares_language_path_and_batch_menu_exemptions(self):
     text = self.fx.audit.RULES_INSTRUCTION
-    self.assertIn("中途伴隨工具呼叫的英文過場短句與 subagent 內部過場豁免繁體中文要求", text)
+    self.assertIn("中途伴隨工具呼叫的英文過場短句與 subagent 內部過場均豁免繁體中文要求", text)
     self.assertNotIn("此判讀不豁免其他仍適用的語言", text)
     for token in ("遠端／容器內路徑", "已刪除路徑", "私鑰與內部狀態檔", "self-closeout", "/daily-local", "/retro-workflow"):
       self.assertIn(token, text)

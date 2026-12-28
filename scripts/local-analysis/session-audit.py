@@ -619,6 +619,7 @@ TOKEN_COUNT_KEY_RE = re.compile(
   r"|TOKENS?_(?:LIMIT|BUDGET|CAP|RESERVE|COUNT|USED|SPENT|REMAINING|TOTAL|MAX|MIN))$"
 )
 NON_NEG_INT_STR_RE = re.compile(r"^(?:0|[1-9]\d{0,11})$")
+COUNT_BEFORE_CJK_PUNCT_RE = re.compile(r"^(0|[1-9]\d{0,11})(`?[，。、；：！？）」』】].*)$", re.DOTALL)
 BOOL_LITERAL_RE = re.compile(r"^(?:true|false)$", re.IGNORECASE)
 PHONE_OBJ_KEY_RE = re.compile(r"^(?:(?:[A-Z0-9]+_)*(?:PHONE|MOBILE|CELL|TELEPHONE)|TEL)(?:_NUMBER)?$")
 COMPACT_PHONE_VAL_RE = re.compile(r"^\+?\d(?:[\d -]{6,15}\d|\d{7,14})$")
@@ -999,6 +1000,10 @@ def redact_text(value):
         return match.group(0)
       # 沒引號的值可能還包著另一個賦值（`client = Client(api_key=...)`），整段放行會連裡面的憑證一起漏掉。
       return f"{key_name}{sep}{ASSIGNMENT_RE.sub(replace_assignment, raw_val)}"
+    # 中文標點不會切斷賦值的值，`max_tokens=4096`，39 個檔案 會整段被當成值；計數欄位只留開頭的數字，其餘照樣掃憑證。
+    count = COUNT_BEFORE_CJK_PUNCT_RE.match(raw_val)
+    if count and is_exempt_sensitive_value(key_name, count.group(1), raw_text=True):
+      return f"{key_name}{sep}{count.group(1)}{ASSIGNMENT_RE.sub(replace_assignment, count.group(2))}"
     # Markdown 行內程式碼反引號（如 `` `all_pass=True` ``）會在值末附帶未成對反引號；先剝回尾綴再判豁免，避免誤遮並保留反引號邊界。
     tail = ""
     if raw_val.endswith("`") and raw_val.count("`") % 2 == 1:
