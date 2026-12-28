@@ -364,6 +364,22 @@ SLASH_MEMORY_OVERVIEW_REPORT='101 sessions / 272 commits / 91 個新／更新 me
 ### 斜線連接新／更新 memory 總覽行的匿名主題
 驗證新／更新 memory 與括號補充 repo 並存時不會被誤判成前言拒收。'
 
+COUNTER_WORD_OVERVIEW_REPORT='62 場 CC session / 420 筆 commit / 58 個新增或更新的 memory 條目 / 跨 38 個 repo
+
+## 2026-09-08
+
+### 量詞用場與筆的總覽行匿名主題
+2026-12-29 模型把 session 的量詞寫成「場」，整份日報被當成沒有正文拒收。'
+
+COUNTER_WORD_TITLED_REPORT='62 場 CC session / 420 筆 commit / 58 個新增或更新的 memory 條目 / 跨 38 個 repo
+
+# Daily Recap
+
+## 2026-09-08
+
+### 量詞總覽行在標題之前的匿名主題
+總覽行走嚴格比對，與沒有標題時的寬鬆比對分開驗。'
+
 PREFACE='先整理四條來源，完成後再輸出報告。'
 CLOSING='以上是今日整理。'
 PROGRESS='正在核對來源，報告還沒寫。'
@@ -464,6 +480,12 @@ assert_status preface-then-report "$STREAM_STATUS" 0
 assert_file_has "$STREAM_OUT" '路由測試用的匿名主題'
 assert_file_lacks "$STREAM_OUT" '先整理四條來源'
 assert_file_lacks "$STREAM_OUT" '以上是今日整理。'
+
+for counter_report in "$COUNTER_WORD_OVERVIEW_REPORT" "$COUNTER_WORD_TITLED_REPORT"; do
+  run_stream_case counter-word-overview "" "$preface_block" "$(assistant_event "$counter_report")" "$closing_block" "$closing_result"
+  assert_status counter-word-overview "$STREAM_STATUS" 0
+  assert_file_has "$STREAM_OUT" '62 場 CC session / 420 筆 commit'
+done
 
 run_stream_case overview-opening "" "$preface_block" "$overview_block" "$closing_block" "$closing_result"
 assert_status overview-opening "$STREAM_STATUS" 0
