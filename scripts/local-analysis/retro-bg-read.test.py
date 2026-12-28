@@ -34,14 +34,30 @@ class BackgroundReading(unittest.TestCase):
         path = Path(tmp) / name
         path.write_text(text, encoding="utf-8")
         files.append(str(path))
-      body = bg.request_body("shared", "prompt", files, "high", "8h")
+      body = bg.request_body("gpt-6.3-astra", "shared", "prompt", files, "high", "8h")
       sent = retro.sent_text(body)
       for path in files:
         self.assertIn(Path(path).read_text(encoding="utf-8"), sent)
       self.assertEqual(body["input"][0]["content"][0]["prompt_cache_breakpoint"], {"mode": "explicit"})
       self.assertEqual(body["background_options"], {"completion_window": "8h"})
       self.assertTrue(body["background"])
-      self.assertNotIn("background_options", bg.request_body("shared", "prompt", files, "high", "soonest"))
+      self.assertEqual(body["model"], "gpt-6.3-astra")
+      self.assertNotIn("background_options", bg.request_body("gpt-6.3-astra", "shared", "prompt", files, "high", "soonest"))
+
+  def test_only_the_confirmed_model_effort_and_window_can_be_sent(self):
+    def plan(read):
+      return {"models": {"read": read}, "efforts": {"read": "high"}}
+
+    for model in retro.BACKGROUND_MODELS:
+      confirmed = plan(f"openai-background/{model}:high[8h]")
+      self.assertEqual(retro.background_model(confirmed, "8h"), model)
+      with self.assertRaises(retro.Invalid):
+        retro.background_model(confirmed, "2h")
+      with self.assertRaises(retro.Invalid):
+        retro.background_model(plan(f"openai-background/{model}:max[8h]"), "8h")
+    for read in ("openai-background/other-model:high[8h]", "group/gpt-astra:high[1m]"):
+      with self.assertRaises(retro.Invalid):
+        retro.background_model(plan(read), "8h")
 
   def test_repair_request_sends_the_failed_report_errors_and_every_page(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -50,7 +66,7 @@ class BackgroundReading(unittest.TestCase):
       report = Path(tmp) / "s01-u01.json"
       report.write_text('{"unit": "s01-u01", "findings": []}', encoding="utf-8")
       prompt = bg.repair_prompt("seat prompt", ["quote is not a contiguous source block match (source_line=1)"])
-      body = bg.request_body("shared", prompt, [str(page), str(report)], "high", "soonest")
+      body = bg.request_body("gpt-6.3-astra", "shared", prompt, [str(page), str(report)], "high", "soonest")
       sent = retro.sent_text(body)
       self.assertIn(report.read_text(encoding="utf-8"), sent)
       self.assertIn(page.read_text(encoding="utf-8"), sent)
@@ -71,7 +87,7 @@ class BackgroundReading(unittest.TestCase):
     page.write_text("[line=1] hello\nEND_PAGE", encoding="utf-8")
     item = {"unit": "s01-u01", "session": "s", "report_path": str(Path(tmp).resolve() / "reports/s01-u01.json")}
     request = out / "requests/s01-u01.json"
-    bg.save(request, bg.request_body("shared", "prompt", [str(page)], "high", "8h"))
+    bg.save(request, bg.request_body("gpt-6.3-astra", "shared", "prompt", [str(page)], "high", "8h"))
     state = {"s01-u01": {"attempt": "a", "status": "queued", "window": "8h", "request_path": str(request)}}
     response = {"id": "resp_1", "status": "completed", "usage": {},
                 "output": [{"type": "message", "content": [{"type": "output_text", "text": reply}]}]}

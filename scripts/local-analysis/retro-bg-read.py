@@ -22,9 +22,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 API = "https://api.openai.com/v1/responses"
-MODEL = "gpt-6.2-sol"
 MAX_OUTPUT = 128000
-LONG_CONTEXT = 272_000  # above this Sol bills the whole request at 2x input and 1.5x output
+LONG_CONTEXT = 272_000  # above this Sol and Astra bill the whole request at 2x input and 1.5x output
 MATERIALITY = Path.home() / ".claude/references/mechanism-iteration-materiality.md"
 TERMINAL = {"completed", "failed", "cancelled", "incomplete"}
 POLL_S = 60
@@ -105,9 +104,9 @@ def unit_files(item):
   return [item["packet_path"], *roster, *packet["request_index_pages"], *pages], pages + list(packet["request_index_pages"])
 
 
-def request_body(shared, prompt, files, effort, window):
+def request_body(model, shared, prompt, files, effort, window):
   text = prompt + "\n\n" + OVERRIDE + "\n\n" + "".join(block(p, Path(p).read_text(encoding="utf-8")) for p in files)
-  body = {"model": MODEL, "reasoning": {"effort": effort}, "max_output_tokens": MAX_OUTPUT,
+  body = {"model": model, "reasoning": {"effort": effort}, "max_output_tokens": MAX_OUTPUT,
           "prompt_cache_options": {"mode": "explicit"},
           "input": [{"role": "developer", "content": [{"type": "input_text", "text": shared,
                                                        "prompt_cache_breakpoint": {"mode": "explicit"}}]},
@@ -262,6 +261,7 @@ def run_reading(a, retro, plan_path, plan, run):
   if not a.count_only:
     retro.atomic_json(mapping_path, {**mapping, **{attempt: str(out) for attempt in attempt_ids}})
   effort = args["effort"]
+  model = retro.background_model(plan, a.window)
   shared, shared_files = shared_material(args, run)
   key = api_key()
   if not key:
@@ -297,12 +297,12 @@ def run_reading(a, retro, plan_path, plan, run):
     if a.repair and Path(item["report_path"]).is_file():
       prompt = repair_prompt(prompt, errors[unit])
       files = files + [item["report_path"]]
-    body = request_body(shared, prompt, files, effort, a.window)
+    body = request_body(model, shared, prompt, files, effort, a.window)
     if (isinstance(counts.get(unit), int) and status not in {"rejected", "failed", "incomplete"}) or status in {"queued", "in_progress", "readback"}:
       bodies[unit] = (body, shared_files + files)
       continue
     require_current_approval()
-    status, got = call("POST", API + "/input_tokens", key, {"model": MODEL, "input": body["input"]})
+    status, got = call("POST", API + "/input_tokens", key, {"model": model, "input": body["input"]})
     tokens = got.get("input_tokens") if status == 200 else None
     counts[unit] = tokens
     bodies[unit] = (body, shared_files + files)

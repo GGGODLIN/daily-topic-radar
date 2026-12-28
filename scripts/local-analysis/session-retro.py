@@ -3431,6 +3431,17 @@ def default_concurrency(models):
   return 2 if google else 8
 
 
+BACKGROUND_MODELS = ("gpt-6.2-sol", "gpt-6.3-astra")
+
+
+def background_model(plan, window):
+  """The model the human confirmed for discounted background reading, for this effort and completion window only."""
+  confirmed = {f"openai-background/{name}:{plan['efforts']['read']}[{window}]": name for name in BACKGROUND_MODELS}
+  model = confirmed.get(plan["models"]["read"])
+  require(model is not None, "reading confirmation does not cover this background model or window")
+  return model
+
+
 def build_stage_args(args, plan, run):
   require(not args.critic_parts or args.stage == "verify", "critic parts require verify stage")
   require(args.stage == "reading" or not (args.approval_line or args.background_window), "reading confirmation is for the reading stage")
@@ -3438,8 +3449,7 @@ def build_stage_args(args, plan, run):
     verify_reading_confirmation(plan, args.approval_line)
     model = plan["models"]["read"]
     if args.background_window:
-      expected_model = f"openai-background/gpt-6.2-sol:{plan['efforts']['read']}[{args.background_window}]"
-      require(model == expected_model, "reading confirmation does not cover this background model or window")
+      background_model(plan, args.background_window)
     else:
       require(not model.startswith("openai-background/"), "reading confirmation is for the background entry")
   critic_context = None
