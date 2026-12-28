@@ -939,6 +939,9 @@ def inventory_record(encoded, cutoff):
   return row, stamp, is_active, len(line) - encoded.endswith(b"\n"), None
 
 
+TOUCHED_SOURCE = "source-changed-during-freeze"
+
+
 def frozen_lines(source, extent, limits):
   try:
     with source.open("rb", buffering=128 * 1024) as handle:
@@ -954,8 +957,11 @@ def frozen_lines(source, extent, limits):
         remaining -= len(encoded)
         yield encoded
       final = os.fstat(handle.fileno())
-      if remaining or final.st_size < extent.st_size or (final.st_size == extent.st_size and final.st_mtime_ns != extent.st_mtime_ns):
-        limits.append({"line": None, "reason": "source-changed-during-freeze"})
+      if remaining or final.st_size < extent.st_size:
+        # What the source lost cannot be recovered by reading it again, so finish never rechecks this one.
+        limits.append({"line": None, "reason": "source-shrunk-during-freeze"})
+      elif final.st_size == extent.st_size and final.st_mtime_ns != extent.st_mtime_ns:
+        limits.append({"line": None, "reason": TOUCHED_SOURCE})
   except OSError:
     limits.append({"line": None, "reason": "source-unavailable-during-freeze"})
 
@@ -6882,11 +6888,50 @@ def review_results(args):
   return main_item_review(cross, validation, parts)
 
 
+def touched_sources_fully_read(plan, run, sessions):
+  """Whether every source touched while it was copied still holds exactly the events this run read, up to the cutoff."""
+  canonical = canonical_for_plan(load(run / "canonical.json"), plan)
+  audit = sanitizer()
+  start, cutoff = moment(plan["window_start"]), moment(plan["cutoff"])
+
+  def observed(events):
+    return {(event_key(event), event_version(event)) for event in events}
+
+  with tempfile.TemporaryDirectory(prefix=".retro-recheck-", dir=run) as temporary:
+    for number, session in enumerate(sessions):
+      source = Path(session["source"])
+      try:
+        row, _ = scan_session(source, Path(temporary) / f"{number}.jsonl", cutoff, source.stat())
+      except OSError:
+        return False
+      if row["limitations"] or row["session"] != session["session"]:
+        return False
+      events, _ = review_events(row, audit, cutoff, start)
+      read = observed(canonical.get(session["session"], []))
+      # Older context is only partly kept in the run, so completeness is judged inside the window.
+      if not observed(e for e in events if moment(e["event_time"]) >= start) <= read or not read <= observed(events):
+        return False
+  return True
+
+
+def unresolved_source_gaps(plan, run):
+  limited = [session for session in plan["sessions"] if session.get("limitations")]
+  gaps = plan.get("coverage", {}).get("source_gaps") or []
+  if not limited and not gaps:
+    return False
+  names = {session["session"] for session in limited}
+  # 2026-12-27: a run whose 160 readings all passed was refused because one file's mtime moved during the copy.
+  only_touched = (all(session.get("origin_category") != "subagent" and limit["reason"] == TOUCHED_SOURCE
+                      for session in limited for limit in session["limitations"])
+                  and all(gap["reason"] == TOUCHED_SOURCE and gap["session"] in names for gap in gaps))
+  return not only_touched or not touched_sources_fully_read(plan, run, limited)
+
+
 def finish(args):
   plan, run = plan_context(args.plan)
   unresolved_unknown = [u for u in plan.get("unknown", []) if plan.get("captured_at") or not is_resolved_non_human_unknown(u)]
-  require(not any(s.get("limitations") for s in plan["sessions"]) and not unresolved_unknown
-          and not plan.get("coverage", {}).get("source_gaps"), "source parsing or classification gaps prevent complete coverage")
+  require(not unresolved_unknown and not unresolved_source_gaps(plan, run),
+          "source parsing or classification gaps prevent complete coverage")
   if plan.get("subagents"):
     require(not blocking_subagent_gaps(plan), "subagent evidence gaps prevent complete coverage")
     reading = prior_validation(plan, run, "reading")

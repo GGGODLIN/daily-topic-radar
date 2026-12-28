@@ -1890,6 +1890,61 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(after["coverage"]["continuous_cutoff"], second)
     print("frozen", json.dumps({"selected": frozen_dispatch, "next": summary["coverage"], "finish": failure}))
 
+  def test_freeze_tells_a_touched_source_from_a_shrunk_one(self):
+    retro = self.retro()
+    path = self.source("moving", [user("first", RECENT), user("second", RECENT)])
+    extent = path.stat()
+    os.utime(path, ns=(extent.st_atime_ns, extent.st_mtime_ns + 1_000_000))
+    touched = []
+    self.assertEqual(b"".join(retro.frozen_lines(path, extent, touched)), path.read_bytes())
+    self.assertEqual([limit["reason"] for limit in touched], ["source-changed-during-freeze"])
+    extent = path.stat()
+    os.truncate(path, extent.st_size - 10)
+    shrunk = []
+    list(retro.frozen_lines(path, extent, shrunk))
+    self.assertEqual([limit["reason"] for limit in shrunk], ["source-shrunk-during-freeze"])
+
+  def test_finish_accepts_a_source_touched_during_freeze_only_when_nothing_was_missed(self):
+    first = "2026-06-01T12:00:00Z"
+    before, late = "2026-06-01T11:00:00Z", "2026-06-02T12:00:00Z"
+    rows = [user("older context", "2026-05-30T10:00:00Z", uuid="old"), user("read this", before, uuid="a"),
+            assistant("done", before, uuid="b")]
+
+    def flagged(name, reason):
+      source = self.source(name, rows)
+      path, _ = self.coverage_inventory(first)
+      data = json.loads(path.read_text())
+      row = next(row for row in data["sessions"] if row["session"] == name)
+      row["limitations"] = [{"line": None, "reason": reason}]
+      dump(path, data)
+      plan, summary = self.coverage_plan(path, "day")
+      self.assertEqual([gap["reason"] for gap in summary["coverage"]["source_gaps"]], [reason])
+      return source, plan
+
+    _, shrunk = flagged("shrunk", "source-shrunk-during-freeze")
+    self.assertIn("gaps prevent complete", self.coverage_finish(shrunk, code=2)["error"])
+    (self.projects / "work/shrunk.jsonl").unlink()
+    source, plan = flagged("touched", "source-changed-during-freeze")
+    original = source.read_text()
+    altered = {
+      "changed event": [*rows[:2], assistant("done differently", before, uuid="b")],
+      "vanished event": rows[:2],
+      "unreadable event": rows + [user("no time", None, uuid="d")],
+    }
+    self.source("touched", rows + [user("written before the cutoff but never read", before, uuid="c")])
+    self.assertIn("gaps prevent complete", self.coverage_finish(plan, code=2)["error"])
+    for name, records in altered.items():
+      with self.subTest(name):
+        self.source("touched", records)
+        self.assertIn("gaps prevent complete", self.cli("finish", "--plan", plan, code=2)["error"])
+    source.unlink()
+    self.assertIn("gaps prevent complete", self.cli("finish", "--plan", plan, code=2)["error"])
+    self.assertFalse((plan.parent / "completion.json").exists())
+    source.write_text(original + json.dumps(user("after the cutoff", late, sessionId="touched", uuid="e")) + "\n")
+    self.assertEqual(self.cli("finish", "--plan", plan)["status"], "complete")
+    _, after = self.coverage_inventory(first)
+    self.assertEqual(after["coverage"]["continuous_cutoff"], first)
+
   def test_coverage_finish_does_not_reclassify_from_post_freeze_append(self):
     first = "2026-06-01T12:00:00Z"
     self.source("human", [user("confirmed", first)])
