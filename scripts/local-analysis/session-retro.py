@@ -15,12 +15,13 @@ import pwd
 import random
 import re
 import signal
+import sqlite3
 import sys
 import tempfile
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta, timezone
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 from uuid import uuid4
 
@@ -307,18 +308,18 @@ def read_coverage_completion(path):
   proof = data.get("coverage")
   inline = isinstance(proof, dict) and isinstance(proof.get("events"), list) and isinstance(proof.get("preexisting"), list)
   split = isinstance(proof, dict) and isinstance(proof.get("events_path"), str) and proof["events_path"] == COVERAGE_EVENTS
-  require(isinstance(proof, dict) and proof.get("version") == 1 and isinstance(proof.get("scope"), dict) and (inline or split),
+  require(isinstance(proof, dict) and isinstance(proof.get("scope"), dict)
+          and ((proof.get("version") == 1 and (inline or split)) or proof.get("version") == 2),
           "completion lacks continuous coverage evidence")
   start, end = moment(data["window_start"]), moment(data["cutoff"])
   intervals = [(moment(lo), moment(hi)) for lo, hi in proof["intervals"]]
   require(start <= end and all(start <= lo <= hi <= end for lo, hi in intervals), "invalid completed window")
-  # Events are checked when a selection reads them (coverage_events); frontier and status need only the intervals.
+  # Status needs only the intervals. Selection must also open the matching progress index.
   return {**proof, "start": start, "end": end, "intervals": intervals, "anchor": moment(proof["anchor"]),
           "captured_at": moment(proof["captured_at"]), "receipt": str(path)}
 
 
-# 2026-12-21: one first-run completion.json held every event's text inline and reached 4.6 GB, and each store summary
-# re-read it whole (F51, F57). Events now sit beside the receipt and are read only when a selection compares them.
+# The legacy split file can contain several GB of text. Only migration may open it.
 COVERAGE_EVENTS = "coverage-events.json"
 SAMPLED_OUT_EVENTS = "coverage-sampled-out.json"
 
@@ -387,20 +388,112 @@ def event_arrays(handle):
   require(not peek(), "trailing data after event arrays")
 
 
-def coverage_events(record):
-  if "events" in record and "preexisting" in record:
+def progress_path(run):
+  # The archiver moves each run's large files but retains completion.json. Keep its index outside the run.
+  return run.parent / ".coverage-progress" / (run.name + ".sqlite3")
+
+
+def progress_identity(event):
+  identity = event["source_identity"]
+  require(isinstance(identity, list) and identity, "invalid covered event")
+  if identity[0] == "unkeyed":
+    # Without a stable record ID, only the original position, time and role are available across runs.
+    return (*identity, event["source_line"], event["event_time"], event["label"])
+  return tuple(identity)
+
+
+def progress_counts(record):
+  return {"event_count": record["event_count"], "preexisting_count": record["preexisting_count"]}
+
+
+def write_progress(run, end, arrays, expected=None, sources=None):
+  path = progress_path(run)
+  path.parent.mkdir(mode=0o700, exist_ok=True)
+  counts = {}
+  with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+    pending = Path(tmp) / path.name
+    pending.touch(mode=0o600)
+    with closing(sqlite3.connect(pending)) as db, db:
+      db.execute("CREATE TABLE batch (run TEXT, cutoff TEXT)")
+      db.execute("INSERT INTO batch VALUES (?, ?)", (run.name, iso(end)))
+      db.execute("CREATE TABLE chunks (session TEXT, reviewed INTEGER, n INTEGER, entries TEXT)")
+      for name, rows in arrays:
+        require(name in ("events", "preexisting") and name not in counts, "invalid completion coverage events")
+        counts[name] = 0
+        reviewed = name == "events"
+        for session, group in groupby(rows, key=lambda event: event["session"]):
+          entries = []
+          for event in group:
+            require(moment(event["event_time"]) <= end, "covered event after cutoff")
+            key = progress_identity(event)
+            # Only a previously reviewed event needs an original pointer if it disappears.
+            entries.append((key, event["source_line"], event["event_time"]) if reviewed else key)
+          db.execute("INSERT INTO chunks VALUES (?, ?, ?, ?)",
+                     (session, reviewed, len(entries), json.dumps(entries, separators=(",", ":"))))
+          counts[name] += len(entries)
+      require(set(counts) == {"events", "preexisting"}, "completion coverage events are missing")
+      result = {"event_count": counts["events"], "preexisting_count": counts["preexisting"]}
+      require(expected is None or result == expected, "coverage counts differ from receipt")
+      db.execute("CREATE INDEX by_session ON chunks(session, reviewed, n)")
+      if sources is not None:
+        db.execute("CREATE TABLE sources (metadata TEXT)")
+        db.executemany("INSERT INTO sources VALUES (?)", ((json.dumps(row),) for row in sources))
+    os.replace(pending, path)
+  return result
+
+
+@contextmanager
+def progress_reader(record):
+  run = Path(record["receipt"]).parent
+  path = progress_path(run)
+  require(path.is_file(), f"missing progress for {run.name}; " +
+          ("run migrate-coverage on its receipt" if record["version"] == 1 else "restore its progress index"))
+  with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    require(db.execute("SELECT run, cutoff FROM batch").fetchone() == (run.name, iso(record["end"])),
+            "progress belongs to another run")
+    counts = dict(db.execute("SELECT reviewed, sum(n) FROM chunks GROUP BY reviewed"))
+    require((counts.get(1, 0), counts.get(0, 0)) == (record["event_count"], record["preexisting_count"]),
+            "coverage counts differ from receipt")
+    yield db
+
+
+def migrate_coverage(args):
+  receipt = Path(args.receipt).resolve(strict=True)
+  run = receipt.parent
+  require(receipt.name == "completion.json", "expected a completion receipt")
+  with (run.parent / ".coverage.lock").open("a") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    record = read_coverage_completion(receipt)
+    require(record["version"] == 1 and "events_path" in record, "expected a split coverage receipt")
+    path = progress_path(run)
+    if not path.exists():
+      with (nullcontext(sys.stdin) if args.events_stdin else (run / COVERAGE_EVENTS).open(encoding="utf-8")) as handle:
+        write_progress(run, record["end"], event_arrays(handle), progress_counts(record))
+    with progress_reader(record) as db:
+      sessions, = db.execute("SELECT count(DISTINCT session) FROM chunks").fetchone()
+    return {"index": str(path), "sessions": sessions, "bytes": path.stat().st_size, **progress_counts(record)}
+
+
+def progress_entries(record, copied, uncopied):
+  if record["version"] == 1 and "events" in record:
     for name in ("events", "preexisting"):
       for event in record[name]:
-        yield name, event
-  else:
-    remaining = {"events", "preexisting"}
-    with (Path(record["receipt"]).parent / record["events_path"]).open(encoding="utf-8") as handle:
-      for name, rows in event_arrays(handle):
-        require(name in remaining, "invalid completion coverage events")
-        remaining.remove(name)
-        for event in rows:
-          yield name, event
-    require(not remaining, "completion coverage events are missing")
+        require(moment(event["event_time"]) <= record["end"], "covered event after cutoff")
+        yield (event["session"], *progress_identity(event)), event_pointer(event) if name == "events" else None
+    return
+  with progress_reader(record) as db:
+    # Check vanished sessions too, but never deserialize the backlog of untouched or sampled-out sessions.
+    reviewed = {s for s, in db.execute("SELECT DISTINCT session FROM chunks WHERE reviewed = 1")}
+    for session in sorted(copied | (reviewed - uncopied)):
+      for checked, n, payload in db.execute("SELECT reviewed, n, entries FROM chunks WHERE session = ?", (session,)):
+        entries = json.loads(payload)
+        require(len(entries) == n, "incomplete session progress")
+        if checked:
+          for key, line, stamp in entries:
+            yield (session, *key), {"session": session, "source_line": line, "event_time": stamp}
+        else:
+          for key in entries:
+            yield (session, *key), None
 
 
 def split_inline_coverage(path):
@@ -849,26 +942,12 @@ def coverage_selection(data, scope, history, audit):
   # Sources last written before the frontier were deliberately not copied, not lost.
   uncopied = {row["session"] for row in sources if row["snapshot"] is None}
   verified = {}
-  known = {}
-  # A receipt written late cannot make an older snapshot replace a newer observed version.
+  known = set()
   for record in sorted(history, key=lambda r: r["captured_at"]):
-    reviewed = set()
-    for name, event in coverage_events(record):
-      require(isinstance(event, dict) and isinstance(event.get("source_identity"), list) and event["source_identity"],
-              "invalid covered event")
-      pointer = event_pointer(event)
-      key = event_key(event)
-      require(moment(event["event_time"]) <= record["end"], "covered event after cutoff")
-      if name == "events":
+    for key, pointer in progress_entries(record, copied, uncopied):
+      if pointer is not None:
         verified[key] = pointer
-      if event["session"] in copied:
-        # Within one receipt reviewed events win regardless of JSON field order. A later
-        # receipt may still carry a newer version of an event sampled out of that run.
-        if name == "events":
-          reviewed.add(key)
-        elif key in reviewed:
-          continue
-        known[key] = event_version(event)
+      known.add(key)
   present, reused = set(), set()
   current_versions = {}
   selected = []
@@ -890,12 +969,10 @@ def coverage_selection(data, scope, history, audit):
     if readable and omissions["unsupported_blocks"]:
       summary["source_gaps"].append(source_gap(row, "unsupported-visible-block"))
     for event in events:
-      key = event_key(event)
+      key = (event["session"], *progress_identity(event))
       stamp = moment(event["event_time"])
       version = event_version(event)
-      prior = known.get(key)
-      unchanged = prior == version
-      if not readable and not unchanged:
+      if not readable and key not in known:
         present.add(key)
         summary["source_gaps"].append({**event_pointer(event), "reason": "human-origin-unconfirmed"})
         continue
@@ -905,14 +982,14 @@ def coverage_selection(data, scope, history, audit):
         continue
       current_versions[key] = version
       present.add(key)
-      if unchanged:
+      if key in known:
         if stamp > start and key in verified:
           reused.add(row["session"])
         if readable:
           context.append({**event, "scope": "older"})
         continue
-      if prior is not None or stamp <= start or any(lo <= stamp <= hi for r in history for lo, hi in r["intervals"]):
-        summary["supplements"].append({**event_pointer(event), "kind": "correction" if prior is not None else "late-visible"})
+      if stamp <= start or any(lo <= stamp <= hi for r in history for lo, hi in r["intervals"]):
+        summary["supplements"].append({**event_pointer(event), "kind": "late-visible"})
       ordinary.append({**event, "scope": "window"})
     if ordinary:
       selected.append((row, ordinary, context, omissions))
@@ -991,6 +1068,7 @@ def scan_session(source, snapshot, cutoff, extent):
   estimated_chars = 0
   untimed = 0
   stamped = False
+  after_cutoff = False
   buffer_size = 128 * 1024
   # Create the private snapshot with 0600 atomically so there is no wider-mode window before chmod.
   snap_fd = os.open(snapshot if snapshot is not None else os.devnull, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1005,7 +1083,8 @@ def scan_session(source, snapshot, cutoff, extent):
           limits.append({"line": number, "reason": reason})
         untimed += reason == "activity-without-timestamp"
         # Without a reason, a non-blank row was dropped only because its timestamp is after the cutoff.
-        stamped = stamped or (reason is None and bool(encoded.strip()))
+        after_cutoff = after_cutoff or (reason is None and bool(encoded.strip()))
+        stamped = stamped or after_cutoff
         continue
       stamped = stamped or stamp is not None
       untimed += stamp is None
@@ -1050,6 +1129,9 @@ def scan_session(source, snapshot, cutoff, extent):
          "classification": category, "reasons": reasons,
          "activity": activities, "human_typed": human, "slash_only": human and slash_only, "limitations": limits,
          "estimated_chars": estimated_chars, "private_calls": sorted(private_calls)}
+  # A frozen prefix is not proof that the file has no more events when the next cutoff moves.
+  if not limits and not after_cutoff:
+    row["file_state"] = [extent.st_size, extent.st_mtime_ns]
   return row, latest_activity
 
 
@@ -1498,6 +1580,20 @@ def inventory(args):
           "coverage": data["coverage"], "subagents": data["subagents"]}
 
 
+def source_progress(history):
+  # A late finish must not replace a more recent observation of the same path.
+  sources = {}
+  for record in sorted(history, key=lambda r: r["captured_at"]):
+    if record["version"] == 1 and "events" in record:
+      continue
+    with progress_reader(record) as db:
+      if record["version"] == 2:
+        for metadata, in db.execute("SELECT metadata FROM sources"):
+          row = json.loads(metadata)
+          sources[row["source"]] = row
+  return sources
+
+
 def collect_inventory(args, root, cutoff, files, private):
   scope = coverage_scope(args, root)
   if args.projects_root is None:
@@ -1507,9 +1603,10 @@ def collect_inventory(args, root, cutoff, files, private):
   captured_at = iso(datetime.now(UTC))
   option_starts = [("day", cutoff - timedelta(days=1))]
   frontier = coverage_ranges(matching, cutoff)["continuous_cutoff"]
-  # A file last written before the verified frontier holds no event a later window can still need, so only
-  # newer files are copied; copying every transcript took about 85 GB on 2026-12-20.
   floor = None if getattr(args, "full_snapshot", False) or frontier is None else min(moment(frontier), cutoff - timedelta(days=1))
+  previous = source_progress(matching) if floor else {}
+  migrated = any("events_path" in record for record in matching)
+  cold = []
   jobs = []
   stem_counts = {}
   alias_names = {}
@@ -1537,14 +1634,22 @@ def collect_inventory(args, root, cutoff, files, private):
       continue
     if not source.is_file():
       continue
-    job_idx = len(jobs)
+    job_idx = len(jobs) + len(cold)
     snapshot = private / f"s{job_idx + 1:02d}.jsonl"
     if floor is not None and max(extent.st_mtime, newest_delegation(source)) < floor.timestamp():
-      snapshot = None
+      prior = previous.get(str(source))
+      if prior and prior.get("file_state") == [extent.st_size, extent.st_mtime_ns] and not possible_activity(prior, floor):
+        cold.append((job_idx, {**prior, "from_progress": True, "snapshot": None}, None, None))
+        continue
+      # Migrated event IDs have no file metadata yet. A restored file can preserve its old mtime.
+      if not previous and not (migrated and extent.st_ctime >= floor.timestamp()):
+        snapshot = None
     jobs.append((job_idx, source, snapshot, extent))
     stem_counts[source.stem] = stem_counts.get(source.stem, 0) + 1
   duplicate_stems = {stem for stem, count in stem_counts.items() if count > 1}
   scanned = _scan_jobs(jobs, private, cutoff, option_starts, duplicate_stems)
+  if cold:
+    scanned = sorted([*scanned, *cold], key=lambda item: item[0])
   sessions = []
   eligible = []
   snapshots = {}
@@ -2106,7 +2211,7 @@ def prepare(args):
       for event in events:
         event["scope"] = "window" if start <= moment(event["event_time"]) else "older"
       if not history:
-        preexisting.extend(event for event in events if event["scope"] == "older")
+        preexisting.extend(coverage_event_record(event) for event in events if event["scope"] == "older")
       first = next((i for i, event in enumerate(events) if event["scope"] == "window"), None)
       if first is not None:
         context = []
@@ -2233,6 +2338,12 @@ def prepare(args):
   plan["subagent_count"] = len(child_rows)
   (out / "private").mkdir(mode=0o700)
   save(out / "private/event-sources.json", {row["session"]: row["snapshot"] for row, _, _, _ in selection + child_selection})
+  # Only finish publishes these hints. An abandoned preview cannot advance a file's observed position.
+  fields = ("source", "session", "project", "project_confirmed", "classification", "reasons", "file_state")
+  save(out / "private/source-progress.json", [
+    {**{k: row[k] for k in fields if k in row}, "limitations": row["limitations"],
+     "activity": [max(row["activity"], key=moment)] if row["activity"] else []}
+    for row in data["sessions"] if not row.get("from_progress") and source_in_scope(row, scope_key)])
   if child_evidence:
     save(out / "private/subagent-evidence.json", child_evidence)
   if tracking is not None:
@@ -6894,7 +7005,7 @@ def is_local_command_only_entry(entry):
 
 
 def coverage_event_record(event):
-  return {key: event[key] for key in ("session", "source_line", "event_time", "label", "text", "source_identity")}
+  return {key: event[key] for key in ("session", "source_line", "event_time", "label", "source_identity")}
 
 
 def publish_completion(plan, run, completion):
@@ -6919,16 +7030,19 @@ def publish_completion(plan, run, completion):
         intervals = view["gaps"] + ([view["new_range"]] if view["new_range"] else [])
       canonical = canonical_for_plan(load(run / "canonical.json"), plan)
       children = {session["session"] for session in plan["sessions"] if session.get("origin_category") == "subagent"}
-      events = [coverage_event_record(event) for session, rows in canonical.items() if session not in children
-                for event in rows if event["scope"] == "window"]
-      preexisting = [coverage_event_record(event) for event in load(run / "coverage-preexisting.json")] if first else []
+      events = (event for session, rows in canonical.items() if session not in children
+                for event in rows if event["scope"] == "window")
+      preexisting = load(run / "coverage-preexisting.json") if first else []
       if plan.get("batch_samples"):
         preexisting.extend(load(run / SAMPLED_OUT_EVENTS))
-      # A retry under the lock may find an interrupted write without a published receipt.
-      write_prepared_events(run / COVERAGE_EVENTS, {"events": events, "preexisting": preexisting}, replace=True)
-      completion["coverage"] = {"version": 1, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
-                                "intervals": intervals, "events_path": COVERAGE_EVENTS, "event_count": len(events),
-                                "preexisting_count": len(preexisting)}
+      # Only the published receipt makes a batch visible. Retrying an interrupted finish replaces its orphan index.
+      source_file = run / "private/source-progress.json"
+      # A later day/custom window can see a changed file without reviewing its earlier additions.
+      checked_files = first or plan["window_kind"] == "last-success"
+      counts = write_progress(run, moment(plan["cutoff"]), (("events", events), ("preexisting", preexisting)),
+                              sources=load(source_file) if checked_files and source_file.is_file() else [])
+      completion["coverage"] = {"version": 2, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
+                                "intervals": intervals, **counts}
     pending = run / ".completion-pending.json"
     try:
       save(pending, completion)
@@ -7086,6 +7200,9 @@ def parser():
   root = Parser(description=__doc__)
   commands = root.add_subparsers(dest="command", required=True)
   repo = Path(__file__).resolve().parents[2]
+  migrate = commands.add_parser("migrate-coverage", help="index one legacy completion without copying history text")
+  migrate.add_argument("--receipt", required=True, help="original completion.json")
+  migrate.add_argument("--events-stdin", action="store_true", help="stream the archived coverage-events.json from stdin")
   inv = commands.add_parser("inventory")
   inv.add_argument("--projects-root", help="Optionally restrict the inventory to a configured source")
   inv.add_argument("--reports-root", default=str(repo / "reports/local-analysis/retro-workflow"))
@@ -7721,7 +7838,8 @@ def event_evidence_command(args):
 def main():
   try:
     args = parser().parse_args()
-    handlers = {"inventory": inventory, "prepare": prepare, "preview": preview_run, "supplement": supplement_run, "stage-args": stage_args,
+    handlers = {"migrate-coverage": migrate_coverage,
+                "inventory": inventory, "prepare": prepare, "preview": preview_run, "supplement": supplement_run, "stage-args": stage_args,
                 "validate": validate, "usage": usage, "finish": finish, "review-results": review_results,
                 "event-evidence": event_evidence_command, "compose-cross": compose_cross,
                 "cross-script": cross_script, "cross-prep": cross_prep}
@@ -7731,7 +7849,7 @@ def main():
   except CcsiError as error:
     print(json.dumps({"pass": False, "error": str(error)}, ensure_ascii=False))
     return error.returncode
-  except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+  except (OSError, ValueError, KeyError, TypeError, ImportError, sqlite3.Error) as error:
     try:
       message = sanitizer().redact_text(str(error))
     except (OSError, ValueError, ImportError):
