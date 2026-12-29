@@ -1890,6 +1890,32 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(after["coverage"]["continuous_cutoff"], second)
     print("frozen", json.dumps({"selected": frozen_dispatch, "next": summary["coverage"], "finish": failure}))
 
+  def test_accepted_suggestion_is_indexed_as_a_human_request(self):
+    accepted = {"promptSource": "suggestion_accepted", "acceptedSuggestion": True, "turnOrigin": "human"}
+    rows = [user("please check this"), assistant("shall I add it?"), user("add it", **accepted),
+            user("not from a person", promptSource="suggestion_accepted", origin={"kind": "peer"})]
+    _, plan = self.prepare(rows)
+    index = "".join(Path(page).read_text() for page in plan["sessions"][0]["request_index_pages"])
+    self.assertIn("please check this", index)
+    self.assertIn("add it", index)
+    self.assertNotIn("not from a person", index)
+    # Reading approval still needs its own exact reply; only the reader's index widens.
+    self.assertFalse(self.retro().human_input(user("add it", **accepted)))
+
+  def test_idle_subagent_leaves_no_unlisted_snapshot(self):
+    parent = self.source("human", [user()])
+    folder = parent.with_suffix("") / "subagents"
+    folder.mkdir(parents=True)
+    active = json.dumps({**user("work", promptSource=None, origin={}), "sessionId": "human", "agentId": "x", "isSidechain": True})
+    idle = json.dumps({"type": "system", "timestamp": RECENT, "sessionId": "human"})
+    for name, row in (("a-idle", idle), ("b-busy", active), ("c-idle", idle), ("d-busy", active), ("e-idle", idle)):
+      (folder / f"agent-{name}.jsonl").write_text(row + "\n")
+    path, _ = self.inventory()
+    listed = {Path(child["snapshot"]).name for child in json.loads((path.parent / "private/subagents.json").read_text())["children"]
+              if child.get("snapshot")}
+    self.assertEqual(len(listed), 2)
+    self.assertEqual({file.name for file in (path.parent / "private").glob("child-*.jsonl")}, listed)
+
   def test_freeze_tells_a_touched_source_from_a_shrunk_one(self):
     retro = self.retro()
     path = self.source("moving", [user("first", RECENT), user("second", RECENT)])

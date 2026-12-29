@@ -187,9 +187,20 @@ def nonhuman_queue(row):
   return kind in ("peer", "agent", "subagent", "task-notification") or attachment.get("commandMode") == "task-notification"
 
 
+def accepted_suggestion(row):
+  """A reply the human sent by accepting the text Claude Code suggested; it is recorded apart from typed input."""
+  origin = row.get("origin")
+  if (row.get("type") != "user" or row.get("promptSource") != "suggestion_accepted" or row.get("isSidechain")
+      or row.get("isMeta") or row.get("turnOrigin") not in (None, "human")
+      or not isinstance(origin, dict) or origin.get("kind") != "human"):
+    return False
+  text = content_text(row_message(row).get("content", row.get("content", ""))).lstrip()
+  return bool(text) and not text.startswith(SKIP_PREFIXES)
+
+
 def inventory_human_input(row):
   # 舊錄製沒有附件來源，仍按文字判斷。取消與糾正帳本另用原本的 human_input。
-  return human_input(row) and not nonhuman_queue(row)
+  return accepted_suggestion(row) or (human_input(row) and not nonhuman_queue(row))
 
 
 def local_command_row(row):
@@ -1209,6 +1220,8 @@ def delegated_material(sessions, private, cutoff):
       transcript = [(line, entry) for line, entry, error in records(snapshot) if not error and not entry.get("isMeta")]
       active_rows = [entry for _, entry in transcript if active(entry)]
       if not active_rows and not row["limitations"]:
+        # Every file in the private folder must belong to a listed child, or cleanup cannot tell whose it is.
+        snapshot.unlink()
         continue
       seen.add(agent)
       recognized = (bool(re.fullmatch(r"[A-Za-z0-9_-]+", agent)) and bool(active_rows)
