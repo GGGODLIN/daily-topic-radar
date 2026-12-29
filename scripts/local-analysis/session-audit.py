@@ -1534,6 +1534,7 @@ def connect(state, write):
         continuity TEXT NOT NULL DEFAULT '',
         blocking TEXT NOT NULL DEFAULT '[]',
         noted TEXT NOT NULL DEFAULT '[]',
+        batch_start INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (inode, generation, block_start)
       );
       CREATE TABLE IF NOT EXISTS scan_cache (
@@ -1580,6 +1581,8 @@ def connect(state, write):
       connection.execute("ALTER TABLE findings ADD COLUMN issue_ref TEXT NOT NULL DEFAULT ''")
     if 'lane' not in columns:
       connection.execute("ALTER TABLE findings ADD COLUMN lane TEXT NOT NULL DEFAULT 'primary'")
+    if "batch_start" not in table_columns(connection, "doc_blocks"):
+      connection.execute("ALTER TABLE doc_blocks ADD COLUMN batch_start INTEGER NOT NULL DEFAULT 0")
     migrate_hash_free(connection)
     # 主線與備用線會輪流接同一份對話的不同段；不記實際模型，換線後品質出問題時查不到是哪一顆。
     if "model" not in table_columns(connection, "model_replies"):
@@ -3276,17 +3279,20 @@ def prepare_source(connection, row, raw, rules_repo):
   legacy = analyzed_size is not None and row["file_tail"] is None
   # build_document 改版可能縮短或偏移渲染後 doc_bytes，而分塊完成前 sources.doc_offset 維持 start(0) 使前綴比對仍過；
   # 若舊分塊任一邊界超出當前 doc_bytes 或不再對齊記錄邊界（例如切進多位元組字元中間），須換新世代重切。
+  # 逐段分析可以停在一筆記錄中間，再從那裡分塊；所以一批的起點不必對準記錄開頭。已收尾的塊照樣核對，否則改寫過的內容會當成讀過。
   existing_blocks = connection.execute(
-    "SELECT block_start, block_end, cursor FROM doc_blocks WHERE inode = ? AND generation = ?",
+    "SELECT block_start, block_end, cursor, batch_start FROM doc_blocks WHERE inode = ? AND generation = ?",
     (row["inode"], generation),
   ).fetchall()
   if existing_blocks:
-    valid_boundaries = {part["doc_start"] for part in parts} | {len(doc_bytes)}
-    blocks_intact = all(
-      0 <= b["block_start"] <= b["cursor"] <= b["block_end"] <= len(doc_bytes)
-      and b["block_start"] in valid_boundaries
-      and b["block_end"] in valid_boundaries
-      for b in existing_blocks
+    starts = {part["doc_start"] for part in parts}
+    # 對話追加後，原本的文件結尾落在接合用的換行前，比下一筆記錄的開頭少一個位元組。
+    # 只有一批分塊的結尾會落在那裡；批內切點沒對準記錄開頭，就是舊內容被改寫過。
+    old_ends = {start - 1 for start in starts if start and doc_bytes[start - 1] == 0x0A}
+    cuts = {b["block_start"] for b in existing_blocks if not b["batch_start"]}
+    ends = {b["block_end"] for b in existing_blocks} - cuts
+    blocks_intact = cuts <= starts and ends <= old_ends | {len(doc_bytes)} and all(
+      0 <= b["block_start"] <= b["cursor"] <= b["block_end"] <= len(doc_bytes) for b in existing_blocks
     )
   else:
     blocks_intact = True
@@ -3354,8 +3360,8 @@ def unfinished_blocks(connection, row, prep, block_bytes):
     # 第一塊接著原本的交接摘要；其餘各塊從零開始，跨塊的同一問題可能各記一次（約占發現 3%）。
     continuity = prep["carried"] if block_start == start else ""
     connection.execute(
-      "INSERT INTO doc_blocks (inode, generation, block_start, block_end, cursor, continuity) VALUES (?, ?, ?, ?, ?, ?)",
-      (row["inode"], generation, block_start, block_end, block_start, continuity),
+      "INSERT INTO doc_blocks (inode, generation, block_start, block_end, cursor, continuity, batch_start) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      (row["inode"], generation, block_start, block_end, block_start, continuity, block_start == start),
     )
     blocks.append({"block_start": block_start, "block_end": block_end, "cursor": block_start, "continuity": continuity})
   # 原文前綴要記到整份，之後的輪次才認得這些塊還對得上同一份內容。
@@ -5252,6 +5258,7 @@ def cmd_zero_use(args):
         invalid_weeks.setdefault(row["rule_id"], set()).add(conversation_week(row["conversation_time"]))
     finally:
       connection.close()
+  unmatched = outside_sessions(unmatched, excluded)
   # 手動回顧只讀選定範圍，不能拿它的一週補舊稽查的三週。已見場合則兩邊都不能列零。
   manual, manual_sessions, dropped = retro_rule_weeks(repo, reviews, excluded, last_seen)
   observed.update(week for week in dropped if week is not None)
@@ -5565,6 +5572,12 @@ def retro_rule_evidence(repo, store, *, unmatched, rule_reviews=None):
   return groups, problems
 
 
+def outside_sessions(unmatched, excluded):
+  # 對得到的觀察由 retro_opportunities 排除模擬場次，對不上的也要同樣排除，才不會擋住規則。
+  kept = {key: [row for row in rows if row.get("session") not in excluded] for key, rows in unmatched.items()}
+  return {key: rows for key, rows in kept.items() if rows}
+
+
 def retro_opportunities(histories, since=None, excluded=()):
   # Change anchors prove the loaded paragraph, not a git commit or a whole-session review.
   # The stored outcome 'not_applicable' does not distinguish exceptions from absence of opportunity.
@@ -5724,11 +5737,13 @@ def rule_query(connection, repo, path, quote, since, retro=None):
     "latest": iso_utc(max(moment for _session, moment in covered)) if covered else None,
   }
   histories, problems, unmatched = retro or ({}, [], {})
+  synthetic = synthetic_sessions(connection)
+  unmatched = outside_sessions(unmatched, synthetic)
   # 只有碰到這條規則的對不上觀察才讓它待查；對到別條或已改寫條文的（2026-12-27 有 9,052 筆）曾讓每條規則都待查。
   problems = [*problems, *("unresolved-rule-observation:" + row["observation_id"] for row in unmatched.get(rule["id"], [])
     if (at := parse_time(row.get("event_time"))) is None or at >= since)]
   selected = histories.get(rule["id"], [])
-  new = retro_opportunities(selected, since, synthetic_sessions(connection)) if selected or problems else None
+  new = retro_opportunities(selected, since, synthetic) if selected or problems else None
   rows = connection.execute(
     """
     SELECT rule_tags.inode, rule_tags.generation, rule_tags.source_line, rule_tags.source_ref, rule_tags.quote,

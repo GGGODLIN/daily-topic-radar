@@ -333,11 +333,9 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
     primary_error: Exception | None = None
     try:
         items = await _fetch_arctic_shift(source, http)
-    except ArcticShiftOverloadError as exc:
-        if exc.kept:
+    except (ArcticShiftOverloadError, httpx.HTTPError) as exc:
+        if getattr(exc, "kept", None):
             raise
-        primary_error = exc
-    except httpx.HTTPError as exc:
         primary_error = exc
     else:
         if items:
@@ -387,7 +385,8 @@ async def _fetch_arctic_shift(source: SourceConfig, http: httpx.AsyncClient) -> 
 
         try:
             batch = await _fetch_search_page(http, params)
-        except ArcticShiftOverloadError as exc:
+        except (ArcticShiftOverloadError, httpx.HTTPError) as exc:
+            # Tag the original error so the pipeline still classifies it by type and status.
             exc.kept = _build_items(candidates, subreddit, limit, source.tier, now)
             raise
         if not batch:

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -129,10 +130,10 @@ def iter_routing_24h(routing_dir: Path, cutoff_24h: datetime.datetime, ref_date:
           except ValueError:
             continue
           ts = parse_iso_ts(rec.get("t") or rec.get("time") or rec.get("started_at"))
-          if ts is not None and ts < cutoff_24h:
+          if ts is not None and not cutoff_24h <= ts <= cutoff_24h + datetime.timedelta(hours=24):
             continue
           out.append(rec)
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
       read_errors.append(f"{name}:{type(exc).__name__}")
   return out, read_errors
 

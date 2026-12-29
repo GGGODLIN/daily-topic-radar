@@ -11,6 +11,7 @@ Usage: python3 -I retro-bg-read.py --plan PLAN --approval-line LINE [--window 2h
 """
 import argparse
 import fcntl
+import http.client
 import importlib.util
 import json
 import subprocess
@@ -69,7 +70,8 @@ def call(method, url, key, body=None, timeout=180):
       return e.code, json.loads(text)
     except ValueError:
       return e.code, {"raw": text[:500]}
-  except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+  except (urllib.error.URLError, TimeoutError, ConnectionError,
+          http.client.IncompleteRead, json.JSONDecodeError, UnicodeDecodeError) as e:
     return 0, {"raw": str(e)[:300]}
 
 
@@ -150,7 +152,7 @@ def finish(out, retro, item, response, sent_files, state):
       report = None
     if report is not None and (not isinstance(report, dict) or report.get("unit") != unit or report.get("session") != item["session"]):
       raise ValueError("reading report identity mismatch")
-    if report is not None and report.get("status") not in {"complete", "partial", "failed"}:
+    if report is not None and report.get("status") not in ("complete", "partial", "failed"):
       raise ValueError("reading report outcome unavailable")
   except ValueError as error:
     state[unit] = {**state[unit], "status": "receipt-needs-inspection"}
@@ -168,8 +170,11 @@ def finish(out, retro, item, response, sent_files, state):
   if report is None:
     log(out, {"unit": unit, "phase": "done-unparsable", "usage": usage})
     return
-  log(out, {"unit": unit, "phase": "done", "findings": len(report.get("findings") or []),
-            "tracking": len(report.get("tracking_observations") or []), "report_status": report.get("status"), "usage": usage})
+  # A malformed field has no count; validation reports the shape, so logging must not stop the run here.
+  findings, tracking = (len(rows) if isinstance(rows, list) else None
+                        for rows in (report.get("findings") or [], report.get("tracking_observations") or []))
+  log(out, {"unit": unit, "phase": "done", "findings": findings, "tracking": tracking,
+            "report_status": report.get("status"), "usage": usage})
 
 
 def repair_items(items, dispatches, errors):
@@ -232,8 +237,6 @@ def run_reading(a, retro, plan_path, plan, run):
     if not current_approval():
       sys.exit("reading confirmation is no longer current")
 
-  prompts = json.loads(subprocess.run(["node", str(HERE / "retro-capture-prompts.mjs"), args["workflow_script_path"]],
-                                      capture_output=True, text=True, check=True).stdout)
   wanted = set(a.units.split(",")) if a.units else None
   items = [item for item in args["items"] if wanted is None or item["unit"] in wanted]
   errors = {failure["unit"]: failure.get("errors") or [] for failure in args.get("failures", [])}
@@ -245,6 +248,8 @@ def run_reading(a, retro, plan_path, plan, run):
   if not items:
     print(json.dumps({"units": 0, "reading_gaps": args["reading_gaps"]}))
     return
+  prompts = json.loads(subprocess.run(["node", str(HERE / "retro-capture-prompts.mjs"), args["workflow_script_path"]],
+                                      capture_output=True, text=True, check=True).stdout)
   require_current_approval()
   attempt_ids = {dispatches[item["unit"]]["attempt"] for item in items}
   mapping_path = run / "private/background-output.json"

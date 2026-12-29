@@ -456,7 +456,7 @@ def check_segment(directory, snapshot, index):
     stem = f"{snapshot['date']}-habits-slice-{index}"
     materials = [(f'{stem}.txt', text), *((f'{stem}-part-{n}.txt', part) for n, part, _ in parts)]
     # Empty miner returns have no citations to detect a missing or replaced input file.
-    if any((directory / name).is_symlink() or (directory / name).read_text(encoding='utf-8') != content
+    if any((directory / name).is_symlink() or (directory / name).read_bytes() != content.encode('utf-8')
            for name, content in materials):
         raise ValueError('frozen slice material changed')
     return segment

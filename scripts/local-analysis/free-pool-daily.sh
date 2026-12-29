@@ -185,6 +185,7 @@ try:
         listed = {m.get("id") for m in json.loads(r.read()).get("data", [])}
 except Exception:
     listed = set()
+probed = 0
 for member in members:
     pid = member.split("/", 1)[0]
     prov = providers.get(pid) or {}
@@ -196,6 +197,7 @@ for member in members:
     if pid in unsafe_set or member in unsafe_set or b_leg in unsafe_set:
         print(f"hello - {pname} {member}: 已標記過期或轉收費風險，略過探測")
         continue
+    probed += 1
     body = json.dumps({
         "model": member,
         "messages": [{"role": "user", "content": "hello"}],
@@ -242,6 +244,8 @@ for member in members:
     except Exception as e:
         print(f"HELLO_FAIL\tC\t[{pname}] hello 連線失敗：{type(e).__name__}（{base} model={member}）")
     time.sleep(1)
+if not probed:
+    print("HELLO_FAIL\tD\t[hello] 所有腿都因 provider off 或風險標記而略過——沒有送出任何 hello，全池可用證據未取得（fail-loud）")
 PY
     ) || hello_rc=$?
     if [[ "${hello_rc:-0}" -ne 0 ]]; then
@@ -256,6 +260,8 @@ PY
   done <<< "$hello_out"
 } >> "$LOG" 2>&1 || true
 rm -f "$UNSAFE_TARGETS"
+hello_scope="各腿"
+grep -q '已標記過期或轉收費風險，略過探測' <<< "$hello_out" && hello_scope="已探測的各腿"
 printf '%s\n' "$rot_section" >> "$LOG"
 
 day_rc=0
@@ -308,7 +314,7 @@ elif [[ "$day_clean" == false || "$audit_clean" == false || "$rot_clean" == fals
   {
     echo "# free-pool liveness ${DATE}"
     echo
-    echo "結論：小請求存活（free／free-smart 各腿 hello 通過，未發現程序、額度或位址異常）"
+    echo "結論：小請求存活（free／free-smart ${hello_scope} hello 通過，未發現程序、額度或位址異常）"
     echo
     if [[ "$audit_clean" == false ]]; then
       printf '%s\n\n' "$audit_section"

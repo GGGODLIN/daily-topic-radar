@@ -79,8 +79,16 @@ def take_oldest(focus, cap, until):
 
 def already_asked(runs):
     """以前各輪問成功且已寫進報告的筆記。提前停止的那輪不推進窗尾，不排除就會每週重問最舊那幾則、後面的輪不到。"""
-    recs = (load_json(p, {}) for r in runs.glob('*/report.md') for p in (r.parent / 'focus').glob('*.json'))
-    return {rec['focus'] for rec in recs if succeeded(rec)}
+    asked = set()
+    for report in runs.glob('*/report.md'):
+        reported = load_json(report.parent / 'state.json', {}).get('reported')
+        if reported is None:
+            # 舊報告沒留清單：比報告晚落檔的答案無法確定寫進去了，寧可重問。
+            written = report.stat().st_mtime_ns
+            recs = (load_json(p, {}) for p in (report.parent / 'focus').glob('*.json') if p.stat().st_mtime_ns <= written)
+            reported = [rec['focus'] for rec in recs if succeeded(rec)]
+        asked.update(reported)
+    return asked
 
 
 def build_corpus(notes):
@@ -432,6 +440,10 @@ def cmd_report(a):
                       f'- 誤導：{x.get("why_misleading")}',
                       f'- 引文：「{x.get("quote_a")}」（第 {x.get("line_a")} 行）／「{x.get("quote_b")}」（第 {x.get("line_b")} 行）', '']
     write_atomic(Path(a.out), '\n'.join(lines) + '\n')
+    # 每日摘要只撈正式的 report.md，草稿不算已報告。報告落檔後才記清單：中斷在兩步之間只會重問，不會漏報。
+    if Path(a.out).resolve() == (run / 'report.md').resolve():
+        state['reported'] = [r['focus'] for r in recs if succeeded(r)]
+        write_atomic(run / 'state.json', json.dumps(state, ensure_ascii=False, indent=1))
     print(a.out)
 
 

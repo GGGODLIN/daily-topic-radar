@@ -10,8 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / 'reports/local-analysis'
 
 
-def verified_events(retro, reports_root, start, end, *, report_args=None, versions=False, plans=()):
-    """Only whole canonical blocks covered by independently accepted reading units."""
+def verified_events(retro, reports_root, start, end, *, report_args=None, versions=False, plans=(), window=None):
+    """Only whole canonical blocks covered by independently accepted reading units; window collects the accepted readings of every in-window event."""
     events, unavailable = {}, []
     paths = [*map(Path, plans), *Path(reports_root).glob('*/plan.json'), *Path(reports_root).glob('*/supplement-plan.json')]
     for path in sorted(set(p.resolve() for p in paths)):
@@ -47,8 +47,11 @@ def verified_events(retro, reports_root, start, end, *, report_args=None, versio
                     spans.setdefault((session, number), []).append((left, right))
             for (session, number), covered in spans.items():
                 event = canonical[session][number]
-                if (event['scope'] != 'window' or not start < retro.moment(event['event_time']) <= end
-                        or list(retro.subtract_spans(0, len(event['text']), covered))):
+                if event['scope'] != 'window' or not start < retro.moment(event['event_time']) <= end:
+                    continue
+                if window is not None:
+                    window.setdefault(retro.event_key(event), []).append(event)
+                if list(retro.subtract_spans(0, len(event['text']), covered)):
                     continue
                 key = (retro.event_key(event), retro.event_version(event)) if versions else retro.event_key(event)
                 reference = {'plan': str(path), 'session': session, 'line': event['source_line'], 'timestamp': event['event_time']}
@@ -83,21 +86,30 @@ def store_view(store, start, end, retro):
     return result
 
 
+def counts(retro, events):
+    """Totals over events, each given as its accepted readings; a total is None when readings of one event disagree on it."""
+    days = [{retro.moment(e['event_time']).date() for e in readings} for readings in events]
+    tools = [{e['label'] == 'assistant-tool_use' for e in readings} for readings in events]
+    return {'days': len(set().union(*days)) if all(len(values) == 1 for values in days) else None,
+            'sessions': len({readings[0]['session'] for readings in events}),
+            'tool_attempts': tools.count({True}) if all(len(values) == 1 for values in tools) else None}
+
+
 def projection(args):
     correction = runpy.run_path(str(Path(__file__).with_name('correction_ledger.py')))
     retro = correction['retro_module']()
     start, end = retro.moment(args.start), retro.moment(args.end)
     args.plan += sorted(Path(args.reports_root).glob('*/supplement-plan.json'))
     report = correction['report'](args, retro)
-    events, unavailable = verified_events(retro, args.reports_root, start, end, report_args=args, plans=args.plan)
+    window = {}
+    events, unavailable = verified_events(retro, args.reports_root, start, end, report_args=args, plans=args.plan, window=window)
     coverage = {key: report[key] for key in ('status', 'window', 'gaps', 'used', 'unavailable', 'pending_ledger_lines')}
     coverage['unavailable'] = sorted(set(coverage['unavailable'] + unavailable))
     if unavailable and coverage['status'] == 'reviewed':
         coverage['status'] = 'partial'
     reviewed = [item['event'] for item in events]
-    known = {'days': len({retro.moment(e['event_time']).date() for e in reviewed}),
-             'sessions': len({e['session'] for e in reviewed}),
-             'tool_attempts': sum(e['label'] == 'assistant-tool_use' for e in reviewed)}
+    # Condensed pages hide the middle of long blocks, so the verified subset can be smaller than a reviewed window.
+    total, known = counts(retro, window.values()), counts(retro, [[event] for event in reviewed])
     complete = coverage['status'] == 'reviewed' and not coverage['unavailable']
     corrections = {'verified': [], 'pending': [], 'retracted': [], 'legacy_unlinked': []}
     active, latest, _, _, ledger_problems = correction['read_view'](args.ledger)
@@ -118,7 +130,7 @@ def projection(args):
     coverage['pending_ledger_lines'] = sorted(set(coverage['pending_ledger_lines'] + ledger_problems))
     coverage['ledger_status'] = 'available' if Path(args.ledger).is_file() and not ledger_problems else 'pending'
     return {'schema_version': 1, 'coverage': coverage, 'window_days': (end - start).total_seconds() / 86400,
-            'denominators': {key: value if complete else None for key, value in known.items()},
+            'denominators': {key: value if complete else None for key, value in total.items()},
             'verified_subset_denominators': {key: value if reviewed or complete else None for key, value in known.items()},
             'corrections': corrections, 'events': store_view(args.store, start, end, retro),
             'writes': 0}

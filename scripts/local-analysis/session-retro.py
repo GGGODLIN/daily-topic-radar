@@ -1561,6 +1561,11 @@ def collect_inventory(args, root, cutoff, files, private):
       if estimates is not None:
         precomputed[row["snapshot"]] = estimates
     sessions.append(row)
+  # Files that keep the same session stay together, fullest first, so a shorter copy never takes events from it.
+  first_seen = {}
+  for row in sessions:
+    first_seen.setdefault(row["session"], len(first_seen))
+  sessions.sort(key=lambda row: (first_seen[row["session"]], -len(row["activity"])))
   dup_estimates = {}
   if duplicate_stems:
     needed_by_stem = {}
@@ -1947,7 +1952,8 @@ def write_reading_session(out, number, row, events, context_events, start, cutof
   session = {"session": row["session"], "source": row.get("source", row["snapshot"]), "project": row["project"],
              "origin_category": category, "window_segments": sum(event["scope"] == "window" for event in events),
              "document": str(document), **context_ref, "human_context": str(human_context), "request_index_pages": index_paths,
-             "shards": shards, "report": str(session_report), "packet": str(session_packet), "limitations": row["limitations"]}
+             "shards": shards, "report": str(session_report), "packet": str(session_packet), "limitations": row["limitations"],
+             **({"transcript_session": row["transcript_session"]} if "transcript_session" in row else {})}
   save(session_packet, {"session": row["session"], "unit": row["session"] + "-session",
                        "source_document": str(document), **context_ref, "input_reports": [s["report"] for s in shards],
                        "report_path": str(session_report)})
@@ -2013,6 +2019,34 @@ def sample_batches(selection, limit, seed):
       samples.append({"batch": root, "total": len(sources), "kept": limit, "skipped": sorted(sources[source] for source in dropped)})
   return ([item for item in selection if item[0]["source"] not in skipped],
           [item for item in selection if item[0]["source"] in skipped], samples)
+
+
+def separate_recordings(selection, taken):
+  """Read every event once when several files keep the same session.
+
+  A copy or shorter prefix of an earlier file adds nothing and is left out. A file that went its own way is read under
+  its own id, because one document has one set of source lines; the part it shares becomes context. That id is never
+  one of the taken transcript ids. Its events keep the transcript's id, so coverage and session counts still see one session.
+  """
+  files = Counter(row["session"] for row, *_ in selection)
+  kept, read, recordings = [], {}, Counter()
+  for row, events, context, omissions in selection:
+    name = row["session"]
+    if files[name] > 1:
+      seen = read.setdefault(name, set())
+      shared = [event for event in events if (event_key(event), event_version(event)) in seen]
+      events = [event for event in events if (event_key(event), event_version(event)) not in seen]
+      if not any(event["scope"] == "window" for event in events):
+        continue
+      seen.update((event_key(event), event_version(event)) for event in events)
+      context = [*context, *({**event, "scope": "older"} for event in shared)]
+      recordings[name] += 1
+      if recordings[name] > 1:
+        while f"{name}--{recordings[name]}" in taken:
+          recordings[name] += 1
+        row = {**row, "session": f"{name}--{recordings[name]}", "transcript_session": name}
+    kept.append((row, events, context, omissions))
+  return kept
 
 
 def write_prepared_events(path, events, *, replace=False):
@@ -2104,6 +2138,7 @@ def prepare(args):
     for _row, _events, _context, omissions in sampled_out:
       unread.subtract(omissions)
     coverage["omissions"] = dict(unread)
+  selection = separate_recordings(selection, {row["session"] for row in data["sessions"]})
   policy = subagent_policy(args.subagent_policy)
   child_rows, child_evidence, child_selection = select_subagents(data, private, scope_key, start, cutoff, full_tracking, policy, audit,
                                                                    skipped_parents=gone)
@@ -2484,13 +2519,17 @@ def late_subagent_gaps(plan, run, reading):
   if not unselected:
     return []
   evidence = load(run / "private/subagent-evidence.json")
+  # One transcript id can have two recordings here, so the child belongs to the file that launched it.
+  snapshots = load(run / "private/event-sources.json")
+  names = {session["session"]: session.get("transcript_session", session["session"]) for session in plan["sessions"]}
   units = {shard["id"]: shard for session in plan["sessions"] for shard in session["shards"]}
   candidates = {}
   checked = ((parent["unit"], component) for parent in reading["units"] if parent["pass"]
              for component in parent.get("reading_components", [parent]))
   for unit_id, unit in checked:
     report = unit["original_report"]
-    items = unselected.get(report.get("session"), [])
+    items = [item for item in unselected.get(names.get(report.get("session")), [])
+             if evidence[item["session"]]["parent_snapshot"] == snapshots.get(report["session"])]
     claims = report.get("subagent_adoptions")
     if not items or not isinstance(claims, list) or not claims:
       continue
@@ -2509,7 +2548,7 @@ def late_subagent_gaps(plan, run, reading):
       line, delivered = claim["parent_line"], claim["result"]
       action = rows.get(line, {})
       decision = direct_text(row_message(action)) or ""
-      if (not confirmation_human(action) or action.get("sessionId") != report.get("session")
+      if (not confirmation_human(action) or action.get("sessionId") != names[report["session"]]
           or not re.search(rf"(?m)^\[line={line} timestamp=[^\n]+ window user\]\n{re.escape(decision)}(?:\n|$)", visible)):
         continue
       approval = decision.rstrip(".。").removesuffix(delivered)
@@ -2594,7 +2633,8 @@ def supplement_run(args):
       child = evidence[session_id]
       events, omissions = child_events(child, cutoff, start, audit)
       require(not omissions["unsupported_blocks"] and child_estimate(events) == item["estimate"], "supplement snapshot no longer matches estimate")
-      session, chars = write_reading_session(out, number, child, events, [], start, cutoff, category="subagent")
+      session, chars = write_reading_session(out, number, child, events, [], start, cutoff, category="subagent",
+                                             view=plan_view(base))
       extra_chars += chars
       sessions.append(session)
     plan = {**base, "sessions": sessions, "preview_id": preview_id, "preview_at": iso(datetime.now(UTC)),
@@ -3075,7 +3115,8 @@ def reading_layout(plan, canonical):
   view = plan_view(plan)
   for session in plan["sessions"]:
     events = canonical[session["session"]]
-    require(Path(session["document"]).read_text(encoding="utf-8") == render_events_body(events), "fixed reading document differs from source")
+    # read_text would turn a pasted CR or CRLF into LF and make an untouched file look edited.
+    require(Path(session["document"]).read_bytes().decode("utf-8") == render_events_body(events), "fixed reading document differs from source")
     routine = [unit for unit in session["shards"] if "sample_of" not in unit]
     chunks = shard_page_chunks(render_events_body(events, view))
     require(len(chunks) == len(routine), "fixed reading shards differ from source")
@@ -3130,7 +3171,7 @@ def check_allocated_pages(packet, body, index):
     chunks = []
     for entry in entries:
       path = Path(entry["path"] if isinstance(entry, dict) else entry)
-      text = path.read_text(encoding="utf-8")
+      text = path.read_bytes().decode("utf-8")
       chunk, marker, end = text.rpartition("\nEND_PAGE ")
       require(marker and end.endswith("\n") and (not isinstance(entry, dict) or end == entry["id"] + "\n"),
               "reading dispatch page framing changed")
@@ -4598,7 +4639,7 @@ def composition_output(chain):
           evidence.append(copy.deepcopy(entry))
     sessions = sorted({session for record in source for session in (
       (event["session"] for event in record["action_events"]) if "action_events" in record
-      else (point["session"] for point in record.get("evidence", [])))})
+      else (point.get("transcript_session", point["session"]) for point in record.get("evidence", [])))})
     if not base.get("matched_issue_id") and len(carried.get(target, ())) == 1:
       base["matched_issue_id"] = next(iter(carried[target]))
     matched_id = base.get("matched_issue_id")
@@ -4830,6 +4871,12 @@ def correct_quote(events, source_line, quotes):
   return None, None
 
 
+def cited_session(session, event):
+  # A second recording is cited by its own id; sessions are counted by the transcript both belong to.
+  transcript = event.get("session", session)
+  return {"session": session, **({"transcript_session": transcript} if transcript != session else {})}
+
+
 def normalize_evidence(evidence, item, canonical):
   require(isinstance(evidence, dict), "evidence must be an object")
   session = evidence.get("session", item.get("session"))
@@ -4844,14 +4891,14 @@ def normalize_evidence(evidence, item, canonical):
     event = matching[0]
     if "event_time" in evidence:
       require(moment(evidence["event_time"]) == moment(event["event_time"]), "event_time differs from source")
-    return {**evidence, "session": session, "event_time": event["event_time"], "scope": event["scope"]}
+    return {**evidence, **cited_session(session, event), "event_time": event["event_time"], "scope": event["scope"]}
   rule, found = correct_quote(canonical[session], source_line, quotes)
   require(rule is not None, f"{QUOTE_MISS} (source_line={source_line}, quote={quote!r})")
   event, span = found
   if rule == "format-same-line" and "event_time" in evidence:
     require(moment(evidence["event_time"]) == moment(event["event_time"]), "event_time differs from source")
   # The original report keeps the agent's text; only the validated copy is corrected, and says so.
-  return {**evidence, "session": session, "source_line": event["source_line"], "quote": span or quote,
+  return {**evidence, **cited_session(session, event), "source_line": event["source_line"], "quote": span or quote,
           "event_time": event["event_time"], "scope": event["scope"],
           "corrected_from": {"source_line": source_line, "quote": quote}, "correction": rule}
 
@@ -4957,7 +5004,7 @@ def _unresolved_session_ids(refs, by_id, label, require_known):
     ev_items = [raw_ev] if isinstance(raw_ev, dict) else raw_ev if isinstance(raw_ev, list) else []
     for ev in ev_items:
       if isinstance(ev, dict) and isinstance(ev.get("session"), str):
-        sessions.add(ev["session"])
+        sessions.add(ev.get("transcript_session", ev["session"]))
   return sessions
 
 
@@ -5073,12 +5120,16 @@ def cross_qualification(entry, refs, by_id, issue_states, label, require_known=T
   require(not claimed_loss or irreversible, "main-item exemption requires original irreversible-loss evidence")
   basis = promotion_basis(issue)
   historical = {key for key in (issue or {}).get("source_sessions") or [] if isinstance(key, str)}
+  current = sessions
+  if issue and issue.get("decision") == "hold":
+    # Rereading a session the store already had before the hold brings no new evidence.
+    current = sessions - (historical - basis[0])
   return {
     "decision": issue.get("decision") if issue else None,
     "current_sessions": sorted(sessions),
-    "counted_sessions": sorted(sessions | (basis[0] if basis else set())),
+    "counted_sessions": sorted(current | (basis[0] if basis else set())),
     "cumulative_sessions": sorted(sessions | historical),
-    "reaches_threshold": bool(sessions) and surfaces(issue, sessions),
+    "reaches_threshold": bool(sessions) and surfaces(issue, current),
     "irreversible_data_loss": irreversible,
   }
 
@@ -5372,6 +5423,7 @@ def check_tracking_accounting(report, item, owners=None):
       errors.append(f"no destination for input observation ({label(key)})")
   for key in sorted(outputs.keys() - inputs.keys()):
     errors.append(f"output observation has no corresponding input ({label(key)})")
+  output_covered = {}
   for obs in report.get("tracking_observations") or []:
     for action in tracking_by_action(obs):
       event = action["events"][0]
@@ -5379,6 +5431,11 @@ def check_tracking_accounting(report, item, owners=None):
       if key not in inputs:
         continue
       original = inputs[key]
+      if obs.get("outcome") == "recurrence":
+        output_covered.setdefault(key, set()).add(obs.get("covered") or "unknown")
+      if owners is not None and original["change_id"] in owners and obs.get("issue_id") != owners[original["change_id"]]:
+        errors.append(f"output observation is filed under issue {obs.get('issue_id')}, but change {original['change_id']} "
+                      f"belongs to {owners[original['change_id']]} ({label(key)})")
       anchor = event.get("incident_key")
       if (action["evidence"][0]["session"] not in original["sessions"]
           or (anchor and original["incidents"] and anchor not in original["incidents"])):
@@ -5430,8 +5487,12 @@ def check_tracking_accounting(report, item, owners=None):
     elif decision == "reclassified":
       if shown != {entry.get("to_outcome")}:
         errors.append(f"to_outcome {entry.get('to_outcome')!r} does not match the output outcome ({label(key)})")
+      elif len(output_covered.get(key, ())) > 1:
+        errors.append(f"output copies disagree on recurrence coverage {sorted(map(str, output_covered[key]))} ({label(key)})")
     elif shown != outcomes:
       errors.append(f"outcome differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
+    elif output_covered.get(key, set()) != covered:
+      errors.append(f"recurrence coverage differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
     if decision == "kept" and len(sources) > 1:
       errors.append(f"reported by {len(sources)} input observations, so it must be merged with merged_from listing each ({label(key)})")
     if decision == "merged":
@@ -5988,7 +6049,7 @@ def validate_verify_parts(args, plan, run, canonical, source_unit, targets):
 
 CHANGE_KINDS = ("rule", "skill", "command", "hook", "script")
 CONTENT_KINDS = ("rule", "skill", "command")
-SKILL_HEADER = re.compile(r"Base directory for this skill: (\S+)")
+SKILL_HEADER = re.compile(r"Base directory for this skill: ([^\r\n]+)")
 
 
 def flat_strings(value):
@@ -6080,8 +6141,12 @@ def rule_loads(rows, before, source_path=None):
       # An output style records its name, not its path, so it only answers for output-styles/<name>.md.
       style = attachment.get("style") if isinstance(attachment.get("style"), dict) else {}
       path = Path(source_path)
-      if path.parent.name == "output-styles" and path.name == f"{style.get('name')}.md" and isinstance(style.get("prompt"), str):
+      same = path.name == f"{style.get('name')}.md"
+      if path.parent.name == "output-styles" and same and isinstance(style.get("prompt"), str):
         loads.append((number, row.get("timestamp"), [style["prompt"]]))
+      elif path.parent.name == "output-styles" and not same and loads:
+        # Only one style is active, so switching to another ends this one: the last load no longer has its text.
+        loads.append((number, row.get("timestamp"), []))
       continue
     if attachment.get("type") != "instructions":
       continue
@@ -6107,7 +6172,7 @@ def skill_loads(rows, before, kind, name):
       continue
     for leaf in flat_strings(row.get("message", row.get("content", ""))):
       header = SKILL_HEADER.match(leaf.lstrip())
-      if kind == "skill" and header and header.group(1).rstrip("/").rsplit("/", 1)[-1] == name:
+      if kind == "skill" and header and header.group(1).strip().rstrip("/").rsplit("/", 1)[-1] == name:
         loads.append((number, row.get("timestamp"), [leaf]))
       elif kind == "command" and any(f"<command-name>{slash}{name}</command-name>" in leaf for slash in ("/", "")):
         # Only the expansion right behind this invoke is its text. The next interaction (an assistant turn, a
@@ -6120,6 +6185,34 @@ def skill_loads(rows, before, kind, name):
           body.extend(texts)
         loads.append((number, row.get("timestamp"), body))
   return loads
+
+
+SHELL_NONCODE = re.compile(r"^[ \t]*#.*$|(?<!<)<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n[\s\S]*?^[ \t]*\2$", re.M)
+# An option such as "-X dev" or "-o pipefail" stays one word, so its value is not taken for the script.
+SHELL_WORDS = re.compile(r"&?[<>]+[&|]?|[;|&()\n]+|(?:(?:(?<!\S)-(?:[XW]|[a-z]*o|-with|-python|-project|-directory)|(?<=env )-u)[ \t]+)?"
+                         r"(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|[^\s;|&()<>'\"\\])+", re.S)
+# Words that may stand before the file a command starts, and options after which an interpreter does not run it.
+SCRIPT_LAUNCHER = re.compile(r"\w+=.*|(?:.*/)?(?:(?:ba|z|k|da)?sh|python[\d.]*|node|bun|deno|ruby|perl|uv|env)|run|source|\.|exec|command|nohup|time|"
+                             r"timeout|caffeinate|nice|\d+[smhd]?|sudo|if|then|elif|else|while|until|do|!|\{|-.+", re.S)
+# Matched with the program before them: "sh -n" and "sh -s" do not run the file, "python3 -s" and "sudo -n" do.
+SCRIPT_NOT_RUN = re.compile(r"\S* (?:--check|-[A-Za-z]*[cm])|\S*sh -[A-Za-z]*[cns][A-Za-z]*|command -[vV]")
+
+
+def runs_script(command, name):
+  """Whether a shell command starts the named file, as its executable or as an interpreter's script; a mention does not count."""
+  starting, program = True, ""
+  for word in SHELL_WORDS.findall(SHELL_NONCODE.sub(r"\3", command.replace("\\\n", " "))):
+    plain = re.sub(r"['\"\\]", "", word)
+    if not word.strip(";|&()\n"):
+      # What follows a closed substitution is still an argument of the outer command.
+      starting = not word.endswith(")")
+    elif starting and f"/{plain}".endswith(f"/{name}"):
+      return True
+    else:
+      starting = starting and bool(SCRIPT_LAUNCHER.fullmatch(plain)) and not SCRIPT_NOT_RUN.fullmatch(f"{program} {plain}")
+      if not plain.startswith("-"):
+        program = plain
+  return False
 
 
 def event_evidence(session_file, change_id, change=None, source_line=None, tool_call_id=None, *, session_id=None):
@@ -6185,7 +6278,10 @@ def event_evidence(session_file, change_id, change=None, source_line=None, tool_
     # alone (advisor review 2026-12-21, Codex 4). Count it as loaded only when the event itself invokes the named
     # hook or script; otherwise keep the citation as a candidate the store records as unchecked.
     name = change.get("name") or Path(str((change.get("source") or {}).get("path") or "")).name
-    if name and name in json.dumps(row, ensure_ascii=False):
+    call = next((block for call_id, block in tool_ids(row)[0] if call_id == key), {})
+    invocation = call.get("input") or row.get("attachment")
+    command = invocation.get("command") if isinstance(invocation, dict) else None
+    if name and isinstance(command, str) and runs_script(command, name):
       return {**out, "loaded": "loaded", "basis": "executed_in_event", "load_time": iso(effective),
               "reason": f"the event at or after the effective time runs {name}"}
     return {**out, "loaded": "unchecked", "basis": "effective_time_only", "load_time": iso(effective),
@@ -6279,6 +6375,7 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
   if not isinstance(observations, list):
     return
   sources = {s["session"]: s["source"] for s in plan["sessions"]}
+  separated = {s["session"] for s in plan["sessions"] if "transcript_session" in s}
   snapshot_path = run / "private/event-sources.json"
   snapshots = load(snapshot_path) if snapshot_path.is_file() else {}
   if plan.get("supplement"):
@@ -6355,7 +6452,7 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
           event["incident_key"] = anchor["event_key"]
           if call is None:
             # Tracking persists the original session-line key; the finding can cite a specific block on that line.
-            key = f"{Path(sources.get(session, session)).stem}:{line}"
+            key = f"{session if session in separated else Path(sources.get(session, session)).stem}:{line}"
             event.update(event_key=key, event_key_kind="session_line", observation_key=f"{key}|{change_id}")
         elif entry["role"] == "action":
           unlocated.append(entry)
@@ -6535,7 +6632,7 @@ def validate_stage(args, plan, run):
         key = session["session"]
         if key in requested and key not in canonical:
           events, _ = child_events(evidence[key], cutoff, start, audit)
-          require(render_events_body(events) == Path(session["document"]).read_text(encoding="utf-8"), "supplement source changed")
+          require(render_events_body(events) == Path(session["document"]).read_bytes().decode("utf-8"), "supplement source changed")
           canonical[key] = events
   elif args.stage == "reading" and (run / "supplement-plan.json").is_file():
     previous = prior_validation(plan, run, "reading")
@@ -7175,7 +7272,7 @@ def secondary_script(preset, out):
   concurrency = preset.get("concurrency")
   require(isinstance(concurrency, int) and not isinstance(concurrency, bool) and 1 <= concurrency <= 16, "concurrency must be 1..16")
   orders = preset.get("orders")
-  require(isinstance(orders, list) and 0 < len(orders) <= 16, "secondary preset needs 1..16 orders")
+  require(isinstance(orders, list) and orders, "secondary preset needs at least one order")
   for order in orders:
     require(isinstance(order, dict) and isinstance(order.get("unit"), str) and order["unit"], "secondary order needs a unit")
     source, lines = _line_count(order.get("input_path") or "", order["unit"] + " input")
@@ -7183,14 +7280,21 @@ def secondary_script(preset, out):
     require(source.is_relative_to(out) and report.is_relative_to(out), order["unit"] + " input and report must sit inside the out dir")
     require(isinstance(order.get("count"), int), order["unit"] + " needs a count")
     order.update(input_path=str(source), lines=lines, report_path=str(report))
-  script_path = embed_cross_template("secondary", preset, out / f"workflow-{preset['stage']}.js")
-  return {"kind": "secondary", "stage": preset["stage"], "orders": len(orders), "workflow_script_path": str(script_path)}
+  scripts = []
+  for start in range(0, len(orders), SECONDARY_SCRIPT_ORDERS):
+    suffix = f"-{len(scripts) + 1}" if start else ""
+    scripts.append(str(embed_cross_template("secondary", {**preset, "orders": orders[start:start + SECONDARY_SCRIPT_ORDERS]},
+                                            out / f"workflow-{preset['stage']}{suffix}.js")))
+  return {"kind": "secondary", "stage": preset["stage"], "orders": len(orders), "workflow_script_path": scripts[0],
+          **({"workflow_script_paths": scripts} if len(scripts) > 1 else {})}
 
 
 # Batch seats read a copy of each report without tracking; 2026-12-21 put 205 sessions at 12.9M characters, which
 # 24 batches kept near 540k each beside the shared indexes. Smaller runs get fewer seats instead of 24 thin ones.
 CROSS_BATCH_VIEW_CHARS = 500_000
 SECONDARY_STAGES = ("cross-decide", "cross-taxonomy")
+# The secondary template declares at most this many seats, so a larger decision round needs several scripts.
+SECONDARY_SCRIPT_ORDERS = 16
 CROSS_PREP_STEPS = ("batches", "synthesis", "decide", "taxonomy", "manifest", "verify-parts")
 DECIDE_INSTRUCTIONS = (
   "完整讀取 existing_patterns、existing_secondary_patterns 及 candidates。逐筆裁決每個 candidate 的 pending_source_ids 去向，"
@@ -7289,7 +7393,7 @@ def prep_tracking_path(run):
   raise Invalid("run has no tracking-index.txt or tracking-context.json; prepare the run with a tracking context")
 
 
-def prep_batches(plan, run):
+def prep_batches(plan, run, plan_path):
   files = stage_items(plan, run, "cross")[0]["input_reports"]
   require(len(files) == len(set(files)), "cross input reports repeat")
   prep_refuse_after(sorted((run / "reports").glob("cross-b[0-9][0-9].json")), "batch")
@@ -7320,7 +7424,7 @@ def prep_batches(plan, run):
     items.append({"unit": unit, "input_reports": reports, "read_views": copies,
                   "expected_source_ids": [key for path in reports for key in ids[path]]})
   partition_path = run / "cross-partition.json"
-  save(partition_path, {"plan": str(run / "plan.json"), "source_count": len(files),
+  save(partition_path, {"plan": plan_path, "source_count": len(files),
                         "items": [{key: item[key] for key in ("unit", "input_reports", "read_views")} for item in items]})
   transfer_paths = [path for item in items for path in item["input_reports"]]
   rows = tracking_transfer_rows(inputs, tracking_change_owners(run))
@@ -7426,7 +7530,7 @@ def prep_check_synthesis(run, dirs, batches):
 
 def prep_decide(plan, run, dirs):
   require(dirs, "decide step needs the synthesis seat's --transcript-dir")
-  prep_refuse_after(sorted((run / "reports").glob("cross-decide-[0-9][0-9].json")), "decision")
+  prep_refuse_after(sorted((run / "reports").glob("cross-decide-[0-9][0-9]*.json")), "decision")
   batches = load(run / "cross-batch-results.json")["batches"]
   partial = prep_check_synthesis(run, dirs, batches)
   done = {row["id"] for row in partial["dispositions"]}
@@ -7450,10 +7554,15 @@ def prep_decide(plan, run, dirs):
             "instructions": DECIDE_INSTRUCTIONS, "orders": orders, "synthesis_transcript_dirs": dirs}
   script = secondary_script(preset, run) if orders else None
   save(preset_path, preset)
-  return {"step": "decide", "pending_candidates": len(pending), "seats": len(orders),
-          "workflow_script_path": script and script["workflow_script_path"],
-          "next": ("dispatch the script; then cross-prep --step taxonomy --transcript-dir <decision transcripts>" if orders
-                   else "no candidates are left; run cross-prep --step taxonomy without transcript dirs")}
+  result = {"step": "decide", "pending_candidates": len(pending), "seats": len(orders),
+            "workflow_script_path": script and script["workflow_script_path"],
+            "next": ("dispatch the script; then cross-prep --step taxonomy --transcript-dir <decision transcripts>" if orders
+                     else "no candidates are left; run cross-prep --step taxonomy without transcript dirs")}
+  if script and "workflow_script_paths" in script:
+    result.update(workflow_script_paths=script["workflow_script_paths"],
+                  next="dispatch every script in workflow_script_paths, one after another; then cross-prep --step taxonomy "
+                       "with one --transcript-dir per dispatched script")
+  return result
 
 
 def prep_check_decisions(run, preset, dirs):
@@ -7513,7 +7622,7 @@ def prep_taxonomy(plan, run, dirs):
           "next": "dispatch the script; then cross-prep --step manifest --transcript-dir <taxonomy transcripts>"}
 
 
-def prep_manifest(plan, run, dirs):
+def prep_manifest(plan, run, dirs, plan_path):
   require(dirs, "manifest step needs the taxonomy seat's --transcript-dir")
   results = load(run / "cross-batch-results.json")
   synthesis = load(run / "cross-synthesis-preset.json")
@@ -7527,7 +7636,7 @@ def prep_manifest(plan, run, dirs):
                       "transcript_dirs": decide_dirs if load(input_path)["candidates"] else []})
   tracking = synthesis["tracking_context_path"]
   manifest = {"schema_version": 1, "kind": "cross-composition", "run_id": run.name, "run_path": str(run),
-              "plan_path": str(run / "plan.json"), "source_partition": str(run / "cross-partition.json"), "tracking_context": tracking,
+              "plan_path": plan_path, "source_partition": str(run / "cross-partition.json"), "tracking_context": tracking,
               "partial_report": synthesis["report_path"], "output_report": str(run / "reports" / "cross-composed.json"),
               "analyst_artifacts": results["artifacts"],
               "semantic_artifacts": {"synthesis_packet": synthesis["synthesis_packet_path"], "remaining": str(run / "cross-final-remaining.json"),
@@ -7582,11 +7691,12 @@ def cross_prep(args):
   seats it feeds have written, so a repair edits those reports instead of re-dispatching from changed inputs.
   """
   plan, run = plan_context(args.plan)
+  plan_path = str(Path(args.plan).resolve())
   dirs = [str(Path(path).expanduser().resolve()) for path in args.transcript_dir]
   if args.step in ("batches", "verify-parts"):
     require(not dirs, args.step + " takes no --transcript-dir")
   if args.step == "batches":
-    return prep_batches(plan, run)
+    return prep_batches(plan, run, plan_path)
   if args.step == "synthesis":
     return prep_synthesis(plan, run, dirs)
   if args.step == "decide":
@@ -7594,7 +7704,7 @@ def cross_prep(args):
   if args.step == "taxonomy":
     return prep_taxonomy(plan, run, dirs)
   if args.step == "manifest":
-    return prep_manifest(plan, run, dirs)
+    return prep_manifest(plan, run, dirs, plan_path)
   return prep_verify_parts(run, args.part_size, args.source_split)
 
 

@@ -55,7 +55,7 @@ class _CircuitBreaker:
         self.consecutive_400 = 0
         self.tripped = False
 
-    def record_success(self) -> None:
+    def reset_streak(self) -> None:
         self.consecutive_400 = 0
 
     def record_http_400(self) -> bool:
@@ -199,10 +199,16 @@ async def _post(
         if breaker.tripped:
             raise _CircuitBreakerOpen("HTTP 400 circuit breaker")
 
-    resp = await post_apify_run(
-        http, url, params=params, payload=payload, timeout=CLIENT_TIMEOUT_SECS,
-        before_post=_abort_if_tripped,
-    )
+    try:
+        resp = await post_apify_run(
+            http, url, params=params, payload=payload, timeout=CLIENT_TIMEOUT_SECS,
+            before_post=_abort_if_tripped,
+        )
+    except httpx.HTTPError:
+        breaker.reset_streak()
+        raise
+    if resp.status_code != 400:
+        breaker.reset_streak()
     resp.raise_for_status()
     rows = resp.json()
     if not isinstance(rows, list):
@@ -259,7 +265,6 @@ async def fetch(source: SourceConfig, http: httpx.AsyncClient) -> list[Item]:
         except (httpx.HTTPError, ValueError) as exc:
             failed_handles.append(f"@{handle} ({_format_handle_error(exc)})")
             continue
-        breaker.record_success()
         if not data:
             continue
         saw_rows = True

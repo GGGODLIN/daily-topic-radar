@@ -146,16 +146,17 @@ def substitution_end(command, start):
   return None
 
 
-def split_commands(command):
+def split_commands(command, skip_arithmetic=False):
   """Split on unquoted separators; `$(…)` and backtick bodies become commands of their own.
 
+  With skip_arithmetic, a `$((…))` expression is no command, but substitutions inside it still are.
   Returns None when a quote or substitution never closes, so the caller can fall back.
   """
-  segments, nested, current, quote, i = [], [], "", "", 0
+  segments, nested, current, quote, i, arithmetic_end = [], [], "", "", 0, 0
   while i < len(command):
     ch = command[i]
     if ch == "\\" and quote != "'":
-      current += command[i:i + 2]
+      current += command[i:i + 2] if i >= arithmetic_end else ""
       i += 2
       continue
     if quote != "'" and (ch == "`" or command.startswith("$(", i)):
@@ -163,9 +164,18 @@ def split_commands(command):
       end = command.find("`", start) + 1 if ch == "`" else substitution_end(command, start)
       if not end:
         return None
-      nested.extend(shell_segments(command[start:end - 1]))
-      current += "$()"
+      # 整個算式只留一個佔位；算式裡的跳脫或換行再補字，會把它拆成另一個字。
+      current += "$()" if i >= arithmetic_end else ""
+      # 兩層括號要一起收尾才是算式；`$((a); b)` 是替換裡開子 shell。
+      if skip_arithmetic and command.startswith("$((", i) and substitution_end(command, start + 1) == end - 1:
+        arithmetic_end = max(arithmetic_end, end)
+        i = start + 1
+        continue
+      nested.extend(shell_segments(command[start:end - 1], skip_arithmetic))
       i = end
+      continue
+    if i < arithmetic_end:
+      i += 1
       continue
     if quote:
       quote = "" if ch == quote else quote
@@ -181,8 +191,8 @@ def split_commands(command):
   return None if quote else [*segments, current, *nested]
 
 
-def shell_segments(command):
-  segments = split_commands(command)
+def shell_segments(command, skip_arithmetic=False):
+  segments = split_commands(command, skip_arithmetic)
   if segments is None:
     # 引號沒收尾多半是 heredoc 內文的撇號；硬照引號切會把後面的指令整段吞掉。
     return re.split(r"\|\||&&|;|\||\n", command)
@@ -195,7 +205,7 @@ def shell_segments(command):
         words = shlex.split(segment[inline.end():])
       except ValueError:
         continue
-      out.extend(shell_segments(words[0]) if words else [])
+      out.extend(shell_segments(words[0], skip_arithmetic) if words else [])
   return out
 
 
@@ -426,7 +436,8 @@ def action_keys(blocks):
       continue
     raw_input = block.get("input")
     command = str(raw_input.get("command", "") if isinstance(raw_input, dict) else "")
-    for segment in shell_segments(command):
+    # root_search 的切法跟著凍結的 GATE_VERSION，算式只在算動作時略過。
+    for segment in shell_segments(command, skip_arithmetic=True):
       words = [w for w in segment.split() if not re.match(r"^\w+=\S*$", w) and w != "command"]
       if words:
         keys.add("Bash:" + os.path.basename(words[0]))

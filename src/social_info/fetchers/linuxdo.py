@@ -14,6 +14,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -253,7 +254,7 @@ def _fetch_via_crawl4ai(url: str) -> tuple[str | None, str]:
     try:
         with urllib.request.urlopen(req, timeout=FALLBACK_TIMEOUT_SECONDS) as resp:
             envelope = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+    except (HTTPException, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return None, f"crawl4ai:{type(exc).__name__}"
     content = (envelope.get("result") or {}).get("content") or []
     if not content or not isinstance(content[0], dict):
@@ -308,7 +309,7 @@ def _fetch_via_firecrawl(url: str) -> tuple[str | None, str]:
             parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         return None, f"firecrawl:HTTP-{exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+    except (HTTPException, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return None, f"firecrawl:{type(exc).__name__}"
     raw = (parsed.get("data") or {}).get("rawHtml") or ""
     if parsed.get("success") is True and isinstance(raw, str) and _is_rss_xml(raw):

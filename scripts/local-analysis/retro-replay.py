@@ -53,7 +53,7 @@ FINAL_STATUSES = ("complete", "cannot_replay", "unfaithful", "model_unavailable"
 
 SENTINEL = "\u0001RETRO-RULE-SITE-{}\u0001"
 REPLAYABLE_KINDS = ("rule", "skill")
-SKILL_HEADER = re.compile(r"Base directory for this skill: (\S+)")
+SKILL_HEADER = re.compile(r"Base directory for this skill: ([^\r\n]+)")
 CC_INSTRUCTIONS_HEAD = (
   "Codebase and user instructions are shown below. Be sure to adhere to these instructions. "
   "IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written."
@@ -261,7 +261,7 @@ def snapshots_before(entries, line):
 
 def is_skill_body(text, name):
   header = SKILL_HEADER.match(text.lstrip())
-  return bool(header) and header.group(1).rstrip("/").rsplit("/", 1)[-1] == name
+  return bool(header) and header.group(1).strip().rstrip("/").rsplit("/", 1)[-1] == name
 
 
 def rebuild(rows, line, change, max_tokens, stand_in=None):
@@ -828,7 +828,12 @@ def load_record(path):
 
 
 def used_versions(record):
-  return {a.get("version") for a in record.get("attempts", [])}
+  attempts = record.get("attempts", [])
+  used = {a.get("version") for a in attempts}
+  # 原樣臂每次送出所有載入點各自的版本，attempt 的 version 只記最後一個。
+  if any(a.get("arm") == "original" for a in attempts):
+    used.update(site.get("recorded") for site in record.get("replacements", []))
+  return used
 
 
 def resume_mismatches(record, spec, endpoint, predicate, size, stand_in=None):
@@ -1001,6 +1006,8 @@ def judge_input_command(args):
     side = load_record(path)
     if side["purpose"] != "side_effect" or side["status"] != "complete" or side["change"]["id"] != record["change"]["id"]:
       raise Usage("side-effect run " + str(path) + " is not a complete side-effect run of the same change")
+    if side.get("model_config", {}).get("stand_in_model"):
+      raise Usage("side-effect run " + str(path) + " used a stand-in model, so its replies cannot back a verdict")
     # 合併後整份署名主實驗的模型、路線與規則版本；副作用回應若來自別的設定，署名就是假的。
     differs = [label for label, mine, theirs in (
       ("model", record["model_config"]["model"], side["model_config"]["model"]),

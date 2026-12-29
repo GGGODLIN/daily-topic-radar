@@ -1113,6 +1113,33 @@ def batch_state(index, run_id, status):
           "source": run_entry["source"]}
 
 
+def revise_discoveries(existing, proposed, run):
+  """Link what a completion changed to the discoveries its own applied partial batch wrote."""
+  index = by_id(existing)
+  partial = batch_state(index, run["id"], "partial")
+  # The id is only a folder name, which another run can reuse.
+  if partial["state"] != "applied" or (partial["source"], partial["cutoff"]) != (run["source"], run["cutoff"]):
+    return proposed
+  written = index["ingest-start:" + batch_key(run["id"], "partial")]["written_ids"]
+  revised = {row["id"]: "discovery-revision:" + row["id"].removeprefix("discovery:") for row in proposed
+             if row["type"] == "discovery" and row["id"] in written and not same(index[row["id"]], row)}
+  rows = []
+  for row in proposed:
+    if row["id"] in revised:
+      row = {**row, "id": revised[row["id"]], "supersedes": row["id"]}
+    elif row["type"] == "discovery_review" and row["discovery_id"] in revised:
+      # These checks judged the revised text, so they must not attach to the earlier one.
+      home, point = revised[row["discovery_id"]], row["source"]
+      row = {**row, "id": f"discovery-review:{home}:{point['path']}:{point['line']}", "discovery_id": home}
+    rows.append(row)
+  return rows
+
+
+def current_discoveries(rows):
+  replaced = {row["supersedes"] for row in rows if row["type"] == "discovery" and "supersedes" in row}
+  return [row for row in rows if row["id"] not in replaced]
+
+
 def plan_ingest(existing, proposed, proposals, run_id, status, recoverable):
   fresh, skipped = plan_append(existing, proposed)
   extra, tally = plan_observations(existing, observation_bodies(existing, run_id, proposals))
@@ -1164,7 +1191,10 @@ def ingest(store, packet_path, apply):
   recoverable = "ingest_version" in packet
 
   def process(existing, handle=None):
-    fresh, skipped, tally, committed, state = plan_ingest(existing, proposed, proposals, run_id, status, recoverable)
+    # Only a packet checked against its retained run below may revise what the partial batch stored.
+    verified = recoverable and status == "complete" and "plan" in (packet.get("run_metadata") or {})
+    rows = revise_discoveries(existing, proposed, packet["run"]) if verified else proposed
+    fresh, skipped, tally, committed, state = plan_ingest(existing, rows, proposals, run_id, status, recoverable)
     if committed and "plan" in packet.get("run_metadata", {}):
       spec = importlib.util.spec_from_file_location("retro_import", Path(__file__).with_name("retro-import.py"))
       importer = importlib.util.module_from_spec(spec)
@@ -1784,7 +1814,7 @@ def row_issue_sessions(row):
         if isinstance(s, str) and s.strip():
           yield row["issue_id"], s.strip()
       for ev in raw.get("evidence") or []:
-        s = ev.get("session") if isinstance(ev, dict) else None
+        s = ev.get("transcript_session", ev.get("session")) if isinstance(ev, dict) else None
         if isinstance(s, str) and s.strip():
           yield row["issue_id"], s.strip()
   elif row["type"] == "event":
@@ -2249,6 +2279,7 @@ def list_issues(
         rows.append(row)
       if reports_root is not None:
         index[row["id"]] = row if row["type"] in ("run", "ingest_start", "ingest_receipt") else {"type": row["type"]}
+  rows = current_discoveries(rows)
   selected = [
     row for row in rows if row["type"] == "issue" and (issue is None or row["issue_id"] == issue)
   ]
@@ -2617,6 +2648,7 @@ def tracking_context(store, issue):
   with locked(store) as (_folder, handle):
     rows = load_entries(handle, kinds={"issue", "discovery", "event", "decision", "progress", "change", "backfill",
                                       *TRACKING_RECORDS})
+  rows = current_discoveries(rows)
   proposals, decisions, _ = tracking_catalog(rows)
   tracking = tracking_projection(active_tracking(proposals, decisions))
   require(
@@ -2680,6 +2712,9 @@ def issue_index(store, out_dir):
   if os.path.lexists(folder) and os.path.lexists(os.path.join(folder, RECORDS)):
     with locked(store) as (_folder, handle):
       rows = load_entries(handle, kinds={"issue", "decision", "discovery", "event"})
+  # Count only what the latest versions cite, but walk the earlier ones too: a decision made between the two
+  # imports must not turn the sessions it already covered into new ones.
+  current = {pair for row in current_discoveries(rows) for pair in row_issue_sessions(row)}
   titles, sessions, since, decided = {}, {}, {}, {}
   for row in rows:
     if row["type"] == "issue":
@@ -2689,6 +2724,8 @@ def issue_index(store, out_dir):
       decided[row["issue_id"]] = row["action"]
       since[row["issue_id"]] = []
     for issue, session in row_issue_sessions(row):
+      if (issue, session) not in current:
+        continue
       bucket = sessions.setdefault(issue, {})
       if session not in bucket:
         bucket[session] = None

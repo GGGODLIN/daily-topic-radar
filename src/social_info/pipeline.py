@@ -165,6 +165,7 @@ async def _run_one_fetcher(source: SourceConfig, http: httpx.AsyncClient) -> Fet
 
     last_exc: BaseException | None = None
     last_class: str = ""
+    kept: list[Item] = []
     attempt = 0
     for delay_index in range(len(TRANSIENT_RETRY_DELAYS) + 1):
         attempt += 1
@@ -181,6 +182,10 @@ async def _run_one_fetcher(source: SourceConfig, http: httpx.AsyncClient) -> Fet
         except Exception as e:
             last_exc = e
             last_class = classify_error(e)
+            # LinuxDO, Twitter and Reddit fetchers can attach already-validated items on
+            # partial failure (`exc.kept`). A retry may fail earlier and keep fewer, so
+            # hold on to the fullest attempt.
+            kept = max(list(getattr(e, "kept", None) or []), kept, key=len)
             if last_class != "transient":
                 break
             if delay_index < len(TRANSIENT_RETRY_DELAYS):
@@ -188,12 +193,9 @@ async def _run_one_fetcher(source: SourceConfig, http: httpx.AsyncClient) -> Fet
                 continue
             break
 
-    # LinuxDO and Twitter fetchers can attach already-validated items on partial
-    # failure (`exc.kept`). Other failures arrive with nothing to keep.
-    kept = getattr(last_exc, "kept", None)
     return FetchResult(
         source_id=source.id,
-        items=list(kept) if kept else [],
+        items=kept,
         ok=False,
         error=_redact_secrets(f"{type(last_exc).__name__}: {last_exc}"),
         error_class=last_class or "persistent_error",

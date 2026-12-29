@@ -338,6 +338,19 @@ class Database:
             )
         return issues
 
+    def current_empty_sources(self) -> list[str]:
+        """Return source IDs whose most recent fetch_run succeeded with 0 items.
+
+        Unlike source_stats_for_date, this ignores the report date, so a partial
+        run or a --date backfill neither drops nor revives a source.
+        """
+        cur = self.conn.execute(
+            "SELECT source FROM fetch_runs "
+            "WHERE id IN (SELECT MAX(id) FROM fetch_runs GROUP BY source) "
+            "AND status = 'ok' AND COALESCE(items_fetched, 0) = 0"
+        )
+        return [r["source"] for r in cur]
+
     def last_nonempty_ok_at(self, sources: list[str]) -> dict[str, str]:
         """Latest started_at per source among successful runs that fetched at least one item."""
         if not sources:
