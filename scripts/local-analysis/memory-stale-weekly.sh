@@ -13,10 +13,10 @@ cat <<'EOF'
 
 ## Step 1 — 讀前一晚的結果
 
-看 `/Users/linhancheng/Desktop/projects/learner1-shadow-eval/data/weekly/` 下日期最新的資料夾，讀 `meta.json` 與 `candidates.json`。
+看 `/Users/linhancheng/Desktop/projects/learner1-shadow-eval/data/weekly/` 下日期最新的資料夾，讀 `meta.json`、`candidates.json` 與 `due.json`。
 
 - 最新資料夾超過 3 天、沒有 `candidates.json`，或 `meta.json` 沒有 `finished`：前一晚沒跑成。報告只寫這件事、`meta.json` 的 `notices`，以及 `~/Library/Logs/memory-stale-weekly.log` 最後的錯誤，然後結束。
-- 沒有候選且沒有 `notices`：只輸出 `__SILENT__`。
+- 沒有候選、`due.json` 也是空的，而且沒有 `notices`：只輸出 `__SILENT__`。
 
 ## Step 2 — 逐條查證
 
@@ -28,6 +28,14 @@ cat <<'EOF'
 - 同一個過期說法也出現在索引行或相關筆記時，列在同一條的「連帶改法」。
 - frontmatter 摘要、標題、開頭第一段與索引行過期：替換原句。其他內文過期：檔尾加更正行。
 - 查不完就明寫還有幾條沒查，不要寫成全部查完。
+
+## Step 2b — 查到期的暫時狀態
+
+`due.json` 是 Supermemory 替筆記裡的暫時狀態定的到期日（`path` 是筆記、`memory` 是它的摘要、`reason` 是到期理由）。到期日是模型估的，不代表事情真的結束。逐條讀原筆記，再照 Step 2 的證據規則查：
+
+- **已結束**：提議把描述這個暫時狀態的那一小段縮成一句結論（結果、日期、證據）。只動那一小段，不順手改寫別處；使用者原話、仍有效的規則與限制、決定的理由一律保留，縮掉的內容在報告寫明。
+- **還沒結束或查不到**：不改筆記，記一行現況。
+- 縮短會碰到原話、規則或理由，或你沒把握：列到「要使用者決定」，附前後對照。
 
 ## Step 3 — 分成三類
 
@@ -52,6 +60,9 @@ cat <<'EOF'
 
 ## 🟡 要使用者決定
 每條用白話寫：現在的筆記怎麼說、實際看到什麼、選項與建議、不處理會怎樣。沒有就寫「無」。
+
+## ⏳ 到期的暫時狀態
+每條一行：筆記連結、暫時狀態是什麼、已結束或還沒結束、證據。已結束而且可以縮短的，附 `old` 與 `new` 全文。`due.json` 是空的就省略本段。
 
 ## 不成立
 - <數量> 條，主要原因一句。
