@@ -20,7 +20,7 @@ cat <<'EOF'
 
 ## Step 2 — 逐條查證
 
-預設立場是「不成立」，要有第一手證據才算成立。證據順序、可用來源與改法格式，照 `/Users/linhancheng/Desktop/projects/learner1-shadow-eval/data/VERIFY_BRIEF.md` 的「證據順序」與「輸出」兩段做；更正行日期用今天。該檔要求寫 JSON 檔的部分不適用，結果直接寫進報告。
+預設立場是「不成立」，要有第一手證據才算成立。證據順序、可用來源與改法格式，照 `/Users/linhancheng/Desktop/projects/learner1-shadow-eval/docs/VERIFY_BRIEF.md` 的「證據順序」與「輸出」兩段做；更正行日期用今天。該檔要求寫 JSON 檔的部分不適用，結果直接寫進報告。
 
 - 先查 `triage.value` 為 `high` 的，再查 `low`。單項最多 4 次工具呼叫，查不到就算「查不到證據」，不硬猜。
 - 近期紀錄本身可能記錯；改法寫今天查到的現況，不照抄候選的 `now`。
