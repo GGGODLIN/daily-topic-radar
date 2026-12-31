@@ -703,6 +703,14 @@ class RetroCLI(unittest.TestCase):
     self.assertEqual(len([line for line in lines if line.startswith("I")]), 2)
     self.assertIn("watch retries", index)
     self.assertNotIn("x" * 100, index)
+    reading = path.parent / "tracking-index.reading.txt"
+    self.assertIn("I1｜Retry storm", reading.read_text())
+    self.assertIn("watch retries", reading.read_text())
+    self.assertNotIn("I2｜", reading.read_text())
+    self.assertEqual(self.stage(path, "reading")["tracking_index"], str(reading))
+    reading.write_text(reading.read_text() + "extra\n")
+    self.stage(path, "reading", code=2)
+    reading.unlink()  # a run prepared before the reading index existed
     self.assertEqual(self.stage(path, "reading")["tracking_index"], str(path.parent / "tracking-index.txt"))
 
   def test_inventory_copies_only_files_written_since_the_last_checkpoint(self):

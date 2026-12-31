@@ -2011,10 +2011,21 @@ def add_full_samples(out, written, seed, start, cutoff):
     save(session["packet"], packet)
 
 
-def tracking_index_text(tracking):
+READING_INDEX = "tracking-index.reading.txt"
+
+
+def tracking_index_text(tracking, *, changed_only=False):
+  """One line per past issue. Reading seats only observe changes, so they get the changed issues alone.
+
+  Cross stages match findings against every past issue and keep the full index.
+  """
   changes = {change["id"]: change for change in tracking.get("changes", [])}
   lines = ["每個舊問題一行。和本單位有關時，才到 tracking-context.json 用 Grep 查該 id 的完整背景。"]
+  if changed_only:
+    lines[0] += "這裡只列已有改動的舊問題；沒有改動的不用找，新舊題比對由後面的跨場階段做。"
   for issue in tracking.get("issues", []):
+    if changed_only and not issue.get("change_ids"):
+      continue
     parts = [issue.get("id", ""), issue.get("title", ""), f"決定={issue.get('decision')}"]
     for change_id in issue.get("change_ids") or []:
       change = changes.get(change_id, {})
@@ -2350,6 +2361,7 @@ def prepare(args):
     save(out / "private" / "tracking-context.json", full_tracking)
     save(out / "tracking-context.json", tracking)
     (out / "tracking-index.txt").write_text(tracking_index_text(tracking), encoding="utf-8")
+    (out / READING_INDEX).write_text(tracking_index_text(tracking, changed_only=True), encoding="utf-8")
   write_prepared_events(out / "canonical.json", canonical)
   if coverage["continuous_cutoff"] is None:
     write_prepared_events(out / "coverage-preexisting.json", preexisting)
@@ -3700,9 +3712,12 @@ def build_stage_args(args, plan, run):
     require(private.resolve() == private and private.is_file() and tracking_path.resolve() == tracking_path
             and load(tracking_path) == public_tracking(load(private), sanitizer()), "tracking context differs from its fixed projection")
     payload["tracking_context"] = str(tracking_path)
-    index_path = run / "tracking-index.txt"
+    # Runs prepared before the reading index existed keep the full one, so a resumed run stays on what its seats read.
+    changed_only = (run / READING_INDEX).is_file()
+    index_path = run / (READING_INDEX if changed_only else "tracking-index.txt")
     if args.stage in ("reading", "session-merge") and index_path.is_file():
-      require(index_path.read_text(encoding="utf-8") == tracking_index_text(load(tracking_path)), "tracking index differs from tracking context")
+      require(index_path.read_text(encoding="utf-8") == tracking_index_text(load(tracking_path), changed_only=changed_only),
+              "tracking index differs from tracking context")
       payload["tracking_index"] = str(index_path)
   elif not plan.get("preview_id") and tracking_path.is_file():
     payload["tracking_context"] = str(tracking_path)
