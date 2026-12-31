@@ -518,8 +518,8 @@ class RetroCLI(unittest.TestCase):
     preview = self.cli("preview", "--plan", path)["preview"]
     lines = preview["presentation"].splitlines()
     self.assertEqual(lines[0], "Retro 起跑預覽 " + plan["preview_id"])
-    self.assertEqual(lines[-2:], ["同意或取消請擇一整句回覆 " + preview["replies"]["approve"],
-                                  "同意或取消請擇一整句回覆 " + preview["replies"]["cancel"]])
+    self.assertEqual(lines[-2:], ["要開跑請回：" + preview["replies"]["approve"],
+                                  "不跑請回：" + preview["replies"]["cancel"]])
     text = preview["presentation"]
     self.assertIn("範圍：台北時間 10-19 12:00 到 10-20 12:00（約 1.0 天），全部專案，含轉發 worker", text)
     self.assertIn("要讀：真人主對話 1 場、轉發 worker 0 場、必讀子代理 0 個", text)
@@ -2274,6 +2274,62 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     ):
       record(rows)
       self.assertEqual(invoke(first, line, 0)["items"], [])
+
+  def test_short_start_reply_binds_to_the_latest_preview_and_old_previews_still_work(self):
+    home = self.root / "home"
+    transcript = home / ".claude/projects/control/control.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.touch()
+    self.source("human", [user("source finding")])
+    inventory, _ = self.inventory()
+
+    def draft(*options):
+      return self.cli("prepare", "--inventory", inventory, "--out", self.new("run"), "--window", "day",
+                      "--approval-source", transcript, *options, home=home)
+
+    first, second = draft(), draft("--read-model", "fixture-other-model")
+    stamp, late = "2099-01-01T01:00:00Z", "2099-01-01T01:05:00Z"
+    self.assertEqual(first["preview"]["replies"], {"approve": "開始 Retro", "cancel": "取消 Retro"})
+    preview_id = json.loads(Path(first["plan_path"]).read_text())["preview_id"]
+    shown = assistant(first["preview"]["presentation"], timestamp=stamp)
+    newer = assistant(second["preview"]["presentation"], timestamp=stamp)
+    # The preview as it was printed before the short reply existed.
+    legacy = assistant("\n".join(first["preview"]["presentation"].splitlines()[:-2] + [
+      "同意或取消請擇一整句回覆 " + verb + " Retro " + preview_id for verb in ("開始", "取消")]), timestamp=stamp)
+    say = lambda text, **fields: user(text, timestamp=stamp, **fields)
+
+    def invoke(batch, rows, line, code):
+      transcript.write_text("".join(json.dumps({"sessionId": "control", "uuid": f"event-{i}", **row}, ensure_ascii=False) + "\n"
+                                    for i, row in enumerate(rows, 1)), encoding="utf-8")
+      return self.cli("stage-args", "--plan", batch["plan_path"], "--stage", "reading", "--approval-line", str(line), home=home, code=code)
+
+    for batch, rows, line in (
+      (first, [say("開始 Retro"), shown], 1),
+      (first, [shown, say("開始")], 2),
+      (first, [shown, say("a")], 2),
+      (first, [shown, say("可以開始 Retro 了嗎")], 2),
+      (first, [shown, say("補讀 Retro")], 2),
+      (first, [shown, say("開始 Retro " + "0" * 32)], 2),
+      (first, [shown, say("開始 Retro", origin={"kind": "task-notification"})], 2),
+      (first, [shown, assistant("開始 Retro", timestamp=stamp)], 2),
+      (first, [shown, newer, say("開始 Retro")], 3),
+      (first, [shown, say("取消 Retro"), say("開始 Retro")], 3),
+      (first, [shown, say("開始 Retro"), say("取消 Retro")], 2),
+      (first, [shown, say("開始 Retro"), say("取消 Retro " + preview_id)], 2),
+      (first, [assistant(first["preview"]["presentation"] + "\n要開始嗎", timestamp=stamp), say("開始 Retro")], 2),
+      (first, [shown, user("開始 Retro", timestamp=late, promptSource="queued", turnOrigin="human", sentAtMs=0)], 2),
+    ):
+      self.assertIn("confirmation", invoke(batch, rows, line, 2)["error"], [rows, line])
+    self.assertEqual([item["session"] for item in invoke(second, [shown, newer, say("開始 Retro")], 3, 0)["items"]], ["human"])
+    for rows, line in (
+      ([shown, say("開始 Retro")], 2),
+      ([shown, say(" 開始retro。 ")], 2),
+      ([shown, say("這張摘要的子代理是什麼意思"), say("開始 Retro")], 3),
+      ([shown, say("開始 Retro " + preview_id)], 2),
+      ([legacy, say("開始 Retro " + preview_id)], 2),
+      ([legacy, say("開始 Retro")], 2),
+    ):
+      invoke(first, rows, line, 0)
 
   def test_prepare_uses_snapshot_redacts_before_paging_and_lists_unknown(self):
     source = self.source("human", [user("before snapshot"), assistant("x" * 239990 + " ghp_" + "a" * 30)])

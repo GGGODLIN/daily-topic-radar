@@ -2510,10 +2510,10 @@ def manual_preview(plan, audit):
                    if plan_view(plan) == "condensed" else {})},
     "models": plan["models"], "efforts": plan["efforts"], "concurrency": plan["concurrency"], "review": review,
   })
-  replies = {"approve": ("補讀 Retro " if supplemental else "開始 Retro ") + preview_id, "cancel": "取消 Retro " + preview_id}
+  replies = {"approve": "補讀 Retro" if supplemental else "開始 Retro", "cancel": "取消 Retro"}
   lines = [(SUPPLEMENT_TITLE if supplemental else PREVIEW_TITLE) + preview_id,
            *preview_lines(plan, preview, shown_sessions, supplemental)]
-  lines.extend("同意或取消請擇一整句回覆 " + reply for reply in replies.values())
+  lines.extend(["要開跑請回：" + replies["approve"], "不跑請回：" + replies["cancel"]])
   lines = [audit.redact_text(line) for line in lines]
   return {**preview, "presentation": "\n".join(lines), "replies": replies}
 
@@ -2578,13 +2578,26 @@ def typed_after(row, shown):
   return isinstance(sent, int) and sent >= moment(shown).timestamp() * 1000
 
 
+def reply_matches(text, reply, preview_id):
+  """The short reply, or the same words followed by this preview's id; the id alone never changes which preview counts."""
+  words = re.sub(r"\s+", "", text or "").casefold().rstrip("。.！!")
+  short = re.sub(r"\s+", "", reply).casefold()
+  return words in (short, short + preview_id.casefold())
+
+
+def legacy_presentation(preview, preview_id):
+  """Previews printed before the short reply ended with the id in both reply lines; runs already under way still need them."""
+  body = preview["presentation"].splitlines()[:-2]
+  return "\n".join(body + ["同意或取消請擇一整句回覆 " + reply + " " + preview_id for reply in preview["replies"].values()])
+
+
 def verify_reading_confirmation(plan, answer_line):
   require(plan.get("preview_id") and plan.get("approval_source") and answer_line and answer_line > 0,
           "reading confirmation requires the source and line of this preview's human reply")
   source = confirmation_source(plan["approval_source"])
   preview = manual_preview(plan, sanitizer())
-  expected = preview["replies"]["approve"]
-  cancel = preview["replies"]["cancel"]
+  preview_id = plan["preview_id"]
+  presentations = {preview["presentation"], legacy_presentation(preview, preview_id)}
   shown = None
   approved = False
   for number, row, error in records(source):
@@ -2605,7 +2618,7 @@ def verify_reading_confirmation(plan, answer_line):
       text = content_text(message.get("content"))
       if any(line.startswith((PREVIEW_TITLE, SUPPLEMENT_TITLE)) for line in text.splitlines()):
         approved = False
-        shown = row.get("timestamp") if text.strip() == preview["presentation"] else None
+        shown = row.get("timestamp") if text.strip() in presentations else None
       continue
     if confirmation_human(row) or busy_reply(row):
       text = direct_text(message)
@@ -2614,11 +2627,11 @@ def verify_reading_confirmation(plan, answer_line):
     else:
       continue
     # Only the cancel reply withdraws the preview and its approval; questions and other chat leave both standing.
-    if text is not None and text.strip() == cancel:
+    if text is not None and reply_matches(text, preview["replies"]["cancel"], preview_id):
       shown = None
       approved = False
     elif number == answer_line and row.get("type") == "user":
-      approved = bool(shown) and bool(stable_id(row.get("uuid"))) and text == expected
+      approved = bool(shown) and bool(stable_id(row.get("uuid"))) and reply_matches(text, preview["replies"]["approve"], preview_id)
       if approved:
         try:
           approved = (moment(plan["preview_at"]) <= moment(shown) <= moment(row.get("timestamp"))
