@@ -16,5 +16,5 @@ python3 /Users/linhancheng/Desktop/projects/me-distill/scripts/manifest_tool.py 
 python3 /Users/linhancheng/Desktop/projects/me-distill/scripts/manifest_tool.py --profile /Users/linhancheng/Documents/me-profile bundle_rollback --tag local-analysis-<date>
 ```
 
-本輪若有子來源失敗告警或 `deferred_writeback` 為空字串時，同樣不得推進蒸餾游標。
+`deferred_writeback` 為空字串時，同樣不得推進蒸餾游標。報告有來源失敗告警、但 `deferred_writeback` 非空時照常執行：各來源的游標分開記，失敗的來源不會被推進，下輪會補抓。
 EOF
