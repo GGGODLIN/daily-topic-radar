@@ -1630,6 +1630,97 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
           items, _ = self.read_pass(explicit, receive=True)
           self.assertEqual([item["session"] for item in items], ["d5", "d6"])
 
+  def deleted_test_batch(self, *, other_missing=False):
+    first, second, third = (f"2026-06-0{day}T12:00:00Z" for day in (1, 2, 3))
+    lab = self.root / "scratchpad/lab/project"
+    fixture = self.source("fixture", [user("test", first, cwd=str(lab)), assistant("reply", first)], project="lab")
+    real = self.source("real", [user("keep", first)], project="other")
+    self.source("next", [user("new", second)])
+    self.source("later", [user("later", third)])
+    inv, _ = self.coverage_inventory(first)
+    prior, _ = self.coverage_plan(inv, "day")
+    self.coverage_finish(prior)
+    fixture.unlink()
+    fixture.parent.rmdir()
+    if other_missing:
+      real.unlink()
+    inv, _ = self.coverage_inventory(second)
+    plan, _ = self.coverage_plan(inv, "last-success")
+    refusal = self.coverage_finish(plan, code=2)
+    self.assertIn("gaps prevent complete", refusal["error"])
+    log = self.home / ".claude/projects/control/cleanup.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = f'D={fixture.parent}\nrm "$D/fixture.jsonl" && rmdir "$D/memory" "$D"; echo "rc=$?"; ls -d "$D" 2>&1'
+    action = assistant([{"type": "tool_use", "name": "Bash", "id": "clean",
+                         "input": {"description": "Remove test conversations", "command": command}}], second)
+    result = user([{"type": "tool_result", "tool_use_id": "clean", "is_error": True,
+                    "content": f"Exit code 1\nrc=0\nls: {fixture.parent}: No such file or directory"}], second)
+    log.write_text("".join(json.dumps(dict(row, sessionId=log.stem)) + "\n" for row in
+                           [action, result, assistant(f"確認測試資料已刪除，補設 checkpoint 至 {second}？", second), user("可以", third)]))
+    proof = {"run_id": plan.parent.name, "reviewed_run": prior.parent.name, "sessions": ["fixture"],
+             "cleanup_source": str(log), "command_line": 1, "result_line": 2, "approval_source": str(log), "approval_line": 4}
+    return plan, proof, real, third
+
+  def test_deleted_test_recovery_rechecks_reports_and_advances_only_the_reviewed_window(self):
+    plan, proof, real, third = self.deleted_test_batch()
+    frozen, before = self.coverage_inventory(third)
+    self.assertEqual(len(before["coverage"]["source_gaps"]), 2)
+    self.assertEqual(before["coverage"]["selected_sessions"], ["later", "next"])
+    original = plan.read_bytes()
+    evidence = self.new("cleanup.json")
+    dump(evidence, proof)
+    args = ("finish", "--plan", plan, "--deleted-tests", evidence)
+    checked = self.cli(*args, "--check-only")
+    self.assertEqual(checked["resolved_events"], 2)
+    receipt = plan.parent / "completion.json"
+    self.assertFalse(receipt.exists())
+    cross = plan.parent / "validated/cross-session.json"
+    saved = cross.read_bytes()
+    dump(cross, {"patterns": []})
+    self.assertIn("changed", self.cli(*args, code=2)["error"])
+    cross.write_bytes(saved)
+    self.assertEqual(self.cli(*args)["status"], "complete")
+    self.assertEqual(plan.read_bytes(), original)
+    saved_receipt = receipt.read_bytes()
+    self.cli(*args)
+    self.assertEqual(receipt.read_bytes(), saved_receipt)
+    resumed, _ = self.coverage_plan(frozen, "last-success", "--resume-completion", receipt)
+    self.assertEqual(self.coverage_selected(resumed), ["later"])
+    _, after = self.coverage_inventory(third)
+    self.assertEqual(after["coverage"]["continuous_cutoff"], "2026-06-02T12:00:00Z")
+    self.assertEqual(after["coverage"]["source_gaps"], [])
+    self.assertEqual(after["coverage"]["selected_sessions"], ["later"])
+    real.unlink()
+    _, lost = self.coverage_inventory(third)
+    self.assertEqual([(g["session"], g["reason"]) for g in lost["coverage"]["source_gaps"]],
+                     [("real", "unmatched-previously-reviewed")])
+
+  def test_deleted_test_recovery_rejects_unrelated_gaps_or_unproven_deletions(self):
+    plan, proof, _, _ = self.deleted_test_batch(other_missing=True)
+    evidence = self.new("cleanup.json")
+    for values in ({}, {"sessions": ["real", "fixture"]}, {"run_id": "another"}):
+      dump(evidence, {**proof, **values})
+      self.assertIn("deleted test", self.cli("finish", "--plan", plan, "--deleted-tests", evidence, code=2)["error"])
+    self.assertFalse((plan.parent / "completion.json").exists())
+
+  def test_deleted_test_recovery_requires_matching_cleanup_and_human_confirmation(self):
+    plan, proof, _, _ = self.deleted_test_batch()
+    evidence = self.new("cleanup.json")
+    log = Path(proof["cleanup_source"])
+    original = log.read_text()
+    dump(evidence, proof)
+    for old, new in (("rc=0", "rc=1"), ('"tool_use_id": "clean"', '"tool_use_id": "other"'),
+                     ("fixture.jsonl", "another.jsonl"), ('"typed"', '"sdk"'),
+                     ("2026-06-02T12:00:00Z", "2026-06-02T11:59:59Z"), ("checkpoint", "preview")):
+      altered = original.replace(old, new)
+      self.assertNotEqual(original, altered)
+      log.write_text(altered)
+      self.assertIn("deleted test", self.cli("finish", "--plan", plan, "--deleted-tests", evidence, code=2)["error"])
+      self.assertFalse((plan.parent / "completion.json").exists())
+    log.write_text(original)
+    self.source("fixture", [user("came back")], project="lab")
+    self.assertIn("deleted test", self.cli("finish", "--plan", plan, "--deleted-tests", evidence, code=2)["error"])
+
   def test_coverage_requires_same_scope_and_rejects_legacy_and_partial(self):
     first, fresh = "2026-06-01T12:00:00Z", "2026-06-06T12:00:00Z"
     self.source("old", [user("first", first)])
@@ -2296,7 +2387,9 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     # The preview as it was printed before the short reply existed.
     legacy = assistant("\n".join(first["preview"]["presentation"].splitlines()[:-2] + [
       "同意或取消請擇一整句回覆 " + verb + " Retro " + preview_id for verb in ("開始", "取消")]), timestamp=stamp)
-    say = lambda text, **fields: user(text, timestamp=stamp, **fields)
+
+    def say(text, **fields):
+      return user(text, timestamp=stamp, **fields)
 
     def invoke(batch, rows, line, code):
       transcript.write_text("".join(json.dumps({"sessionId": "control", "uuid": f"event-{i}", **row}, ensure_ascii=False) + "\n"
