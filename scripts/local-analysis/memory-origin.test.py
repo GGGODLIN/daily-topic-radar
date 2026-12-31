@@ -624,6 +624,19 @@ class RegressionTest(unittest.TestCase):
         self.assertNotIn('UNIQUE_TRANSCRIPT_MARKER', issues_part)
         self.assertIn('UNIQUE_TRANSCRIPT_MARKER', excerpt_part2)
 
+    def test_judge_prompt_covers_over_restriction_patterns_and_exclusions(self):
+        prompt = mo.build_prompt('n', [(1, 'user', 'u')])
+        for phrase in (
+            '公開 repo',
+            '隨口舉例',
+            '跨案固定門檻',
+            '助手自己提出的建議、拒絕或條款推論寫成「使用者拍板／決定」',
+            '短答須對照所答問題與選項原句',
+            '既有有效安全邊界',
+            '標成 unknown 也不要列為問題',
+        ):
+            self.assertIn(phrase, prompt)
+
     # O10
     def test_null_and_non_dict_json_values_do_not_crash(self):
         self.assertEqual(mo._text_of([{'type': 'text', 'text': None}]), '')
