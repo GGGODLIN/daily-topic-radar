@@ -943,9 +943,13 @@ def coverage_selection(data, scope, history, audit):
   uncopied = {row["session"] for row in sources if row["snapshot"] is None}
   verified = {}
   known = set()
+  # Only retire the exact pointers in their original receipt, never a whole session or directory.
+  retired = {(proof["reviewed_run"], p["session"], p["source_line"], p["event_time"])
+             for r in history if (proof := r.get("deleted_tests")) for p in proof["events"]}
   for record in sorted(history, key=lambda r: r["captured_at"]):
+    origin = Path(record["receipt"]).parent.name
     for key, pointer in progress_entries(record, copied, uncopied):
-      if pointer is not None:
+      if pointer is not None and (origin, key[0], pointer["source_line"], pointer["event_time"]) not in retired:
         verified[key] = pointer
       known.add(key)
   present, reused = set(), set()
@@ -2179,7 +2183,18 @@ def prepare(args):
   scope_key = coverage_scope(args, data["projects_root"])
   if data.get("coverage", {}).get("scope", {}).get("include_other_roots"):
     scope_key["include_other_roots"] = True
-  history = matching_coverage({p: read_coverage_completion(Path(p)) for p in data.get("coverage_receipts", [])}, scope_key, cutoff)
+  receipts = {p: read_coverage_completion(Path(p)) for p in data.get("coverage_receipts", [])}
+  if args.resume_completion:
+    # The inventory predates the repair. Add only that receipt, not newer recordings or other batches.
+    receipt = Path(args.resume_completion).resolve(strict=True)
+    require(args.window == "last-success" and receipt.name == "completion.json"
+            and receipt.parent.parent == Path(data["reports_root"]), "expected a repaired completion in this report root")
+    repaired = read_coverage_completion(receipt)
+    require(repaired.get("deleted_tests") and repaired["scope"] == scope_key == data["coverage"]["scope"]
+            and repaired["start"] == moment(data["coverage"]["continuous_cutoff"]) and repaired["end"] <= cutoff,
+            "repaired completion does not continue this inventory")
+    receipts[str(receipt)] = repaired
+  history = matching_coverage(receipts, scope_key, cutoff)
   private = Path(args.inventory).resolve().parent / "private"
   require(all(row["snapshot"] is None or Path(row["snapshot"]).resolve().parent == private for row in data["sessions"]),
           "snapshot outside private inventory")
@@ -7036,14 +7051,15 @@ def coverage_event_record(event):
   return {key: event[key] for key in ("session", "source_line", "event_time", "label", "source_identity")}
 
 
-def publish_completion(plan, run, completion):
+def publish_completion(plan, run, completion, deleted_tests=None):
   path = run / "completion.json"
   # Choose a single origin per scope even if the first two independently prepared windows finish together.
   with (run.parent / ".coverage.lock").open("a") as lock:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
     if path.exists():
       prior = load(path)
-      require(all(prior.get(key) == value for key, value in completion.items()), "completion already exists with different inputs")
+      require(all(prior.get(key) == value for key, value in completion.items())
+              and prior.get("coverage", {}).get("deleted_tests") == deleted_tests, "completion already exists with different inputs")
       return
     if plan.get("captured_at") and plan.get("reports_root") == str(run.parent):
       view = plan["coverage"]
@@ -7071,6 +7087,8 @@ def publish_completion(plan, run, completion):
                               sources=load(source_file) if checked_files and source_file.is_file() else [])
       completion["coverage"] = {"version": 2, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
                                 "intervals": intervals, **counts}
+      if deleted_tests:
+        completion["coverage"]["deleted_tests"] = deleted_tests
     pending = run / ".completion-pending.json"
     try:
       save(pending, completion)
@@ -7189,24 +7207,120 @@ def unresolved_source_gaps(plan, run):
   return not only_touched or not touched_sources_fully_read(plan, run, limited)
 
 
+def check_test_cleanup(proof, directory, cutoff):
+  source = confirmation_source(proof["cleanup_source"])
+  command_line, result_line = proof["command_line"], proof["result_line"]
+  require(0 < command_line < result_line, "invalid deleted test cleanup lines")
+  rows = {}
+  for number, row, error in records(source):
+    if number in (command_line, result_line):
+      require(not error and row.get("sessionId") == source.stem, "invalid deleted test cleanup source")
+      rows[number] = row
+    if number >= result_line:
+      break
+  call, result = rows.get(command_line, {}), rows.get(result_line, {})
+  require(call.get("type") == "assistant" and result.get("type") == "user"
+          and moment(call["timestamp"]) <= moment(result["timestamp"]) <= cutoff, "missing deleted test cleanup")
+  # Match the recorded removal, not a mention of the filenames in an inspection command. Never run the transcript.
+  for block in row_message(call)["content"]:
+    if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "Bash" or not block.get("id"):
+      continue
+    args = block["input"]
+    if not re.search(r"\btests?\b|測試", args.get("description", ""), re.I):
+      continue
+    prefix = f'D={directory}\nrm ' + ' '.join(f'"$D/{name}.jsonl"' for name in proof["sessions"])
+    # A final absence probe returns exit 1 even when rm and rmdir both succeeded.
+    probe = ' && rmdir "$D/memory" "$D"; echo "rc=$?"; ls -d "$D" 2>&1'
+    for reply in row_message(result)["content"]:
+      if not isinstance(reply, dict) or reply.get("type") != "tool_result" or reply.get("tool_use_id") != block["id"]:
+        continue
+      if args["command"] == prefix and reply.get("is_error") is False:
+        return
+      if (args["command"] == prefix + probe and reply.get("is_error") is True
+          and content_text(reply.get("content")).strip() == f"Exit code 1\nrc=0\nls: {directory}: No such file or directory"):
+        return
+  raise Invalid("deleted test removal and its result do not match")
+
+
+def check_test_approval(proof, cutoff):
+  source = confirmation_source(proof["approval_source"])
+  question = ""
+  for number, row, error in records(source):
+    if error or row.get("isSidechain") or row.get("isMeta") or row.get("sessionId") != source.stem:
+      continue
+    text = content_text(row_message(row).get("content")).strip()
+    if number == proof["approval_line"]:
+      local_time = cutoff.astimezone(TAIPEI).strftime("%m/%d %H:%M:%S")
+      require(confirmation_human(row) and text in {"可以", "同意", "確認補結案"} and moment(row["timestamp"]) > cutoff
+              and "測試" in question and "補設 checkpoint" in question
+              and (local_time in question or iso(cutoff) in question), "deleted test confirmation does not match the cutoff")
+      return
+    if confirmation_human(row):
+      question = ""
+    elif row.get("type") == "assistant" and text:
+      question = text
+  raise Invalid("missing deleted test confirmation")
+
+
+def deleted_test_resolution(plan, run, path):
+  proof = load(path)
+  view = plan["coverage"]
+  gaps = view["source_gaps"]
+  require(set(proof) == {"run_id", "reviewed_run", "sessions", "cleanup_source", "command_line", "result_line",
+                         "approval_source", "approval_line"} and proof["run_id"] == run.name
+          and plan.get("captured_at") and plan["reports_root"] == str(run.parent) and plan["window_kind"] == "last-success"
+          and not any(s.get("limitations") for s in plan["sessions"]), "invalid deleted test recovery scope")
+  names = set(proof["sessions"])
+  require(names and len(names) == len(proof["sessions"]) and names == {g["session"] for g in gaps}
+          and all(g["reason"] == "unmatched-previously-reviewed" and moment(g["event_time"]) <= moment(plan["window_start"])
+                  for g in gaps) and names.isdisjoint(s["session"] for s in plan["sessions"]), "unresolved non-test or unlisted deleted test gaps")
+  root = run.parent / proof["reviewed_run"]
+  require(root.parent == run.parent and root.resolve() == root and root != run, "invalid deleted test origin")
+  previous, _ = plan_context(root / "plan.json")
+  receipt = read_coverage_completion(root / "completion.json")
+  require(retained_completion(previous, root) and receipt["scope"] == view["scope"] == previous["coverage"]["scope"]
+          and receipt["end"] <= moment(plan["window_start"]), "wrong deleted test receipt")
+  sources = [s for s in previous["sessions"] if s["session"] in names]
+  dirs = {Path(s["source"]).parent for s in sources}
+  require(len(dirs) == 1 and len(sources) == len(names) and all("scratchpad" in Path(s["project"]).parts
+          and Path(s["source"]).name == s["session"] + ".jsonl" and not os.path.lexists(s["source"]) for s in sources),
+          "deleted test sources must be absent recordings from one scratchpad")
+  pointers = [p for key, p in progress_entries(receipt, names, set()) if p and key[0] in names]
+  require(Counter((p["session"], p["source_line"], p["event_time"]) for p in pointers) ==
+          Counter((g["session"], g["source_line"], g["event_time"]) for g in gaps), "deleted test events differ from original progress")
+  check_test_cleanup(proof, dirs.pop(), moment(plan["cutoff"]))
+  check_test_approval(proof, moment(plan["cutoff"]))
+  return {**proof, "events": pointers}
+
+
 def finish(args):
   plan, run = plan_context(args.plan)
+  resolution = deleted_test_resolution(plan, run, args.deleted_tests) if args.deleted_tests else None
   unresolved_unknown = [u for u in plan.get("unknown", []) if plan.get("captured_at") or not is_resolved_non_human_unknown(u)]
-  require(not unresolved_unknown and not unresolved_source_gaps(plan, run),
+  require(not unresolved_unknown and (resolution or not unresolved_source_gaps(plan, run)),
           "source parsing or classification gaps prevent complete coverage")
   if plan.get("subagents"):
     require(not blocking_subagent_gaps(plan), "subagent evidence gaps prevent complete coverage")
-    reading = prior_validation(plan, run, "reading")
+  reading = prior_validation(plan, run, "reading")
+  if plan.get("subagents"):
     status = reading.get("subagent_status") or reading_subagent_status(plan, run, reading)
     require(not blocking_status_gaps(status), "subagent reading gaps prevent complete coverage")
-  composition = composition_validation_summary(plan, run) if (run / "composition-validation.json").exists() else None
-  if composition is None:
-    for stage in STAGES:
-      prior_validation(plan, run, stage)
+  merged = prior_validation(plan, run, "session-merge")
+  if resolution:
+    # Recomposition requires the temporary source snapshot. Verify the retained cross and critics against
+    # the original plan instead, without editing the plan that all four validations are bound to.
+    expected = {shard["id"] for s in plan["sessions"] for shard in s["shards"]}
+    long = {s["session"] + "-session" for s in plan["sessions"] if len(s["shards"]) > 1}
+    for validated, wanted in ((reading, expected), (merged, long)):
+      require({u["unit"] for u in validated["units"] if u["pass"]} == wanted, "incomplete retained validation units")
+    canonical = canonical_for_plan(load(run / "canonical.json"), plan)
+    require(set(canonical) == {s["session"] for s in plan["sessions"]} and all(canonical.values()),
+            "incomplete retained event sources")
+  elif (run / "composition-validation.json").exists():
+    composition_validation_summary(plan, run)
   else:
-    for stage in ("reading", "session-merge"):
-      prior_validation(plan, run, stage)
-  critics = prior_validation(plan, run, "verify")
+    prior_validation(plan, run, "cross")
+  critics = prior_validation(plan, run, "verify", retained=bool(resolution))
   require({u["unit"] for u in critics["units"] if u["pass"]} == {"verify-source", "verify-current"}, "both critics must pass")
   report = run / "final.md"
   require(report.is_file() and bool(report.read_text(encoding="utf-8").strip()), "final.md missing or empty")
@@ -7214,7 +7328,10 @@ def finish(args):
                 "window_start": plan["window_start"], "cutoff": plan["cutoff"], "status": "complete",
                 "validation_pass": True, "report_path": str(report)}
   review = main_item_review(load(validated_path(run, "cross-session")), critics)
-  publish_completion(plan, run, completion)
+  if args.check_only:
+    return {"status": "checked", "run_id": run.name, "cutoff": plan["cutoff"],
+            "resolved_events": len(resolution["events"]) if resolution else 0}
+  publish_completion(plan, run, completion, resolution)
   return {"completion_path": str(run / "completion.json"), "status": "complete",
           "main_item_review": {key: review[key] for key in ("decision_questions", "decision_summary")}}
 
@@ -7240,6 +7357,7 @@ def parser():
                    help="Copy every transcript, for a start before the last checkpoint or a scope without one")
   prep = commands.add_parser("prepare")
   prep.add_argument("--inventory", required=True)
+  prep.add_argument("--resume-completion", help="include a repaired completion when preparing a frozen last-success inventory")
   prep.add_argument("--out", required=True)
   prep.add_argument("--window", required=True, choices=["day", "last-success", "custom"])
   prep.add_argument("--start")
@@ -7272,7 +7390,10 @@ def parser():
   for name in ("stage-args", "validate", "finish"):
     sub = commands.add_parser(name)
     sub.add_argument("--plan", required=True)
-    if name != "finish":
+    if name == "finish":
+      sub.add_argument("--deleted-tests", help="recheck a retained run with explicit cleanup and approval evidence (JSON)")
+      sub.add_argument("--check-only", action="store_true", help="check readiness without publishing progress")
+    else:
       sub.add_argument("--stage", required=True, choices=STAGES)
     if name == "validate":
       sub.add_argument("--transcript-dir", action="append", default=[])
