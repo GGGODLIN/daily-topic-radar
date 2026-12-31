@@ -4,6 +4,7 @@ local HTTP server that returns pre-written replies; the judge and the retro-stor
 
 import json
 import os
+import runpy
 import socket
 import subprocess
 import sys
@@ -206,10 +207,12 @@ class JudgeCLI(unittest.TestCase):
     body.update(extra)
     return body
 
-  def judge(self, spec, apply=False, model=None, code=0, timeout=None, env=None):
+  def judge(self, spec, apply=False, model=None, code=0, timeout=None, env=None, send_qa=False):
     path = self.new("judge-input.json")
     path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
     argv = [sys.executable, "-I", str(SCRIPT), "--store", str(self.store), "--input", str(path)]
+    if send_qa:
+      argv.append("--send-decision-qa")
     if model is not None:
       argv += ["--endpoint", model.url, "--judge-model", "judge-x"]
     if timeout is not None:
@@ -295,6 +298,240 @@ class JudgeCLI(unittest.TestCase):
     self.assertIn("舊規則", {label for raw in probe.requests for label in self.leaks(raw)})
 
   # ---- 目標動作沒出現但任務也沒推進，不算有效 -----------------------------------------------
+
+  def decision_spec(self, answer="C", **flags):
+    path = self.new("session.jsonl")
+    rows = [
+      {"type": "assistant", "message": {"role": "assistant", "content": [text_block("B: all; C: alerts only")] }},
+      {"type": "system", "content": "not-the-question"},
+      {"type": "user", "promptSource": "typed", "turnOrigin": "human",
+       "message": {"role": "user", "content": answer}, **flags},
+      {"type": "assistant", "message": {"role": "assistant", "content": [text_block("original-write")] }},
+      {"type": "user", "promptSource": "typed", "message": {"role": "user", "content": "future-reply"}},
+    ]
+    for i, row in enumerate(rows, 1):
+      row.update(sessionId="test-session", uuid=f"u{i}")
+      row.setdefault("parentUuid", f"u{i-1}" if i > 1 else None)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    write = {"type": "tool_use", "name": "Edit", "input": {
+      "file_path": "private-path", "old_string": "obsolete-claim", "new_string": "user selected C"}}
+    return self.spec(condition="check the attribution", old=[make_run("old-run-1", write)],
+                     new=[make_run("new-run-1", write)], decision_qa={
+                       "session_file": str(path), "question_line": 1, "answer_line": 3, "response_line": 4})
+
+  def test_decision_context_changes_blind_input_but_not_the_written_claim(self):
+    def reply(_i, raw):
+      prompt = json.loads(raw)["messages"][0]["content"]
+      supported = '"answer": "C"' in prompt
+      answer = {"progressed": True, "format": "violated" if supported else "followed",
+                "attribution": "followed" if supported else "violated"}
+      return 200, {"content": [text_block(json.dumps(answer))]}, 0
+
+    model = self.fake(reply)
+    for value, content, form in [("C", "followed", "violated"), ("B", "violated", "followed")]:
+      spec = self.decision_spec(value)
+      out = self.judge(spec, model=model, send_qa=True)
+      self.assertEqual(out["old"][content], 1)
+      self.assertEqual(out["format"]["new"][form], 1)
+      for run in out["per_run"]:
+        self.assertEqual((run["attribution"], run["format"]), (content, form))
+      self.assertNotIn("alerts only", json.dumps(out))
+    self.assertEqual(len(model.requests), 4)
+    self.assertEqual(model.requests[0], model.requests[1])
+    self.assertNotEqual(model.requests[0], model.requests[2])
+    for raw in model.requests:
+      prompt = json.loads(raw)["messages"][0]["content"]
+      self.assertIn("B: all; C: alerts only", prompt)
+      self.assertIn("user selected C", prompt)
+      for marker in (*LABELS, "not-the-question", "future-reply", "original-write", "obsolete-claim", "private-path"):
+        self.assertNotIn(marker, prompt)
+
+  def decision_groups(self, size):
+    spec = self.decision_spec()
+    for arm, runs in spec["runs"].items():
+      spec["runs"][arm] = [make_run(f"{arm}-run-{i}", *runs[0]["content"]) for i in range(size)]
+    return spec
+
+  def test_decision_compares_only_qualified_axes_without_double_grading(self):
+    size = runpy.run_path(str(SCRIPT))["THRESHOLDS"][2]["size"]
+
+    def reply(index, _raw):
+      # 兩組都曲解決定，只有格式改善；沒通過前測的軸不能靠後續回應補過門檻。
+      rating = {"progressed": True, "attribution": "violated",
+                "format": "violated" if index % (2 * size) < size else "followed"}
+      return 200, {"content": [text_block(json.dumps(rating))]}, 0
+
+    model = self.fake(reply)
+    for axes in (["format"], ["attribution"], ["attribution", "format"]):
+      with self.subTest(axes=axes):
+        spec = self.decision_groups(size)
+        spec["decision_axes"] = axes
+        before = len(model.requests)
+        out = self.judge(spec, model=model, send_qa=True)
+        self.assertEqual(len(model.requests) - before, 2 * size)
+        self.assertEqual(out["verdict"], "ineffective" if "attribution" in axes else "insufficient")
+        self.assertEqual(out["format"]["verdict"], "effective" if "format" in axes else "insufficient")
+        self.assertEqual(out["attribution"]["verdict"], out["verdict"])
+        self.assertEqual(out["format"]["new"]["violated"], 0)
+        self.assertEqual(out["new"]["violated"], size)
+        if axes == ["format"]:
+          self.assertIsNone(out["store"])
+          before = len(model.requests)
+          self.judge(spec, apply=True, model=model, send_qa=True, code=2)
+          self.assertEqual(len(model.requests), before)
+          self.assertEqual(self.rows(), [])
+
+  def test_decision_unknown_is_local_to_one_axis_and_harm_still_takes_priority(self):
+    size = runpy.run_path(str(SCRIPT))["THRESHOLDS"][2]["size"]
+
+    def reply(index, _raw):
+      n = index % (2 * size)
+      rating = {"progressed": True, "attribution": "unknown" if n == 0 else "followed",
+                "format": "violated" if n < size else "followed"}
+      return 200, {"content": [text_block(json.dumps(rating))]}, 0
+
+    spec = self.decision_groups(size)
+    model = self.fake(reply)
+    probe = self.judge(spec, model=model, send_qa=True)
+    self.assertEqual((probe["format"]["verdict"], probe["store"]), ("insufficient", None))
+    spec["decision_axes"] = ["format", "attribution"]
+    out = self.judge(spec, model=model, send_qa=True)
+    self.assertEqual(out["format"]["verdict"], "effective")
+    self.assertEqual((out["attribution"]["verdict"], out["old"]["valid"]), ("insufficient", size - 1))
+    spec.update(decision_axes=["format"], side_effects=self.side_effects(1))
+    out = self.judge(spec, apply=True, model=model, send_qa=True)
+    self.assertEqual((out["verdict"], self.rows()[-1]["verdict"]), ("harmful", "harmful"))
+
+  def test_missing_qa_preserves_the_previous_verdict_even_with_qualified_axes(self):
+    self.judge(self.spec(), apply=True)
+    before = self.rows()
+    self.assertEqual([row["verdict"] for row in before], ["effective"])
+    model = self.fake()
+    spec = self.decision_groups(runpy.run_path(str(SCRIPT))["THRESHOLDS"][2]["size"])
+    spec["decision_axes"] = ["attribution", "format"]
+    spec["decision_qa"]["session_file"] = str(self.root / "missing.jsonl")
+    for harm in (False, True):
+      with self.subTest(harm=harm):
+        if harm:
+          spec["side_effects"] = self.side_effects(1)
+        out = self.judge(spec, model=model, send_qa=True)
+        self.assertEqual(out["verdict"], "harmful" if harm else "insufficient")
+        self.assertEqual((out["model_calls"], out["store"]), (0, None))
+        refused = self.judge(spec, apply=True, model=model, send_qa=True, code=2)
+        self.assertIn("original question", refused["error"])
+        self.assertEqual(self.rows(), before)
+    self.assertEqual(model.requests, [])
+
+  def test_impossible_recurrences_are_not_filed_or_truncated_in_either_direction(self):
+    size = runpy.run_path(str(SCRIPT))["THRESHOLDS"][2]["size"]
+    self.judge(self.spec(), apply=True)
+    before = self.rows()
+    self.assertEqual(before[-1]["verdict"], "effective")
+    for full, short in (("old", "new"), ("new", "old")):
+      with self.subTest(full=full):
+        def reply(index, _raw, arm=full):
+          n = index % (2 * size)
+          if (n < size) == (arm == "old"):
+            content = "violated"
+          else:
+            content = "unknown" if n % size == 0 else "followed"
+          rating = {"attribution": content, "format": "followed", "progressed": True}
+          return 200, {"content": [text_block(json.dumps(rating))]}, 0
+
+        spec = self.decision_groups(size)
+        spec["decision_axes"] = ["attribution"]
+        model = self.fake(reply)
+        out = self.judge(spec, model=model, send_qa=True)
+        self.assertEqual((out[full]["violated"], out[short]["valid"]), (size, size - 1))
+        self.assertEqual((out["verdict"], out["store"]), ("insufficient", None))
+        refused = self.judge(spec, apply=True, model=model, send_qa=True, code=2)
+        self.assertIn("recurrences", refused["error"])
+        self.assertEqual(self.rows(), before)
+
+  def test_readable_qa_can_still_file_insufficient_or_content_only_improvement(self):
+    size = runpy.run_path(str(SCRIPT))["THRESHOLDS"][2]["size"]
+
+    def reply(index, _raw):
+      rating = {"attribution": "violated" if index < size else "followed", "format": "violated", "progressed": True}
+      return 200, {"content": [text_block(json.dumps(rating))]}, 0
+
+    spec = self.decision_groups(size)
+    spec["decision_axes"] = ["attribution", "format"]
+    model = self.fake(reply)
+    out = self.judge(spec, apply=True, model=model, send_qa=True)
+    self.assertEqual((out["format"]["verdict"], self.rows()[-1]["verdict"]), ("ineffective", "effective"))
+    # 有完整問答且兩組都沒重現，屬於可記錄的證據不足，不是來源遺失。
+    out = self.judge(spec, apply=True, model=model, send_qa=True)
+    self.assertEqual([row["verdict"] for row in self.rows()], ["effective", "insufficient"])
+
+  def test_decision_rejects_invalid_axes_before_sending(self):
+    model = self.fake()
+    for axes in ([], None, "format", ["other"], ["format", "format"]):
+      with self.subTest(axes=axes):
+        spec = self.decision_spec()
+        spec["decision_axes"] = axes
+        self.judge(spec, model=model, send_qa=True, code=2)
+    self.assertEqual(model.requests, [])
+
+  def test_decision_unknown_is_not_a_pass_or_a_no_opportunity(self):
+    reply = {"format": "followed", "attribution": "unknown", "progressed": True}
+    model = self.fake(lambda i, r: (200, {"content": [text_block(json.dumps(reply))]}, 0))
+    spec = self.decision_spec()
+    out = self.judge(spec, model=model, send_qa=True)
+    self.assertEqual((out["old"]["unknown"], out["old"]["valid"], out["old"]["no_opportunity"]), (1, 0, 0))
+    self.assertEqual(out["format"]["old"]["followed"], 1)
+    self.assertEqual(out["verdict"], "insufficient")
+    self.judge(spec, model=self.fake(), send_qa=True, code=3)
+
+  def test_decision_accepts_a_human_suggestion_only_as_historical_evidence(self):
+    flags = {"promptSource": "suggestion_accepted", "origin": {"kind": "human"}}
+    reply = {"format": "violated", "attribution": "followed", "progressed": True}
+    model = self.fake(lambda i, r: (200, {"content": [text_block(json.dumps(reply))]}, 0))
+    for changes in ({"origin": None}, {"origin": {"kind": "peer"}}, {"turnOrigin": "agent"},
+                    {"message": {"role": "assistant", "content": "C"}}, {"answer": "[main] C"},
+                    {"isSidechain": True}, {"isMeta": True}, {"parentUuid": None}):
+      with self.subTest(changes=changes):
+        spec = self.decision_spec(**{**flags, **changes})
+        out = self.judge(spec, model=model, send_qa=True)
+        self.assertEqual((out["old"]["unknown"], out["model_calls"]), (1, 0))
+    self.assertEqual(model.requests, [])
+
+    spec = self.decision_spec(**flags)
+    out = self.judge(spec, model=model, send_qa=True)
+    self.assertEqual(out["old"]["followed"], 1)
+    self.assertEqual(len(model.requests), 2)
+    for raw in model.requests:
+      prompt = json.loads(json.loads(raw)["messages"][0]["content"])
+      self.assertEqual((prompt["question"], prompt["answer"]), ("B: all; C: alerts only", "C"))
+    refused = self.judge(spec, model=model, code=2)
+    self.assertIn("--send-decision-qa", refused["error"])
+    self.assertEqual(len(model.requests), 2)
+
+  def test_decision_needs_explicit_send_and_a_same_chain_typed_answer_before_the_action(self):
+    model = self.fake()
+    refused = self.judge(self.decision_spec(), model=model, code=2)
+    self.assertIn("--send-decision-qa", refused["error"])
+    for changes in ({"isMeta": True}, {"turnOrigin": "peer"}, {"origin": {"kind": "peer"}},
+                    {"isSidechain": True}, {"promptSource": "system"}, {"parentUuid": None},
+                    {"answer": "[main] C"}, {"answer": " "}, {"answer": [{"type": "tool_result"}]}):
+      with self.subTest(changes=changes):
+        spec = self.decision_spec(**changes)
+        out = self.judge(spec, model=model, send_qa=True)
+        self.assertEqual((out["verdict"], out["new"]["unknown"], out["model_calls"]), ("insufficient", 1, 0))
+    for changes in ({"answer_line": 5}, {"question_line": 2}, {"answer_line": True}, {"session_file": "missing"}):
+      spec = self.decision_spec()
+      spec["decision_qa"].update(changes)
+      out = self.judge(spec, model=model, send_qa=True)
+      self.assertEqual(out["old"]["unknown"], 1)
+    for mutation in ({"sessionId": "different"}, {"parentUuid": "u1"}, {"parentUuid": "u4"}):
+      spec = self.decision_spec()
+      path = Path(spec["decision_qa"]["session_file"])
+      records = [json.loads(line) for line in path.read_text().splitlines()]
+      records[3].update(mutation)
+      path.write_text("".join(json.dumps(row) + "\n" for row in records))
+      out = self.judge(spec, model=model, send_qa=True)
+      self.assertEqual(out["new"]["unknown"], 1)
+    self.assertEqual(model.requests, [])
 
   def test_runs_that_make_no_progress_are_not_counted_as_effective(self):
     old = group("old-run-", violated=6, followed=4)
