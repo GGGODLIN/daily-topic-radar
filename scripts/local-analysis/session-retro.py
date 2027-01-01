@@ -3563,6 +3563,18 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
 WORKFLOW_SCRIPT_LIMIT = 500_000
 
 
+def cyber_main_model():
+  """The Opus model this main session last answered with, for seats an upstream security filter refuses."""
+  session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+  source = next((Path.home() / ".claude/projects").glob(f"*/{session}.jsonl"), None) if session else None
+  model = None
+  for _, row, _ in records(source) if source else ():
+    name = row_message(row).get("model") if row and row.get("type") == "assistant" and not row.get("isSidechain") else None
+    if isinstance(name, str) and name != "<synthetic>":
+      model = name
+  return {"cyber_main_model": model} if model and model.startswith("claude-opus-") else {}
+
+
 def workflow_script(template, marker, payload):
   embedded = json.dumps(payload, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
   return template.replace(marker, f"const preset = {embedded}", 1)
@@ -3730,7 +3742,7 @@ def build_stage_args(args, plan, run):
              "effort": plan.get("efforts", {}).get("read" if args.stage == "reading" else "verify" if args.stage == "verify" else "merge", plan["effort"]), "concurrency": plan["concurrency"], "items": items, "confirmed": False,
              "run_id": plan["run_id"], "focus": plan["focus"], "depth": plan["depth"],
              "window_start": plan["window_start"], "cutoff": plan["cutoff"], "references": plan["references"],
-             "reused_units": reused, "failures": failures}
+             "reused_units": reused, "failures": failures, **cyber_main_model()}
   if args.stage == "reading":
     payload.update({"reading_approved": True, "capture_only": bool(args.background_window)})
     payload["failures"] = sanitizer().redact_obj(failures) if failures else failures
@@ -7525,7 +7537,7 @@ def embed_cross_template(kind, preset, script_path):
   template = CROSS_TEMPLATES[kind].read_text(encoding="utf-8")
   marker = "const preset = null"
   require(template.count(marker) == 1, "cross template missing preset marker")
-  embedded = json.dumps(preset, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+  embedded = json.dumps({**preset, **cyber_main_model()}, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
   script_path.write_text(template.replace(marker, f"const preset = {embedded}", 1), encoding="utf-8")
   return script_path
 

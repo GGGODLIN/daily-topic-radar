@@ -2779,6 +2779,28 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.validate(path, "reading", [refused, partial], code=2)
     self.assertEqual([row.get("cyber_blocked") for row in self.stage(path, "reading")["items"]], [True])
 
+  def test_dispatch_records_the_main_model_for_cyber_refusals_only_when_it_is_opus(self):
+    retro = self.retro()
+    folder = self.home / ".claude/projects/demo"
+    folder.mkdir(parents=True)
+    talk = folder / "main-session.jsonl"
+
+    def turn(model, **fields):
+      return json.dumps({"type": "assistant", "message": {"role": "assistant", "model": model, "content": []}, **fields}) + "\n"
+
+    with patch.object(retro.Path, "home", return_value=self.home):
+      for env, rows, expected in (
+        ({}, turn("claude-opus-5-6"), None),
+        ({"CLAUDE_CODE_SESSION_ID": "gone"}, turn("claude-opus-5-6"), None),
+        ({"CLAUDE_CODE_SESSION_ID": "main-session"}, turn("group/gpt-astra") + turn("claude-opus-5-6"), "claude-opus-5-6"),
+        ({"CLAUDE_CODE_SESSION_ID": "main-session"}, turn("claude-opus-5-6") + turn("group/gpt-astra"), None),
+        ({"CLAUDE_CODE_SESSION_ID": "main-session"}, turn("claude-opus-5-6") + turn("<synthetic>") + turn("x", isSidechain=True), "claude-opus-5-6"),
+        ({"CLAUDE_CODE_SESSION_ID": "main-session"}, turn("claude-opus-5-6") + "{broken", "claude-opus-5-6"),
+      ):
+        talk.write_text(rows)
+        with self.subTest(env=env, expected=expected), patch.dict(os.environ, env, clear=True):
+          self.assertEqual(retro.cyber_main_model(), {"cyber_main_model": expected} if expected else {})
+
   def test_one_cyber_refused_unit_does_not_hold_the_other_confirmed_failures(self):
     self.source("other", [user("second session", uuid="other")])
     path, _ = self.prepare([user("go")])
