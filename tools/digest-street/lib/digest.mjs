@@ -95,7 +95,10 @@ const splitOpening = (nodes) => {
     for (const s of toSentences(nodes)) (MACHINE.test(sentenceText(s)) ? machine : sky).push(s);
     return { label: null, sky: itemize(sky), machine };
   }
-  for (const s of toSentences(cut.before)) (MACHINE.test(sentenceText(s)) ? machine : sky).push(s);
+  // 有「今日判讀」的日子，標籤前面都是統計，不必再猜哪一句是機器狀態
+  const before = toSentences(cut.before);
+  const only = cut.label && toSentences(cut.after).length > 0;
+  for (const s of before) (only || MACHINE.test(sentenceText(s)) ? machine : sky).push(s);
   const early = sky.length;
   const told = [];
   for (const s of toSentences(cut.after)) (MACHINE_HARD.test(sentenceText(s)) ? machine : told).push(s);

@@ -4,7 +4,7 @@
 
 - `node tools/digest-street/render.mjs reports/digest-<date>.html`：輸出到 `reports/street/`，不進 git。平常由 `~/.claude/scripts/verify-daily-digest.sh` 在查核通過後自動跑。
 - 轉完會自己比對內容。少了字或連結就以非 0 結束、刪掉舊的輸出，這天改看原檔。
-- 部落格在建站時自己轉，從 2027-01-02 那期開始；轉不出來就用原版面。
+- 部落格在建站時把所有公開的期數一起轉；某一期轉不出來就用原版面。改這支工具，所有期數一起變。
 - 測試：`node --test tools/digest-street/tests/render.test.mjs`。改到畫面時再跑 `PLAYWRIGHT_PKG=<playwright 的 package.json> node tools/digest-street/tests/browser.mjs`，需要 Chrome。
 
 | 檔案 | 用途 |

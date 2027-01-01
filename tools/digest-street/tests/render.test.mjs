@@ -30,6 +30,7 @@ test('highlights are listed one per line whether joined by full stops, semicolon
   assert.equal(count('<strong>甲事</strong> ｜ <strong>乙事</strong> ｜ <strong>丙事</strong>'), 3);
   assert.equal(count('<strong>今日判讀：</strong>甲事；補充。乙事。丙事。'), 3);
   assert.equal(count('抽出 8 條主軸。<br><strong>今日重點：</strong>甲事；乙事。'), 2);
+  assert.equal(count('工作席數與耗時未提供。<strong>今日判讀：</strong>甲事。乙事。丙事。'), 3, '標籤前的統計不算重點');
 });
 
 test('render leaves the source alone, links neighbours and drops a stale page on failure', () => {
