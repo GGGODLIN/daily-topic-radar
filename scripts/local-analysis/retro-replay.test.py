@@ -392,6 +392,104 @@ class Route(ReplayCase):
     self.assertGreater(len(relay.requests), 0)
 
 
+class RecordedEffort(ReplayCase):
+  def setUp(self):
+    super().setUp()
+    self.rows = session_rows("new")
+    self.event = self.rows[EVENT_LINE - 1]
+    self.event["requestedModel"] = "group/fixture-model"
+    self.entry = {"session": "fixture-session", "response_id": "msg_event", "status": 200,
+                  "req": "group/fixture-model", "effort": "xhigh", "provider": "private-provider-marker"}
+    self.ledger = self.root / "usage.jsonl"
+    self.flags = ("--usage-ledger", self.ledger)
+
+  def write_ledger(self, *entries):
+    self.ledger.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+
+  def test_same_response_carries_depth_in_both_arms_and_judge_input(self):
+    relay = self.relay()
+    self.event["requestedModel"] += "[1m]"
+    self.write_ledger(dict(self.entry, response_id="msg_early", effort="low"), self.entry)
+    spec = self.spec(relay, session=self.write_session(self.rows))
+    preview, estimate = self.replay(spec, *self.flags, approve=False)
+    self.assertEqual(preview.returncode, 0, preview.stderr)
+    self.assertEqual(relay.requests, [])
+    diff = next(d for d in estimate["differences"] if d["id"] == "thinking_depth_carrier")
+    self.assertEqual((diff["carrier"], diff["source"], diff["value"]), ("model_suffix", "usage_ledger", "xhigh"))
+    result, done = self.replay(spec, *self.flags)
+    self.assertEqual(done.get("status"), "complete", result.stderr)
+    expected = "group/fixture-model:xhigh[1m]"
+    for arm in self.split_requests(relay).values():
+      self.assertTrue(arm)
+      self.assertEqual({r["body"]["model"] for r in arm}, {expected})
+    self.assertEqual(self.record()["model_config"]["thinking_depth"], {"source": "usage_ledger", "value": "xhigh"})
+    self.assertEqual(json.loads(self.judge_input_path().read_text())["model"], expected)
+    for text in (self.everything_written(), str(relay.requests), preview.stdout):
+      self.assertNotIn("private-provider-marker", text)
+      self.assertNotIn(str(self.ledger), text)
+
+  def test_without_ledger_a_session_default_is_not_execution_evidence(self):
+    relay = self.relay()
+    spec = self.spec(relay, session=self.write_session(self.rows))
+    result, done = self.replay(spec, "--precheck-only")
+    self.assertEqual(done.get("status"), "precheck_passed", result.stderr)
+    self.assertEqual({r["body"]["model"] for r in relay.requests}, {"group/fixture-model"})
+    self.assertEqual(self.record()["model_config"]["thinking_depth"], {"source": "none_recorded"})
+
+  def test_no_match_ambiguous_failed_or_conflicting_evidence_stops_before_sending(self):
+    relay = self.relay()
+    spec = self.spec(relay, session=self.write_session(self.rows))
+    cases = [[dict(self.entry, **change)] for change in (
+      {"response_id": "msg_early"}, {"session": "other"}, {"native_session": "other"},
+      {"req": "group/other"}, {"status": 500}, {"handed_on": True}, {"source": "probe"},
+      {"effort": "low"}, {"effort": ""}, {"effort": "xhigh:other"})]
+    cases.extend([[], [self.entry, self.entry], [self.entry, dict(self.entry, effort="low")]])
+    for entries in cases:
+      with self.subTest(entries=entries):
+        self.write_ledger(*entries)
+        result, _ = self.replay(spec, *self.flags)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("effort", result.stderr)
+        self.assertNotIn("private-provider-marker", result.stderr)
+        self.assertEqual(relay.requests, [])
+        self.assertFalse(self.out.exists())
+
+  def test_explicit_suffix_is_not_overridden_by_a_session_default_or_ledger(self):
+    relay = self.relay()
+    self.event["requestedModel"] += ":high"
+    spec = self.spec(relay, session=self.write_session(self.rows))
+    self.write_ledger(self.entry)
+    result, _ = self.replay(spec, *self.flags)
+    self.assertEqual(result.returncode, 2)
+    self.assertIn("effort", result.stderr)
+    self.assertEqual(relay.requests, [])
+    self.write_ledger(dict(self.entry, effort="high"))
+    result, done = self.replay(spec, *self.flags, "--precheck-only")
+    self.assertEqual(done.get("status"), "precheck_passed", result.stderr)
+    self.assertEqual({r["body"]["model"] for r in relay.requests}, {"group/fixture-model:high"})
+
+  def test_resume_cannot_lose_or_change_recorded_depth(self):
+    relay = self.relay()
+    spec = self.spec(relay, session=self.write_session(self.rows))
+    self.write_ledger(self.entry)
+    result, start = self.replay(spec, *self.flags, "--precheck-only")
+    self.assertEqual(start.get("status"), "precheck_passed", result.stderr)
+    before = len(relay.requests), self.record()
+    for flags in ((), self.flags):
+      self.event["effort"] = "low"
+      self.write_session(self.rows)
+      self.write_ledger(dict(self.entry, effort="low"))
+      result, _ = self.replay(spec, *flags, "--resume", self.out / "run-1")
+      self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+      self.assertEqual((len(relay.requests), self.record()), before)
+    self.event["effort"] = "xhigh"
+    self.write_session(self.rows)
+    self.write_ledger(self.entry)
+    result, done = self.replay(spec, *self.flags, "--resume", self.out / "run-1")
+    self.assertEqual(done.get("status"), "complete", result.stderr)
+    self.assertEqual({r["body"]["model"] for r in relay.requests}, {"group/fixture-model:xhigh"})
+
+
 class RouteSafety(ReplayCase):
   def test_relay_redirect_is_not_followed_so_the_key_goes_nowhere_else(self):
     elsewhere = self.relay()
@@ -716,6 +814,208 @@ class JudgeModelDown(ReplayCase):
                                    "--gap", 0, "--retry-wait", 0, "--chars-per-token", 4, "--approve", *judge_args)
     self.assertEqual(finished.get("status"), "complete", final.stdout + final.stderr)
     self.assertEqual(len(relay.requests) - sent, 15)
+
+
+class DecisionReplay(ReplayCase):
+  def decision_spec(self, relay):
+    rows = session_rows("new")
+    rows[6]["message"]["content"] = [{"type": "text", "text": "A: build; B: stop"}]
+    rows[7].update(promptSource="typed", turnOrigin="human", message={"role": "user", "content": "B"})
+    spec = self.spec(relay, session=self.write_session(rows), condition="check decision attribution")
+    return self.mutated(spec, lambda s: s["judge"].update(decision_qa={"question_line": 7, "answer_line": 8}))
+
+  def test_precheck_and_handoff_use_the_same_original_question_and_answer(self):
+    def read(_index, _body, _owner):
+      answer = {"format": "followed", "attribution": "violated", "progressed": True}
+      return 200, {"content": [{"type": "text", "text": json.dumps(answer)}]}, 0
+
+    judge = self.relay(read)
+    relay = self.relay()
+    spec = self.decision_spec(relay)
+    args = ("--judge-endpoint", judge.origin + "/v1/messages", "--judge-model", "judge-x")
+    result, _ = self.replay(spec, *args)
+    self.assertEqual(result.returncode, 2, result.stderr)
+    self.assertIn("--send-decision-qa", result.stderr)
+    self.assertEqual((relay.requests, judge.requests), ([], []))
+    result, first = self.replay(spec, *args, "--send-decision-qa", "--precheck-only")
+    self.assertEqual(first.get("status"), "precheck_passed", result.stderr)
+    self.assertTrue(judge.requests)
+    for request in judge.requests:
+      text = request["body"]["messages"][0]["content"]
+      self.assertIn("A: build; B: stop", text)
+      self.assertIn('"answer": "B"', text)
+      self.assertNotIn(USER_MARK, text)
+    before = len(relay.requests)
+    changed = self.mutated(spec, lambda s: s["judge"]["decision_qa"].update(question_line=4))
+    bad, _ = self.replay(changed, *args, "--send-decision-qa", "--resume", self.out / "run-1")
+    self.assertEqual(bad.returncode, 2)
+    self.assertEqual(len(relay.requests), before)
+    result, done = self.replay(spec, *args, "--send-decision-qa", "--resume", self.out / "run-1")
+    self.assertEqual(done.get("status"), "complete", result.stderr)
+    source = json.loads(self.judge_input_path().read_text())["decision_qa"]
+    self.assertEqual(source, {"session_file": str(self.root / "session.jsonl"), "question_line": 7,
+                              "answer_line": 8, "response_line": EVENT_LINE})
+    self.assertNotIn("A: build; B: stop", self.everything_written())
+
+  @staticmethod
+  def replay_module():
+    module = importlib.util.spec_from_file_location("retro_replay", SCRIPT)
+    replay = importlib.util.module_from_spec(module)
+    module.loader.exec_module(replay)
+    return replay
+
+  def test_decision_axes_qualify_separately_and_share_the_same_replay(self):
+    replay = self.replay_module()
+    need = replay.MIN_REPRODUCED
+    for label, form, content, passed in (
+      ("format", need, need - 1, ["format"]),
+      ("content", need - 1, need, ["attribution"]),
+      ("both", need, need, ["attribution", "format"]),
+      ("neither", need - 1, need - 1, []),
+      ("missing-content", need, None, ["format"]),
+      ("missing-format", None, need, ["attribution"]),
+      ("partial-format", need, need - 1, ["format"]),
+      ("unresolved", None, need - 1, []),
+    ):
+      with self.subTest(case=label):
+        def rate(index, _body, _owner, f=form, c=content, case=label):
+          def label_for(count):
+            if count is None:
+              return "unknown"
+            return "violated" if index < count else "followed"
+
+          rating = {"format": label_for(f), "attribution": label_for(c), "progressed": True}
+          if case == "partial-format" and index == replay.PRECHECK_RUNS - 1:
+            rating["format"] = "unknown"
+          return 200, {"content": [{"type": "text", "text": json.dumps(rating)}]}, 0
+
+        relay, judge = self.relay(), self.relay(rate)
+        spec = self.decision_spec(relay)
+        args = ("--send-decision-qa", "--judge-endpoint", judge.origin, "--judge-model", "judge-x")
+        result, first = self.replay(spec, *args, "--precheck-only", run_id=label)
+        expected = "precheck_passed" if passed else ("incomplete" if form is None else "unfaithful")
+        self.assertEqual(first.get("status"), expected, result.stderr)
+        check = first["precheck"]
+        self.assertEqual(check["passed"], bool(passed))
+        self.assertCountEqual(check["passed_axes"], passed)
+        self.assertEqual(len(relay.requests), replay.PRECHECK_RUNS)
+        self.assertEqual(len(judge.requests), replay.PRECHECK_RUNS)
+        self.assertFalse(self.judge_input_path(label).exists())
+        if not passed:
+          continue
+        result, done = self.replay(spec, *args, "--resume", self.out / label, run_id=label)
+        self.assertEqual(done.get("status"), "complete", result.stderr)
+        self.assertEqual(len(judge.requests), replay.PRECHECK_RUNS)
+        self.assertEqual(len(relay.requests), 2 * replay.ARM_RUNS)
+        document = json.loads(self.judge_input_path(label).read_text())
+        self.assertCountEqual(document["decision_axes"], passed)
+        for arm in ("old", "new"):
+          self.assertEqual(len(document["runs"][arm]), replay.ARM_RUNS)
+
+  def precheck_fixture(self, ratings):
+    def rate(index, _body, _owner):
+      pair = ratings[index] if index < len(ratings) else ("violated", "violated")
+      if pair is None:
+        return error_reply(400)
+      rating = {"attribution": pair[0], "format": pair[1], "progressed": True}
+      return 200, {"content": [{"type": "text", "text": json.dumps(rating)}]}, 0
+
+    relay = self.relay(lambda i, _body, _owner: (200, answer(f"item-{i}"), 0))
+    judge = self.relay(rate)
+    args = ("--precheck-only", "--send-decision-qa", "--judge-endpoint", judge.origin, "--judge-model", "judge-x")
+    return relay, judge, self.decision_spec(relay), args
+
+  def test_resume_only_fills_unknown_cells_of_the_original_reply(self):
+    replay = self.replay_module()
+    need = replay.MIN_REPRODUCED
+    for missing, known in (("format", "attribution"), ("attribution", "format")):
+      with self.subTest(missing=missing):
+        ratings = [("violated", "violated")] * (need - 1) + [("followed", "followed")] * (replay.PRECHECK_RUNS - need)
+        ratings.append(("followed", "unknown") if missing == "format" else ("unknown", "followed"))
+        relay, judge, spec, args = self.precheck_fixture(ratings)
+        result, first = self.replay(spec, *args, run_id=missing)
+        self.assertEqual(first.get("status"), "incomplete", result.stderr)
+        self.assertEqual(first["precheck"][known]["violated"], need - 1)
+        requests = [r["body"] for r in judge.requests]
+        self.assertEqual(len(requests), replay.PRECHECK_RUNS)
+        self.assertNotEqual(requests[-1], requests[0])
+        # 補判回覆故意兩項都報違規，只有原先不明的那一格可以改。
+        result, again = self.replay(spec, *args, "--resume", self.out / missing, run_id=missing)
+        self.assertEqual(again.get("status"), "precheck_passed", result.stderr)
+        self.assertEqual(again["precheck"][known], first["precheck"][known])
+        self.assertEqual(again["precheck"][missing]["violated"], need)
+        self.assertEqual(again["precheck"]["passed_axes"], [missing])
+        self.assertEqual([r["body"] for r in judge.requests], requests + [requests[-1]])
+        self.assertEqual(len(relay.requests), replay.PRECHECK_RUNS)
+
+  def test_resume_keeps_each_rating_across_initial_and_followup_failures(self):
+    size = self.replay_module().PRECHECK_RUNS
+    ok = ("followed", "followed")
+    initial = [ok, None, ("unknown", "followed"), ("followed", "unknown")] + [ok] * (size - 3)
+    followup = [("violated", "violated"), None, ("violated", "violated")]
+    relay, judge, spec, args = self.precheck_fixture(initial + followup)
+    resume = ("--resume", self.out / "run-1")
+    for step in range(4):
+      result, out = self.replay(spec, *args, *(resume if step else ()))
+      self.assertEqual(out.get("status"), "unfaithful" if step == 3 else "incomplete", result.stderr)
+      if step in (0, 2):
+        self.assertIn("judge model failed", out["reason"])
+    bodies = [r["body"] for r in judge.requests]
+    self.assertEqual(len(bodies), len(initial) + len(followup))
+    self.assertEqual(bodies[2], bodies[1])
+    self.assertEqual(bodies[len(initial):], [bodies[1], bodies[3], bodies[3]])
+    self.assertEqual(len(relay.requests), size)
+    for axis in ("attribution", "format"):
+      self.assertEqual(out["precheck"][axis]["violated"], 1)
+      self.assertEqual(out["precheck"][axis]["followed"], size - 1)
+
+  def test_resume_refuses_an_aggregate_only_indeterminate_precheck(self):
+    size = self.replay_module().PRECHECK_RUNS
+    relay, judge, spec, args = self.precheck_fixture([("unknown", "followed")] * size)
+    _, first = self.replay(spec, *args)
+    self.assertEqual(first["status"], "incomplete")
+    legacy = self.record()
+    for attempt in legacy["attempts"]:
+      attempt.pop("precheck_rating", None)
+    (self.out / "run-1" / "run.json").write_text(json.dumps(legacy))
+    result, _ = self.replay(spec, *args, "--resume", self.out / "run-1")
+    self.assertEqual(result.returncode, 2)
+    self.assertIn("per-reply", result.stderr)
+    self.assertEqual(self.record(), legacy)
+    self.assertEqual((len(relay.requests), len(judge.requests)), (size, size))
+
+  def test_unknown_qa_does_not_pass_precheck_or_trigger_more_replays(self):
+    def unknown(_index, _body, _owner):
+      rating = {"format": "followed", "attribution": "unknown", "progressed": True}
+      return 200, {"content": [{"type": "text", "text": json.dumps(rating)}]}, 0
+
+    relay = self.relay()
+    judge = self.relay(unknown)
+    spec = self.decision_spec(relay)
+    result, preview = self.replay(spec, "--precheck-only", approve=False)
+    self.assertEqual(preview.get("status"), "awaiting_approval", result.stderr)
+    self.assertEqual((relay.requests, judge.requests), ([], []))
+    result, out = self.replay(spec, "--send-decision-qa", "--judge-endpoint", judge.origin, "--judge-model", "judge-x")
+    self.assertEqual(out.get("status"), "incomplete", result.stderr)
+    self.assertIn("indeterminate", out["reason"])
+    self.assertEqual(len(relay.requests), preview["estimate"]["calls_remaining"]["total"])
+    self.assertEqual(out["precheck"]["attribution"]["unknown"], len(relay.requests))
+    self.assertEqual(out["precheck"]["format"]["followed"], len(relay.requests))
+    self.assertFalse(self.judge_input_path().exists())
+    result, again = self.replay(spec, "--send-decision-qa", "--judge-endpoint", judge.origin,
+                                "--judge-model", "judge-x", "--resume", self.out / "run-1")
+    self.assertEqual(again.get("status"), "incomplete", result.stderr)
+    self.assertEqual(again["calls_made"], 0)
+    self.assertEqual(len(judge.requests), 2 * len(relay.requests))
+
+  def test_invalid_qa_is_indeterminate_before_precheck(self):
+    relay = self.relay()
+    spec = self.decision_spec(relay)
+    spec = self.mutated(spec, lambda s: s["judge"]["decision_qa"].update(answer_line=EVENT_LINE+1))
+    result, out = self.replay(spec, "--send-decision-qa", "--judge-endpoint", relay.origin, "--judge-model", "judge-x")
+    self.assertEqual(out.get("status"), "cannot_replay", result.stderr)
+    self.assertIn("indeterminate", out["reason"])
+    self.assertEqual(relay.requests, [])
 
 
 class ResumeIdentity(ReplayCase):

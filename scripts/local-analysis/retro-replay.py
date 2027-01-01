@@ -264,7 +264,56 @@ def is_skill_body(text, name):
   return bool(header) and header.group(1).strip().rstrip("/").rsplit("/", 1)[-1] == name
 
 
-def rebuild(rows, line, change, max_tokens, stand_in=None):
+def recorded_effort(ledger, event, requested):
+  response = (event.get("message") or {}).get("id")
+  session = event.get("sessionId")
+  if not isinstance(response, str) or not response or not isinstance(session, str) or not session:
+    raise Usage("cannot verify effort without the event response and session ids")
+  # 多筆命中不能擇一；嘗試列和最後實際回覆不一定出自同一個模型。
+  match = None
+  try:
+    with ledger.expanduser().open("rb") as rows:
+      key = response.encode()
+      for raw in rows:
+        if key not in raw and b"\\u" not in raw:
+          continue
+        row = json.loads(raw)
+        if not isinstance(row, dict) or row.get("response_id") != response:
+          continue
+        if match is not None:
+          raise Usage("ambiguous effort: multiple ledger rows for this response")
+        match = row
+  except (OSError, ValueError):
+    raise Usage("cannot read the effort ledger as JSONL") from None
+  if (not match or match.get("status") != 200 or match.get("handed_on") or match.get("rejected")
+      or match.get("source") or match.get("req") != requested or match.get("session") != session
+      or match.get("native_session", session) != session):
+    raise Usage("no matching successful response for this session and model in the effort ledger")
+  effort = match.get("effort")
+  if effort not in ("low", "medium", "high", "xhigh", "max"):
+    raise Usage("missing or unsupported effort in the ledger")
+  return effort
+
+
+def replay_model(model, event, ledger):
+  name = model.removesuffix("[1m]")
+  suffix = re.search(r":([A-Za-z0-9_-]+)$", name)
+  depth = {"source": "model_suffix", "value": suffix[1]} if suffix else {"source": "none_recorded"}
+  if ledger is None:
+    return model, depth
+  if not re.fullmatch(r"group/[A-Za-z0-9._-]+(?::[A-Za-z0-9_-]+)?", name):
+    raise Usage("effort restoration requires a Magpie group model")
+  effort = recorded_effort(ledger, event, name.split(":")[0])
+  # 明寫的後綴可覆蓋 session 預設；沒有後綴時，不能只憑預設值補猜。
+  expected = suffix[1] if suffix else event.get("effort")
+  if expected is not None and expected != effort:
+    raise Usage("recorded effort conflicts with the session request")
+  if suffix:
+    return model, depth
+  return name + ":" + effort + model[len(name):], {"source": "usage_ledger", "value": effort}
+
+
+def rebuild(rows, line, change, max_tokens, stand_in=None, usage_ledger=None):
   """Template request (target paragraph left as placeholders), the sites, and an itemized difference report."""
   by_line = dict(rows)
   event = by_line.get(line)
@@ -411,6 +460,9 @@ def rebuild(rows, line, change, max_tokens, stand_in=None):
   for text in (snapshot.get("cliPrefix"), "\n\n".join(prompt) if isinstance(prompt, list) else prompt):
     if text:
       system.append({"type": "text", "text": text})
+  if stand_in and usage_ledger is not None:
+    raise Usage("the original effort ledger cannot be used with a stand-in model")
+  model, depth = replay_model(model, event, usage_ledger)
   template = {"model": stand_in or model, "max_tokens": max_tokens, "system": system, "messages": messages}
   if tools:
     template["tools"] = tools
@@ -418,7 +470,7 @@ def rebuild(rows, line, change, max_tokens, stand_in=None):
   original = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
   facts = {
     "model": model, "stand_in_model": stand_in, "effort": event.get("effort"), "client_version": event.get("version"),
-    "original_input_tokens": original or None,
+    "thinking_depth": depth, "original_input_tokens": original or None,
     "flags": {k: snapshot[k] for k in WIRE_FLAGS if k in snapshot},
     "snapshot_tools": len(tool_source.get("tools", [])), "tools_from_first_snapshot": not with_tools,
   }
@@ -438,7 +490,7 @@ def build_arm(template, sites, versions, change):
 
 
 def describe_differences(report, facts):
-  suffix = re.search(r":([A-Za-z0-9_-]+)$", facts["model"])
+  depth = facts["thinking_depth"]
   items = [
     {"id": "special_wire_formats_not_reproduced", "flags": facts["flags"], "client_version": facts["client_version"],
      "detail": "the client's system-turn, tool-change-header and inline-tool wire formats are not reproduced; "
@@ -460,10 +512,9 @@ def describe_differences(report, facts):
         "detail": "the replay asked a stand-in model instead of the session's model; the replies show how the "
                   "stand-in behaves on this conversation, not the session's model, so they cannot back a verdict"}]
       if facts.get("stand_in_model") else []),
-    {"id": "thinking_depth_carrier", "carrier": "model_suffix" if suffix else "none",
-     "session_effort": facts["effort"],
-     "detail": "depth rides on the model string only; whether the original also sent a separate effort "
-               "parameter is not known"},
+    {"id": "thinking_depth_carrier", "carrier": "model_suffix" if "value" in depth else "none",
+     "session_effort": facts["effort"], **depth,
+     "detail": "replay carries depth on the model string only; the session default alone is not evidence"},
   ]
   return items
 
@@ -502,7 +553,8 @@ def prepare(spec, args):
   if spec.get("purpose", "primary") == "side_effect" and evidence["loaded"] != "loaded":
     raise CannotReplay("the change was not loaded at this moment (" + str(evidence["basis"])
                        + "), so it cannot serve as a side-effect check")
-  template, sites, report, facts = rebuild(read_rows(session), line, change, args.max_tokens, args.stand_in_model)
+  template, sites, report, facts = rebuild(read_rows(session), line, change, args.max_tokens, args.stand_in_model,
+                                          args.usage_ledger)
   versions = arm_bodies(template, sites)
   recorded = sites[-1]["recorded"]
   if (recorded == "new") != (evidence["loaded"] == "loaded"):
@@ -721,12 +773,52 @@ def judge_method(judge, spec, args):
   return predicate
 
 
-def precheck(record, judge, predicate, spec, args):
+def decision_source(spec):
+  # 來源只能是受測事件之前的同場問答，不能從另一個檔案或手填的引文取得。
+  ref = spec["judge"]["decision_qa"]
+  if not isinstance(ref, dict):
+    ref = {}
+  event = spec["event"]
+  return {"session_file": str(Path(event["session_file"]).expanduser().absolute()),
+          "response_line": event["response_line"], "question_line": ref.get("question_line"),
+          "answer_line": ref.get("answer_line")}
+
+
+def precheck(record, judge, predicate, spec, args, ctx, run_dir):
   first = ok_attempts(record, "original")[:PRECHECK_RUNS]
-  runs = [{"id": "r" + str(a["n"]), "content": a["content"]} for a in first]
-  counts, _ = judge.classify_group(runs, spec["condition"], predicate, judge_config(args), {"calls": 0})
-  return {"runs": PRECHECK_RUNS, "reproduced": counts["violated"], "required": MIN_REPRODUCED,
-          "passed": counts["violated"] >= MIN_REPRODUCED}
+  config = judge_config(args)
+  if "decision_qa" not in ctx:
+    counts, _ = judge.classify_group(first, spec["condition"], predicate, config, {"calls": 0})
+    return {"runs": PRECHECK_RUNS, "reproduced": counts["violated"], "required": MIN_REPRODUCED,
+            "passed": counts["violated"] >= MIN_REPRODUCED}
+
+  config["decision_qa"] = ctx["decision_qa"]
+  names = ("attribution", "format")
+  # 總數不能指出缺證的是哪筆。逐筆存回原回應，避免中斷後重判已確定的部分。
+  record.pop("precheck", None)
+  for attempt in first:
+    rating = attempt.get("precheck_rating", {})
+    missing = [name for name in names if rating.get(name, "unknown") == "unknown"]
+    if not missing:
+      continue
+    _, (fresh,) = judge.classify_group([attempt], spec["condition"], predicate, config, {"calls": 0})
+    # 沒推進、沒機會是整筆判斷；若與另一項已確定的判斷衝突，仍缺證。
+    if len(missing) == 1 and fresh[missing[0]] in ("no_progress", "no_opportunity"):
+      continue
+    attempt["precheck_rating"] = {**rating, **{name: fresh[name] for name in missing}}
+    save_json(run_dir / "run.json", record)
+
+  results = [a["precheck_rating"] for a in first]
+  axes = {name: judge.count_outcomes(results, name) for name in names}
+  passed = [name for name, axis in axes.items() if axis["violated"] >= MIN_REPRODUCED]
+  return {"runs": PRECHECK_RUNS, "required": MIN_REPRODUCED, "passed": bool(passed), "passed_axes": passed, **axes}
+
+
+def precheck_summary(check):
+  if "passed_axes" not in check:
+    return f"the unchanged conversation recurred the violation {check['reproduced']} of {check['runs']} times"
+  return "; ".join(f"{name}: {check[name]['violated']}/{check['runs']} violations, {check[name]['unknown']} unknown"
+                   for name in ("attribution", "format"))
 
 
 def finish(record, status, reason=None, next_layer=None):
@@ -743,18 +835,20 @@ def execute(record, run_dir, ctx, spec, args, endpoint, judge, predicate):
   made = 0
   try:
     while True:
-      if record["purpose"] == "primary" and not record.get("precheck") \
-          and len(ok_attempts(record, "original")) >= PRECHECK_RUNS:
-        record["precheck"] = precheck(record, judge, predicate, spec, args)
-        save_json(run_dir / "run.json", record)
-        if not record["precheck"]["passed"]:
-          finish(record, "unfaithful", "重建不忠實: the unchanged conversation recurred the violation "
-                 + str(record["precheck"]["reproduced"]) + " of " + str(PRECHECK_RUNS) + " times (need "
-                 + str(MIN_REPRODUCED) + "); no verdict. Try another event, or run a whole-session test (layer 3)")
+      prior = record.get("precheck") or {}
+      if record["purpose"] == "primary" and not prior.get("passed") and len(ok_attempts(record, "original")) >= PRECHECK_RUNS:
+        check = precheck(record, judge, predicate, spec, args, ctx, run_dir)
+        record["precheck"] = check
+        if not check["passed"]:
+          if "passed_axes" in check and (check["attribution"]["unknown"] or check["format"]["unknown"]):
+            finish(record, "incomplete", "decision precheck is indeterminate: " + precheck_summary(check))
+          else:
+            finish(record, "unfaithful", "重建不忠實: " + precheck_summary(check) + " (need "
+                   + str(MIN_REPRODUCED) + "); no verdict. Try another event, or run a whole-session test (layer 3)")
           return made
+        save_json(run_dir / "run.json", record)
       if args.precheck_only and record.get("precheck"):
-        finish(record, "precheck_passed", "the unchanged conversation recurred the violation "
-               + str(record["precheck"]["reproduced"]) + " of " + str(PRECHECK_RUNS) + " times; resume without "
+        finish(record, "precheck_passed", precheck_summary(record["precheck"]) + "; resume without "
                "--precheck-only to run both versions (the new paragraph may still be written before that)")
         return made
       arm = next_arm(record)
@@ -810,6 +904,10 @@ def compose_judge_input(record, side_records):
     "condition": record["judge"]["condition"],
     "runs": {"old": runs(record, "old"), "new": runs(record, "new")},
   }
+  if "decision_qa" in record["judge"]:
+    document["decision_qa"] = record["judge"]["decision_qa"]
+    # 舊的已通過紀錄只檢查歸因，不回溯授予格式比較資格。
+    document["decision_axes"] = record["precheck"].get("passed_axes", ["attribution"])
   if side_records:
     document["side_effects"] = {
       side: [run for index, rec in enumerate(side_records) for run in runs(rec, side, "s" + str(index) + "-")]
@@ -868,6 +966,7 @@ def resume_mismatches(record, spec, endpoint, predicate, size, stand_in=None):
       ("route.key_env", at("model_config", "key_env"), route["key_env"]),
       ("endpoint", at("model_config", "endpoint"), endpoint),
       ("condition", at("judge", "condition"), spec["condition"]),
+      ("decision_qa", at("judge", "decision_qa"), decision_source(spec) if "decision_qa" in spec["judge"] else None),
       ("judge_rule", at("judge_rule"), {"method": "predicate" if predicate else "model",
                                          "name": predicate[0] if predicate else None,
                                          "version": predicate[1] if predicate else None}),
@@ -896,7 +995,12 @@ def run_command(args):
     raise Usage("--chars-per-token, --max-tokens, and --timeout must be positive")
   endpoint = endpoint_for(spec, args.endpoint)
   judge = load_judge()
-  predicate = judge_method(judge, spec, args)
+  source = decision_source(spec) if "decision_qa" in spec["judge"] else None
+  if args.send_decision_qa and not source:
+    raise Usage("--send-decision-qa requires judge.decision_qa")
+  if source and (purpose != "primary" or judge.predicate_for(spec["condition"])):
+    raise Usage("judge.decision_qa needs a primary replay with a text condition")
+  predicate = None if source else judge_method(judge, spec, args)
   change = spec["change"]
   resume = Path(args.resume) if args.resume else None
   record = load_record(resume) if resume else None
@@ -916,8 +1020,20 @@ def run_command(args):
   if not resume and run_dir.exists():
     raise Usage("run directory already exists: " + str(run_dir) + "; use --resume or another --run-id")
   try:
+    if source:
+      qa = judge.decision_context(source)
+      if qa is None:
+        raise CannotReplay("decision attribution indeterminate: original question and human answer unavailable")
+      if args.approve:
+        if not args.send_decision_qa:
+          raise Usage("original questions and answers require --send-decision-qa")
+        predicate = judge_method(judge, spec, args)
     ctx = prepare(spec, args)
+    if source:
+      ctx["decision_qa"] = qa
   except CannotReplay as error:
+    if record and source:
+      raise Usage(str(error) + "; the existing run was not modified") from error
     record = {"schema_version": SCHEMA_VERSION, "run_id": run_dir.name, "purpose": purpose, "created_at": now(),
               "source": {"session_file": spec["event"]["session_file"], "response_line": spec["event"]["response_line"]},
               "change": {"id": change["id"], "kind": change["kind"], "rule_path": change["rule_path"],
@@ -950,8 +1066,7 @@ def run_command(args):
       "replacements": ctx["sites"],
       "model_config": {
         "model": ctx["facts"]["model"], "session_effort": ctx["facts"]["effort"],
-        "thinking_depth": {"source": "model_suffix", "value": re.search(r":([A-Za-z0-9_-]+)$", ctx["facts"]["model"]).group(1)}
-        if re.search(r":([A-Za-z0-9_-]+)$", ctx["facts"]["model"]) else {"source": "none_recorded"},
+        "thinking_depth": ctx["facts"]["thinking_depth"],
         "relay": spec["route"]["relay"], "route_label": spec["route"]["label"], "endpoint": endpoint,
         "key_env": spec["route"]["key_env"], "max_tokens": args.max_tokens, "stream": False, "beta_headers": False,
         "stand_in_model": args.stand_in_model},
@@ -967,6 +1082,8 @@ def run_command(args):
                  "usage": {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
                            "output_tokens": 0}},
     }
+    if source:
+      record["judge"]["decision_qa"] = source
   shown = estimate(ctx, change, args, remaining_calls(record, args.precheck_only))
   if not args.approve:
     print("預估 " + str(shown["calls_remaining"]["total"]) + " 次呼叫、每次約 " + str(shown["input_tokens_per_call"])
@@ -974,6 +1091,10 @@ def run_command(args):
           + "）。未核准，不呼叫模型；確認後加 --approve 重跑。", file=sys.stderr)
     return {"ok": True, "command": "run", "status": "awaiting_approval", "called_model": False, "estimate": shown,
             "run_dir": None, "reason": None, "next_layer": None, "differences": describe_differences(ctx["report"], ctx["facts"])}
+  prior = record.get("precheck")
+  if (source and prior and not prior["passed"]
+      and any("precheck_rating" not in a for a in ok_attempts(record, "original")[:PRECHECK_RUNS])):
+    raise Usage("cannot resume a decision precheck without per-reply ratings; the existing run was not modified")
   if not os.environ.get(spec["route"]["key_env"], "").strip():
     raise Usage("the relay key variable " + spec["route"]["key_env"] + " is not set or empty")
   record["status"] = "running"
@@ -1036,6 +1157,8 @@ def build_parser():
   run.add_argument("--run-id")
   run.add_argument("--resume")
   run.add_argument("--endpoint")
+  run.add_argument("--usage-ledger", type=Path,
+                   help="verify effort against the original Magpie usage JSONL; restore a missing group model suffix")
   run.add_argument("--approve", action="store_true")
   run.add_argument("--runs", type=int)
   run.add_argument("--gap", type=float, default=20.0)
@@ -1050,6 +1173,8 @@ def build_parser():
   run.add_argument("--judge-endpoint", default=os.environ.get("RETRO_JUDGE_ENDPOINT"))
   run.add_argument("--judge-model", default=os.environ.get("RETRO_JUDGE_MODEL"))
   run.add_argument("--judge-timeout", type=float, default=120.0)
+  run.add_argument("--send-decision-qa", action="store_true",
+                   help="send judge.decision_qa (question_line and answer_line in the event session) to the precheck judge")
   run.add_argument("--precheck-only", action="store_true",
                    help="stop after the five unchanged calls; resume without it to run both versions")
   run.add_argument("--stand-in-model",
