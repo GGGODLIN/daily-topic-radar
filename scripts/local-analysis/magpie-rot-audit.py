@@ -502,6 +502,9 @@ def main(argv=None):
       unsafe_targets.add(pid)
       continue
     tracked_count += 1
+    # 有些來源（如 Pirten）會把單句 hello 判成一場失敗的對話，探測本身就扣分
+    if meta.get("probe") is False:
+      unsafe_targets.add(pid)
     exp_raw = meta.get("expires_at")
     warn_days = int(meta.get("warn_days_before", 7))
     overage = meta.get("overage_behavior") or "unknown"

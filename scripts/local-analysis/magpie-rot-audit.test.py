@@ -305,6 +305,19 @@ class MagpieRotAuditTest(unittest.TestCase):
     self.assertIn("dynamic-gpu/hosted-free", self.srv.probed_models)
     self.assertIn("主動探測通過 3", res.stdout)
 
+  def test_ledger_probe_false_never_sends_hello(self):
+    self.write_clean_fixture()
+    led = json.loads(self.ledger_file.read_text())
+    led["sources"]["dormant"]["probe"] = False
+    self.ledger_file.write_text(json.dumps(led))
+    unsafe_out = self.root / "unsafe.txt"
+    res = self.run_audit(extra_env={"MAGPIE_ROT_UNSAFE_OUT": str(unsafe_out)})
+    self.assertEqual(res.returncode, 0, res.stderr)
+    self.assertEqual(self.srv.probed_models, [])
+    # free-pool-daily.sh 的逐腿 hello 讀同一份名單，兩條路要一起擋
+    self.assertIn("dormant", set(unsafe_out.read_text(encoding="utf-8").splitlines()))
+    self.assertIn("Magpie 來源腐化與到期對帳無異常", res.stdout)
+
   def test_same_day_run_windows_end_at_run_time_not_day_end(self):
     # 例行清晨跑時帶的是當天日期；窗口要從起跑時刻往回算，前一天深夜的拒絕、接手與流量都要算進來。
     tz = datetime.timezone(datetime.timedelta(hours=8))
