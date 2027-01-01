@@ -36,7 +36,7 @@ def test_critic_anchor_binds_the_id_field_of_the_matching_record(index, fillers)
     """scripts/local-analysis/retro-import.py:176-212; e5e368b | 評審錨點必須落在對應 pattern_id 欄位所在行，不可被描述文字中恰巧相同的值誤導。"""
     target = f"pattern-{index}"
     decoy = {"pattern_id": target + "-other", "note": target, "verdict": "counterexample"}
-    exact = {"pattern_id": target, "verdict": "supported"}
+    exact = {"pattern_id": target, "verdict": "CONFIRMED"}
     report = {"findings": [decoy, exact]}
     lines = ['{"findings": [', " " * fillers + json.dumps(decoy) + ",", json.dumps(exact), "]}"]
     assert json.loads("\n".join(lines)) == report

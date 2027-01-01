@@ -269,6 +269,8 @@ class RetroCLI(unittest.TestCase):
     packet = json.loads(Path(item["packet_path"]).read_text()) if "packet_path" in item else {}
     pages = packet.get("pages", []) + packet.get("request_index_pages", [])
     paths = [Path(page["path"] if isinstance(page, dict) else page) for page in pages]
+    if reads is None and "input_reports" in item and not item["unit"].startswith("verify-"):
+      reads = item["input_reports"]
     if reads is not None:
       paths = [Path(path) for path in reads]
     for n, path in enumerate(paths):
@@ -312,7 +314,9 @@ class RetroCLI(unittest.TestCase):
       received = [self.transcript(item, self.report(item, findings, **(reports or {}).get(item["session"], {}))) for item in wave]
       dirs.extend(received)
       more = any(gap["status"] == "next-wave" for gap in offer["reading_gaps"])
-      self.validate(path, "reading", received, code=2 if more else 0)
+      result = self.validate(path, "reading", received)
+      if more:
+        self.assertTrue(result["open_items"])
       if not more:
         return items, dirs
       self.assertTrue(wave, "a deferred reading wave did not make progress")
@@ -513,6 +517,26 @@ class RetroCLI(unittest.TestCase):
     self.assertIn("子代理：共 12 個，必讀 0、抽查候選 12、只統計 0、待確認 0", preview["presentation"])
     self.assertNotIn("read-0", preview["presentation"])
 
+  def test_manual_preview_preserves_original_gap_wording_and_delivery_status(self):
+    _, plan = self.prepare([user("review")])
+    retro = self.retro()
+    audit = retro.sanitizer()
+    child = {"session": "human:one", "parent_session": "human", "agent_id": "one",
+             "reasons": ["operation-impact-unknown"], "material_gap": True, "estimate": {}}
+    for tier, status, wording in (("pending", "eligible", "；不擋接續起點，列在報告限制欄"),
+                                  ("mandatory", "partial-only", "；其中 1 個會擋接續起點")):
+      with self.subTest(tier=tier):
+        preview = retro.manual_preview({**plan, "subagents": [{**child, "classification": tier}]}, audit)
+        self.assertIn(wording, preview["presentation"])
+        self.assertEqual(preview["coverage_status"], status)
+    for changes in ({"coverage": {**plan["coverage"], "source_gaps": [{"reason": "invalid-utf8"}]}},
+                    {"unknown": [{"session": "other", "reasons": ["unknown"]}]},
+                    {"supplement": {"requested": [], "gaps": [], "reading_chars": 0}}):
+      with self.subTest(field=next(iter(changes))):
+        preview = retro.manual_preview({**plan, **changes}, audit)
+        self.assertEqual(preview["coverage_status"], "partial-only")
+        self.assertIn("交付：只能交部分結果（PARTIAL），跑完不會更新接續起點", preview["presentation"])
+
   def test_preview_text_is_plain_language_in_taipei_time(self):
     path, plan = self.prepare(self.condensed_rows())
     preview = self.cli("preview", "--plan", path)["preview"]
@@ -613,7 +637,8 @@ class RetroCLI(unittest.TestCase):
     main, sample = by_unit[condensed[0]["id"]], by_unit[samples[0]["id"]]
     unread = self.transcript(main, self.report(main, [{**finding, "id": main["unit"] + "-F1"}]))
     full = self.transcript(sample, self.report(sample, [{**finding, "id": sample["unit"] + "-F1"}]))
-    result = self.validate(path, "reading", [unread, full], code=2)
+    result = self.validate(path, "reading", [unread, full])
+    self.assertEqual(result["open_items"][0]["unit"], main["unit"])
     errors = next(u["errors"] for u in result["units"] if u["unit"] == main["unit"])
     self.assertTrue(any("own source lookup" in error for error in errors), errors)
 
@@ -634,7 +659,7 @@ class RetroCLI(unittest.TestCase):
         main = next(i for i in self.stage(path, "reading")["items"] if i["unit"] == condensed[0]["id"])
         finding = {"id": main["unit"] + "-F1", "category": "delivery", "observation": "count", "status": "unresolved",
                    "outcome_fact": "unknown", "evidence": [{"session": "human", "source_line": 3, "quote": quote}]}
-        result = self.validate(path, "reading", [self.transcript(main, self.report(main, [finding]))], code=2)
+        result = self.validate(path, "reading", [self.transcript(main, self.report(main, [finding]))])
         errors = next(u["errors"] for u in result["units"] if u["unit"] == main["unit"])
         self.assertEqual(any("own source lookup" in error for error in errors), not seen, errors)
 
@@ -652,7 +677,7 @@ class RetroCLI(unittest.TestCase):
         draft = self.report(main, [finding], limitations=["first pass"])
         unread = self.transcript(main, draft)
         full = self.transcript(sample, self.report(sample, []))
-        self.validate(path, "reading", [unread, full], code=2)
+        self.validate(path, "reading", [unread, full])
         retry = self.stage(path, "reading")
         self.assertEqual([e["kind"] for e in retry["reading_dispatch"]], ["confirmed-retry"])
         self.assertEqual(len(self.received_stage(retry)), 1)
@@ -666,7 +691,7 @@ class RetroCLI(unittest.TestCase):
           "file_path": main["report_path"], "old_string": "first pass", "new_string": "looked up line 3"}}]),
           user([{"type": "tool_result", "tool_use_id": "edit", "content": "edited"}])]
         agent.write_text("\n".join(json.dumps(row) for row in rows))
-        result = self.validate(path, "reading", [unread, full, repair], code=0 if looks_up else 2)
+        result = self.validate(path, "reading", [unread, full, repair])
         errors = next(u["errors"] for u in result["units"] if u["unit"] == main["unit"]) if not looks_up else []
         self.assertEqual(any("own source lookup" in error for error in errors), not looks_up, errors)
 
@@ -836,7 +861,8 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     claims = [{"agent_id": "chart", "parent_line": 4, "result": "release R22"},
               {"agent_id": "other", "parent_line": 7, "result": "release R33"}]
     first = self.validate(base, "reading", self.validate_readings(base, initial, human={"subagent_adoptions": claims}))
-    self.assertIn("subagent", self.cli("finish", "--plan", base, code=2)["error"])
+    self.assertEqual([row["unit"] for row in first["open_items"]], ["human:chart"])
+    self.assertIn("session-merge", self.cli("finish", "--plan", base, code=2)["error"])
     canonical_path = base.parent / "canonical.json"
     original_material = json.loads(canonical_path.read_text())
     original_receipt = Path(first["validation_path"])
@@ -890,7 +916,8 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertFalse(str(source) in script.read_text(), "approval source leaked")
     item, = sent["items"]
     missing = self.transcript(item, self.report(item), reads=item["request_index_pages"])
-    partial = self.validate(derived, "reading", [missing], code=2)
+    partial = self.validate(derived, "reading", [missing])
+    self.assertEqual(partial["open_items"][0]["unit"], item["unit"])
     self.assertEqual((partial["counts"]["passed"], partial["counts"]["failed"]), (1, 1))
     self.assertEqual(json.loads(canonical_path.read_text()), original_material)
     self.assertEqual([retry["session"] for retry in self.cli(*args, "4")["items"]], ["human:chart"])
@@ -1388,10 +1415,13 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       actual = sorted(item["session"] for item in dispatched)
       print("coverage received", self._testMethodName, actual)
       self.assertEqual(actual, sent)
+    return self.finish_from_reading(plan, code=code)
+
+  def finish_from_reading(self, plan, *, code=0):
     self.validate(plan, "session-merge", [])
     cross = self.stage(plan, "cross")["items"][0]
     cross_report = self.report(cross, patterns=[], dispositions=[])
-    self.validate(plan, "cross", [self.transcript(cross, cross_report, reads=[])])
+    self.validate(plan, "cross", [self.transcript(cross, cross_report)])
     critics = self.stage(plan, "verify")["items"]
     self.validate(plan, "verify", [self.transcript(c, self.report(c, findings=[]), reads=c["input_reports"]) for c in critics])
     (plan.parent / "final.md").write_text("Synthetic zero-finding review")
@@ -1402,6 +1432,29 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
                             text=True, capture_output=True)
     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
     return json.loads(result.stdout if code == 0 else result.stderr)
+
+  def test_single_critic_completion_is_pending_import_with_named_missing_seat(self):
+    self.source("one", [user("review")])
+    inv, _ = self.coverage_inventory(NOW)
+    path, _ = self.coverage_plan(inv, "day")
+    self.read_pass(path)
+    self.validate(path, "session-merge", [])
+    cross, = self.stage(path, "cross")["items"]
+    self.validate(path, "cross", [self.transcript(cross, self.report(cross, patterns=[], dispositions=[]))])
+    source, current = self.stage(path, "verify")["items"]
+    self.validate(path, "verify", [self.transcript(current, self.report(current), reads=current["input_reports"])])
+    (path.parent / "final.md").write_text("Current state checked")
+    self.cli("finish", "--plan", path)
+    store = self.new("store")
+    listing = self.accumulation_cli("retro-store.py", "--store", store, "list", "--summary", "--reports-root", self.reports)
+    progress = listing["retro_progress"]
+    self.assertEqual([row["run_id"] for row in progress["pending_imports"]], [path.parent.name])
+    self.assertEqual(progress["pending_imports"][0]["missing_critics"], [source["unit"]])
+    self.assertIn(source["unit"], progress["needs_review"][0]["reason"])
+    packet = self.new("one.json")
+    store.mkdir()
+    self.accumulation_cli("retro-import.py", "--run", path.parent, "--out", packet, "--store", store)
+    self.accumulation_cli("retro-store.py", "--store", store, "ingest", "--packet", packet, "--apply")
 
   def test_accumulation_reopens_verified_batch_before_and_after_completion(self):
     first = "2026-06-01T12:00:00Z"
@@ -1414,7 +1467,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.validate(path, "session-merge", [])
     cross = self.stage(path, "cross")["items"][0]
     report = self.report(cross, patterns=[], secondary_patterns=[], dispositions=[])
-    self.validate(path, "cross", [self.transcript(cross, report, reads=[])])
+    self.validate(path, "cross", [self.transcript(cross, report)])
     store = self.new("isolated-store")
     store.mkdir()
 
@@ -1528,6 +1581,69 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     ledger("ingest", "--packet", packet, "--apply")
     check_lists("applied", [], ["undecided-seed"])
 
+  def test_historical_primary_counts_survive_new_missing_critic_rules(self):
+    store = self.new("ledger")
+    store.mkdir()
+    records = store / "records.jsonl"
+    issue = {"type": "issue", "id": "issue:existing", "issue_id": "existing", "title": "Historical", "related_to": []}
+    legacy = [{"type": "discovery", "id": "discovery:" + name, "issue_id": "existing", "verification": "pending",
+               "raw": {"source_sessions": [name]}, "raw_reviews": {"role": "primary", **reviews}}
+              for name, reviews in (("old", {}), ("older", {"reviews": []}))]
+    records.write_text("".join(json.dumps(row) + "\n" for row in [issue, *legacy]))
+    before = records.read_bytes()
+    point = {"path": str(records), "line": 1, "quote": "Historical"}
+    packet = self.new("new.json")
+    dump(packet, {"schema_version": 1, "run": {"id": "new", "source": "synthetic", "status": "partial", "cutoff": OLD},
+                  "issues": [{"id": "existing", "title": "Historical"}],
+                  "discoveries": [{"id": "new", "issue_id": "existing", "source": point, "review_sources": [],
+                                   "verification": "pending", "scope": "local", "raw": {"source_sessions": ["new"]},
+                                   "raw_reviews": {"role": "primary", "reviews": []}}]})
+    for _ in range(2):
+      self.accumulation_cli("retro-store.py", "--store", store, "ingest", "--packet", packet, "--apply")
+    self.assertTrue(records.read_bytes().startswith(before))
+    index = self.new("index")
+    self.accumulation_cli("retro-store.py", "--store", store, "issue-index", "--out-dir", index)
+    entry, = json.loads((index / "issue-sessions.json").read_text())["issues"]
+    self.assertCountEqual(entry["source_sessions"], ["old", "older"])
+
+  def test_direct_store_keeps_unconfirmed_and_incomplete_legacy_reviews_out_of_history(self):
+    store, packet = self.new("ledger"), self.new("packet.json")
+    source = self.new("source.txt")
+    source.write_text("candidate")
+    point = {"path": str(source), "line": 1, "quote": "candidate"}
+    checks = []
+    for seat in ("verify-current", "verify-source"):
+      path = self.root / (seat + ".json")
+      dump(path, {"verdict": "CONFIRMED"})
+      checks.append({"path": str(path), "line": 1, "finding": {"verdict": "CONFIRMED"}})
+    rows = []
+    for name, reviews in (("missing", checks[:1]), ("marked", checks), ("valid", checks)):
+      rows.append({"id": name, "issue_id": "issue", "source": point, "review_sources": [point],
+                   "verification": "confirmed", "scope": "local", "raw": {"source_sessions": [name]},
+                   "raw_reviews": {"role": "primary", "reviews": reviews}})
+    rows[1]["unconfirmed"] = ["unsupported"]
+    dump(packet, {"schema_version": 1, "run": {"id": "direct", "source": "synthetic", "status": "partial", "cutoff": OLD},
+                  "issues": [{"id": "issue", "title": "Test"}], "discoveries": rows,
+                  "observation_proposals": [{"unconfirmed": ["bad action"], "events": [{"observation_key": "a"}]}],
+                  "tracking_dispositions": [{"observation_key": "a", "disposition": "kept"}]})
+    self.accumulation_cli("retro-store.py", "--store", store, "ingest", "--packet", packet, "--apply")
+    index = self.new("index")
+    self.accumulation_cli("retro-store.py", "--store", store, "issue-index", "--out-dir", index)
+    issue, = json.loads((index / "issue-sessions.json").read_text())["issues"]
+    self.assertEqual(issue["source_sessions"], ["valid"])
+    records = self.accumulation_cli("retro-store.py", "--store", store, "list", "--issue", "issue")["issues"][0]["records"]
+    self.assertEqual([r["verification"] for r in records["discoveries"]], ["pending", "pending", "confirmed"])
+
+  def test_untitled_import_and_pending_tracking_do_not_block_other_records(self):
+    path, manifest, patterns = self.normal_verify_parts_fixture(part_count=1)
+    packet = self.new("untitled.json")
+    self.accumulation_cli("retro-import.py", "--run", path.parent, "--out", packet)
+    data = json.loads(packet.read_text())
+    self.assertEqual(data["issues"][0]["title"], "P1")
+    self.assertIn("no readable title", str(data["import_report"]["limitations"]))
+    self.assertFalse(data["event_proposals"])
+    self.assertTrue(data["observation_proposals"])
+
   def test_accumulation_rechecks_saved_evidence_and_keeps_an_observation_with_zero_candidates(self):
     self.source("alpha", [user(), call("toolu_observed", RECENT)])
     store = self.new("ledger")
@@ -1554,12 +1670,12 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     report = self.report(cross, patterns=[], dispositions=[], tracking_observations=[observation],
                          tracking_dispositions=[{"observation_key": "toolu_observed|fix-1", "disposition": "kept"}])
     unknown = {**report, "secondary_notes": [{"id": "S1", "observation": "Unmapped secondary candidate"}]}
-    self.assertTrue(self.validate(plan, "cross", [self.transcript(cross, unknown, reads=[])])["pass"])
+    self.assertTrue(self.validate(plan, "cross", [self.transcript(cross, unknown)])["pass"])
     unrecognized = self.new("unknown-secondary.json")
     error = self.accumulation_cli("retro-import.py", "--run", plan.parent, "--store", store, "--out", unrecognized, code=2)
     self.assertIn("secondary_notes", error["error"])
     self.assertFalse(unrecognized.exists())
-    self.validate(plan, "cross", [self.transcript(cross, report, reads=[])])
+    self.validate(plan, "cross", [self.transcript(cross, report)])
     out = self.new("zero.json")
     self.accumulation_cli("retro-import.py", "--run", plan.parent, "--store", store, "--out", out)
     self.assertEqual(json.loads(out.read_text())["discoveries"], [])
@@ -1769,7 +1885,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     prepared, _ = self.coverage_plan(inv, "last-success")
     item = self.stage(prepared, "reading")["items"][0]
     folder = self.transcript(item, self.report(item, status="partial"))
-    self.validate(prepared, "reading", [folder], code=2)
+    self.assertTrue(self.validate(prepared, "reading", [folder])["open_items"])
     self.cli("finish", "--plan", prepared, code=2, home=self.root)
     _, afterward = self.coverage_inventory(fresh)
     self.assertEqual(afterward["coverage"], same["coverage"])
@@ -2189,10 +2305,12 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual([r["session"] for r in json.loads(path.read_text())["unknown"]], ["unknown"])
     with unknown.open("a") as handle:
       handle.write(json.dumps(user("now identifiable as SDK", first, promptSource=None, origin={}, entrypoint="sdk-cli")) + "\n")
-    result = self.coverage_finish(path, code=2)
-    self.assertIn("classification gaps", result["error"])
+    self.coverage_finish(path)
+    completed = json.loads((path.parent / "completion.json").read_text())
+    self.assertEqual(completed["unread_sessions"], ["unknown"])
+    self.assertEqual(completed["open_items"][0]["problem"], "human-origin-unconfirmed")
     refreshed, preview = self.coverage_inventory(first)
-    self.assertEqual(preview["coverage"]["status"], "unknown")
+    self.assertEqual(preview["coverage"]["continuous_cutoff"], first)
     positive, _ = self.coverage_plan(refreshed, "day")
     self.assertEqual(self.coverage_finish(positive)["status"], "complete")
     _, after = self.coverage_inventory(first)
@@ -2279,7 +2397,8 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       self.assertTrue(value in originals, "the leak matcher did not find the preseeded value")
       self.assertFalse(value in combined or value in json.dumps(output), "private fixture value reached the preview or pages")
     error = self.cli("finish", "--plan", path, code=2)
-    self.assertEqual(error["error"], "source parsing or classification gaps prevent complete coverage")
+    # Unclassified sources are reported, not fatal; this run still cannot finish because nothing was read.
+    self.assertEqual(error["error"], "missing preceding validation: reading")
     self.assertFalse(fake_body in json.dumps(error), "fixture value reached a diagnostic")
     self.assertEqual(self.cli("preview", "--plan", path)["progress"]["validated_reading_units"], [])
 
@@ -2616,6 +2735,67 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
         # The source reports are not changed in place.
         self.assertEqual([obs["events"][0].get("covered") for obs in split], before)
 
+  def test_late_batch_can_rebuild_synthesis_and_absent_batch_stays_unread(self):
+    for name in ("alpha", "beta"):
+      self.source(name, [user(name)])
+    for late in (False, True):
+      with self.subTest(late=late):
+        self.reports = self.new("history")
+        self.reports.mkdir()
+        inv, _ = self.coverage_inventory(NOW)
+        path, _ = self.coverage_plan(inv, "day")
+        run = path.parent
+        self.read_pass(path)
+        self.validate(path, "session-merge", [])
+        tracking = run / "tracking-context.json"
+        dump(tracking, {})
+        index = run / "issue-index.jsonl"
+        dump(index, {"id": "I1"})
+        retro = self.retro()
+        with patch.object(retro, "CROSS_BATCH_VIEW_CHARS", 1):
+          retro.prep_batches(json.loads(path.read_text()), run, str(path))
+        partition = run / "cross-partition.json"
+        one, two = json.loads(partition.read_text())["items"]
+
+        def prep(step, *dirs):
+          return self.cli("cross-prep", "--plan", path, "--step", step,
+                          *(arg for folder in dirs for arg in ("--transcript-dir", folder)))
+
+        def send(batch):
+          name = batch["unit"]
+          reads = [partition, tracking, index, *map(Path, batch["read_views"])]
+          return self.composition_agent(self.new(name).name, reads, run / "reports" / (name + ".json"),
+            {"unit": name, "session": "cross-session", "status": "complete", "patterns": [], "dispositions": []})
+
+        def draft():
+          preset = json.loads((run / "cross-synthesis-preset.json").read_text())
+          report = Path(preset["report_path"])
+          reads = [Path(preset["synthesis_packet_path"]), tracking, run / "issue-index-synthesis.jsonl"]
+          return report, self.composition_agent(self.new("draft").name, reads, report,
+            {"unit": "cross-session", "session": "cross-session", "status": "partial", "patterns": [], "dispositions": []})
+
+        self.assertEqual(prep("synthesis", send(one))["open_items"][0]["unit"], two["unit"])
+        original, writer = draft()
+        if late:
+          saved = original.read_bytes()
+          refreshed = prep("synthesis", send(two))
+          self.assertEqual(refreshed["batches"], 2)
+          fresh, writer = draft()
+          self.assertNotEqual(fresh, original)
+          self.assertEqual(original.read_bytes(), saved)
+        prep("decide", writer)
+        prep("taxonomy")
+        order, = json.loads((run / "cross-taxonomy-preset.json").read_text())["orders"]
+        taxonomy = self.composition_agent(self.new("taxonomy").name, [Path(order["input_path"])],
+          Path(order["report_path"]), {"unit": "cross-taxonomy", "status": "complete", "mapping": [], "definitions": []})
+        self.cli("compose-cross", "--manifest", prep("manifest", taxonomy)["manifest_path"])
+        critics = self.stage(path, "verify")["items"]
+        self.validate(path, "verify", [self.transcript(c, self.report(c), reads=c["input_reports"]) for c in critics])
+        (run / "final.md").write_text("Review")
+        self.cli("finish", "--plan", path)
+        _, preview = self.coverage_inventory("2026-10-22T12:00:00Z")
+        self.assertEqual(preview["coverage"]["selected_sessions"], [] if late else ["beta"])
+
   def test_cross_prep_builds_every_input_that_compose_cross_accepts(self):
     # 2026-12-21: the batch, synthesis, decision, taxonomy and manifest steps ran as nine scratch scripts copied
     # from the 12-13 run; one recompose lost events silently because a snapshot was gone (F53).
@@ -2860,7 +3040,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     bad = {"id": item["unit"] + "-F1", "evidence": [{"session": "human", "source_line": 1, "quote": "words nobody ever said here"}]}
     broken = {"issue_id": "iss-x", "change_id": None, "outcome": "unreviewed", "evidence": []}
     report = self.report(item, [bad], tracking_observations=[broken])
-    errors = " ".join(self.validate(path, "reading", [self.transcript(item, report)], code=2)["units"][0]["errors"])
+    errors = " ".join(self.validate(path, "reading", [self.transcript(item, report)])["units"][0]["errors"])
     self.assertIn("change_id is missing or null", errors)
     self.assertIn("words nobody ever said here", errors)
     # Mixed failures need the full repair prompt, not the quote-only one.
@@ -2954,6 +3134,153 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     '''
     args = [str(value) for value in (*cancel, sys.executable, SCRIPT, prepared["plan_path"], self.home)] if cancel else []
     return json.loads(subprocess.check_output(["node", "-e", script, prepared["workflow_script_path"], *args], text=True))
+
+  def test_mixed_evidence_and_prefix_collisions_stay_on_their_own_rows(self):
+    path, _ = self.prepare([user("specific words")])
+    item, = self.stage(path, "reading")["items"]
+    evidence = [{"source_line": 1, "quote": "specific words"}]
+    rows = [{"id": "valid", "evidence": evidence}, {"id": "missing"}, {"id": "number", "evidence": 7},
+            {"id": "repeat", "evidence": evidence}, {"id": "repeat", "evidence": evidence},
+            {"id": item["unit"] + "-unknown-5", "evidence": evidence}]
+    result = self.validate(path, "reading", [self.transcript(item, self.report(item, rows))])
+    records = json.loads((path.parent / "validated" / (item["unit"] + ".json")).read_text())["findings"]
+    self.assertEqual(len({row["id"] for row in records}), len(rows))
+    self.assertNotIn("unconfirmed", records[0])
+    self.assertNotIn("unconfirmed", records[-1])
+    self.assertTrue(all(row.get("unconfirmed") for row in records[1:-1]))
+    self.assertEqual({x["record_id"] for x in result["open_items"]}, {r["id"] for r in records[1:-1]})
+    self.assertEqual(records[2]["evidence"], 7)
+
+  def test_reading_header_alone_is_missing_and_explicit_repair_can_retry_no_delivery(self):
+    self.source("other", [user("second")])
+    path, _ = self.prepare([user("first")])
+    one, two = self.stage(path, "reading")["items"]
+    folder = self.transcript(one, self.report(one))
+    receipt = folder / "agent-fixture.jsonl"
+    rows = [json.loads(line) for line in receipt.read_text().splitlines()]
+    content = rows[1]["message"]["content"][0]
+    content["content"] = content["content"].splitlines()[0]
+    self.assertIn("[line=", content["content"])
+    receipt.write_text("\n".join(map(json.dumps, rows[:2] + rows[-2:])))
+    result = self.validate(path, "reading", [folder], code=2)
+    self.assertEqual([row["pass"] for row in result["units"]], [False, False])
+    args = ["stage-args", "--plan", path, "--stage", "reading", "--approval-line", "2", "--reading-repair"]
+    retry = self.cli(*args)
+    self.assertEqual([item["unit"] for item in retry["items"]], [one["unit"], two["unit"]])
+    self.assertEqual(self.cli(*args)["items"], [])
+    self.assertFalse(self.validate(path, "reading", [self.transcript(i, self.report(i)) for i in retry["items"]])["open_items"])
+
+  def test_unreturned_repair_preserves_validated_reading_and_its_open_quote(self):
+    for include_old in (True, False):
+      with self.subTest(include_old=include_old):
+        path, _ = self.prepare([user("real words")], reread=True)
+        item, = self.stage(path, "reading")["items"]
+        bad = {"id": "F1", "evidence": [{"source_line": 1, "quote": "invented words"}]}
+        old = self.transcript(item, self.report(item, [bad]))
+        original = self.validate(path, "reading", [old])
+        self.assertEqual(original["open_items"][0]["record_id"], item["unit"] + "-F1")
+        retry = self.cli("stage-args", "--plan", path, "--stage", "reading", "--approval-line", "2", "--reading-repair")
+        self.assertEqual([r["unit"] for r in retry["items"]], [item["unit"]])
+        failed = self.refused_seat(item, "Prompt is too long")
+        checked = self.validate(path, "reading", [old, failed] if include_old else [failed])
+        self.assertEqual(checked["open_items"], original["open_items"])
+        self.assertTrue(checked["units"][0]["pass"])
+        self.validate(path, "session-merge", [])
+
+  def test_reading_repairs_only_open_records_and_logs_shape_fixes(self):
+    self.source("other", [user("other words")])
+    path, _ = self.prepare([user("real words")])
+    first, second = self.stage(path, "reading")["items"]
+    secret = "ghp_" + "d" * 28
+    bad = {"id": "F1", "evidence": {"source_line": "1", "quote": "invented " + secret}}
+    folder = self.transcript(first, self.report(first, bad))
+    fixture = folder / "agent-fixture.jsonl"
+    rows = [json.loads(line) for line in fixture.read_text().splitlines()]
+    content = rows[-2]["message"]["content"][0]["input"]
+    content["content"] = content["content"][:-1] + ",}"
+    Path(first["report_path"]).write_text(content["content"])
+    fixture.write_text("\n".join(map(json.dumps, rows)))
+    result = self.validate(path, "reading", [folder, self.transcript(second, self.report(second))])
+    self.assertNotIn(secret, json.dumps(result))
+    pending, = result["open_items"]
+    self.assertEqual(pending["record_id"], first["unit"] + "-F1")
+    self.assertTrue(pending["problem"] and pending["next_step"])
+    self.assertIn("[REDACTED]", pending["problem"])
+    validation = Path(result["validation_path"]).read_text()
+    self.assertNotIn(secret, validation)
+    fixes = json.loads(validation)["units"][0]["auto_corrections"]
+    self.assertEqual({row["rule"] for row in fixes}, {"trailing-comma", "wrap-in-list", "unit-prefix", "evidence-list", "integer-source-line"})
+    retry = self.cli("stage-args", "--plan", path, "--stage", "reading", "--approval-line", "2", "--reading-repair")
+    item, = retry["items"]
+    self.assertEqual(item["unit"], first["unit"])
+    fixed = self.validate(path, "reading", [self.transcript(item, self.report(item))])
+    self.assertFalse(fixed["open_items"])
+    self.assertEqual(fixed["counts"]["passed"], 2)
+
+  def test_missing_child_can_be_selected_after_the_parent_was_completed(self):
+    parent = self.source("human", [user("check delivery"), *self.child_calls("fail", 1, state="failed")])
+    self.child_source(parent, "fail")
+    inv, _ = self.coverage_inventory(NOW)
+    path, _ = self.coverage_plan(inv, "day")
+    main, child = self.stage(path, "reading")["items"]
+    self.assertEqual(child["session"], "human:fail")
+    reading = self.validate(path, "reading", [self.transcript(main, self.report(main))])
+    self.assertEqual(reading["subagent_gaps"][0]["session"], child["session"])
+    self.validate(path, "session-merge", [])
+    cross, = self.stage(path, "cross")["items"]
+    self.validate(path, "cross", [self.transcript(cross, self.report(cross, patterns=[], dispositions=[]))])
+    critics = self.stage(path, "verify")["items"]
+    self.validate(path, "verify", [self.transcript(c, self.report(c), reads=c["input_reports"]) for c in critics])
+    (path.parent / "final.md").write_text("Child still pending")
+    self.cli("finish", "--plan", path)
+    completion = json.loads((path.parent / "completion.json").read_text())
+    self.assertEqual(completion["open_items"], reading["open_items"])
+    self.assertEqual(completion["unread_sessions"], [child["session"]])
+    inv, _ = self.coverage_inventory("2026-10-22T12:00:00Z")
+    again, _ = self.coverage_plan(inv, "last-success")
+    self.assertEqual([i["session"] for i in self.stage(again, "reading")["items"]], ["human:fail"])
+
+  def test_unread_second_recording_with_the_same_id_is_selected_when_cold(self):
+    for project in ("first", "second"):
+      recording = self.source("abc", [user(project, uuid=project)], project=project)
+      os.utime(recording, (1792281600, 1792281600))
+    inv, _ = self.coverage_inventory(NOW)
+    path, _ = self.coverage_plan(inv, "day")
+    first, second = self.stage(path, "reading")["items"]
+    self.assertEqual([first["session"], second["session"]], ["abc", "abc--2"])
+    self.validate(path, "reading", [self.transcript(first, self.report(first))])
+    self.finish_from_reading(path)
+    inv, preview = self.coverage_inventory("2026-10-23T12:00:00Z")
+    self.assertEqual(preview["coverage"]["selected_sessions"], ["abc"])
+    again, _ = self.coverage_plan(inv, "last-success")
+    retry, = self.stage(again, "reading")["items"]
+    self.assertEqual(Path(retry["source_document"]).read_text(), Path(second["source_document"]).read_text())
+
+  def test_missing_reader_finishes_but_is_selected_again(self):
+    for name in ("alpha", "beta", "gamma"):
+      self.source(name, [user(name)])
+    inv, _ = self.coverage_inventory(NOW)
+    path, _ = self.coverage_plan(inv, "day")
+    good, missing, unread = self.stage(path, "reading")["items"]
+    dirs = [self.transcript(good, self.report(good)), self.transcript(unread, self.report(unread), reads=[])]
+    result = self.validate(path, "reading", dirs)
+    self.assertEqual([unit["pass"] for unit in result["units"]], [True, False, False])
+    self.assertEqual({row["unit"] for row in result["open_items"]}, {missing["unit"], unread["unit"]})
+    self.validate(path, "session-merge", [])
+    cross, = self.stage(path, "cross")["items"]
+    self.assertEqual([Path(p).stem for p in cross["input_reports"]], [good["unit"]])
+    self.validate(path, "cross", [self.transcript(cross, self.report(cross, patterns=[], dispositions=[]))])
+    critics = self.stage(path, "verify")["items"]
+    self.validate(path, "verify", [self.transcript(c, self.report(c), reads=c["input_reports"]) for c in critics])
+    (path.parent / "final.md").write_text("One conversation read")
+    self.cli("finish", "--plan", path)
+    completion = json.loads((path.parent / "completion.json").read_text())
+    self.assertEqual(completion["open_items"], result["open_items"])
+    inv, _ = self.coverage_inventory("2026-10-22T12:00:00Z")
+    again, _ = self.coverage_plan(inv, "last-success")
+    wanted = sorted([missing["session"], unread["session"]])
+    self.assertEqual(self.coverage_selected(again), wanted)
+    self.assertEqual(sorted(item["session"] for item in self.stage(again, "reading")["items"]), wanted)
 
   def test_reading_dispatch_is_cut_to_what_one_workflow_script_can_hold(self):
     module = self.retro()
@@ -3133,6 +3460,25 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       [claim["owner"] for claim in offer.get("reading_dispatch", [])] for offer in offers]))
     self.assertCountEqual(actual, [True, False, False])
 
+  def test_changed_reading_reference_is_a_follow_up_through_finish(self):
+    path, plan = self.prepare([user("one report")])
+    (self.home / ".claude/references").unlink()
+    references = [Path(p) for p in plan["references"]]
+    for ref in references:
+      ref.parent.mkdir(parents=True, exist_ok=True)
+      ref.write_text("original instructions")
+    item, = self.stage(path, "reading")["items"]
+    folder = self.transcript(item, self.report(item))
+    references[0].write_text("revised instructions")
+    result = self.validate(path, "reading", [folder])
+    self.assertTrue(result["units"][0]["pass"])
+    warning, = result["open_items"]
+    self.assertEqual(warning["unit"], item["unit"])
+    self.assertIn("舊版說明", warning["problem"])
+    references[0].write_text("another revision")
+    self.finish_from_reading(path)
+    self.assertIn(warning, json.loads((path.parent / "completion.json").read_text())["open_items"])
+
   def test_reading_dispatch_reuses_only_independently_validated_compatible_units(self):
     self.source("human", [user("usable source", uuid="kept")])
     first, plan = self.prepare()
@@ -3148,7 +3494,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     item = self.stage(first, "reading")["items"][0]
     packet = json.loads(Path(item["packet_path"]).read_text())
     missing = self.transcript(item, self.report(item), omit=packet["request_index_pages"])
-    self.validate(first, "reading", [missing], code=2)
+    self.assertTrue(self.validate(first, "reading", [missing])["open_items"])
     waiting = self.stage(same, "reading")
     self.assertEqual(self.received_stage(waiting), [])
     self.assertEqual(waiting["reused_units"], [])
@@ -3170,9 +3516,11 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertEqual(version_mismatch["reused_units"], [])
     self.assertEqual(self.received_stage(version_mismatch), [])
     self.assertEqual([gap["status"] for gap in version_mismatch["reading_gaps"]], ["validation-unusable"])
-    self.assertEqual(self.stage(same, "reading")["reused_units"], [])
-    self.assertIn("references changed", self.stage(same, "session-merge", code=2)["error"])
-    print("references: byte-identical replacement reused; equal-length changed content refused")
+    # Changed instructions prevent borrowing into a new plan, but do not void accepted work.
+    self.assertEqual(self.stage(same, "reading")["reused_units"], ["s01-u01"])
+    self.finish_from_reading(same)
+    pending = json.loads((same.parent / "completion.json").read_text())["open_items"]
+    self.assertIn("舊版說明", pending[0]["problem"])
 
   def test_reading_reuse_rechecks_the_receiving_snapshot_without_resending(self):
     old, new = "Earlier instructions", "Wait for publishing approval"
@@ -3268,6 +3616,23 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     path.mkdir()
     return path
 
+  def test_renewed_approval_does_not_accept_a_pre_cancel_dispatch(self):
+    path, plan = self.prepare([user("first approval")])
+    old, = self.stage(path, "reading")["items"]
+    source = Path(plan["approval_source"])
+    preview, approval = map(json.loads, source.read_text().splitlines())
+    with source.open("a") as stream:
+      for row in (user("取消 Retro", timestamp=plan["preview_at"], uuid="cancel"),
+                  {**preview, "uuid": "shown-again"}, {**approval, "uuid": "renewed"}):
+        stream.write(json.dumps({**row, "sessionId": source.stem}) + "\n")
+    args = ["stage-args", "--stage", "reading", "--plan", path, "--approval-line", "5"]
+    self.cli(*args)
+    late = self.transcript(old, self.report(old))
+    blocked = self.validate(path, "reading", [late], code=2)
+    self.assertIn("confirmation", blocked["open_items"][0]["problem"])
+    fresh, = self.cli(*args, "--reading-repair")["items"]
+    self.assertTrue(self.validate(path, "reading", [self.transcript(fresh, self.report(fresh))])["pass"])
+
   def test_unconfirmed_delivery_and_cancelled_late_reader_do_not_pass_or_redispatch(self):
     path, plan = self.prepare([user("pending source", uuid="pending")])
     first = self.stage(path, "reading")
@@ -3344,7 +3709,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
         if block.get("id", "").startswith("read-1-"):
           block["input"]["file_path"] = str(self.root / Path(index).name)
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    units = self.validate(plan, "reading", [fake], code=2)["units"]
+    units = self.validate(plan, "reading", [fake])["units"]
     print("read-differences", json.dumps(units, ensure_ascii=False))
     self.assertEqual(units[0]["read_gaps"], [
       {"kind": "body", "path": body, "missing_lines": [2]},
@@ -3374,7 +3739,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     unrelated = self.transcript(item, self.report(item), write=False, reads=[Path(missing)])
     self.validate(path, "reading", [first, unrelated], code=2)
     no_index = self.transcript(item, self.report(item), omit=packet["request_index_pages"])
-    self.validate(path, "reading", [no_index], code=2)
+    self.assertTrue(self.validate(path, "reading", [no_index])["open_items"])
     good = self.transcript(item, self.report(item))
     self.validate(path, "reading", [good])
     self.assertEqual(self.stage(path, "reading")["items"], [])
@@ -3422,7 +3787,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
         report = self.report(item, [{"id": item["unit"] + "-F1", "evidence": [
           {"session": "human", "source_line": line, "quote": quote}]}])
         folder = self.transcript(item, report)
-        self.validate(path, "reading", [folder], code=0 if valid else 2)
+        self.assertEqual(bool(self.validate(path, "reading", [folder])["open_items"]), not valid)
         if valid:
           normalized = json.loads((path.parent / "validated" / (item["unit"] + ".json")).read_text())
           evidence = normalized["findings"][0]["evidence"][0]
@@ -3445,7 +3810,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     ambiguous = {"session": "human", "source_line": 4, "quote": repeated}
     short_far = {"session": "human", "source_line": 2, "quote": "ok"}
     report = self.report(item, [{"id": unit + "-F1", "evidence": [formatting, ambiguous, short_far]}])
-    self.validate(path, "reading", [self.transcript(item, report)], code=2)
+    self.assertEqual(len(self.validate(path, "reading", [self.transcript(item, report)])["open_items"]), 2)
     failed = json.loads((path.parent / "validation-reading.json").read_text())["units"][0]
     self.assertEqual(len(failed["errors"]), 2)
     self.assertEqual([(f["source_line"], f["record_id"]) for f in failed["quote_failures"]], [(4, unit + "-F1"), (2, unit + "-F1")])
@@ -3471,7 +3836,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       report = self.report(item, [{"id": item["unit"] + "-F1", "evidence": [
         {"session": "human", "source_line": 2, "quote": quote}]}])
       folder = self.transcript(item, report)
-      self.validate(path, "reading", [folder], code=0 if valid else 2)
+      self.assertEqual(bool(self.validate(path, "reading", [folder])["open_items"]), not valid)
 
   def bash_transcript(self, item, report, change="", success=True, reads=None):
     folder = self.transcript(item, report, write=False, reads=reads)
@@ -3581,11 +3946,15 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     bad_time = json.loads(json.dumps(base))
     bad_time["evidence"][0]["event_time"] = OLD
     for report in [None, self.report(item, status="partial"), self.report(item, findings=[] , status="failed"),
-                   self.report(item, [bad_quote]), self.report(item, [bad_time]),
                    {"session": item["session"], "unit": item["unit"], "status": "complete"}]:
       with self.subTest(report=report):
         folder = self.transcript(item, report)
         self.validate(path, "reading", [folder], code=2)
+    for record in (bad_quote, bad_time):
+      result = self.validate(path, "reading", [self.transcript(item, self.report(item, [record]))])
+      self.assertEqual(result["open_items"][0]["record_id"], record["id"])
+      validated = json.loads(Path(result["validation_path"]).read_text())["units"][0]["report"]
+      self.assertTrue(validated["findings"][0]["unconfirmed"])
     folder = self.transcript(item, self.report(item))
     Path(item["report_path"]).write_text("{broken")
     self.validate(path, "reading", [folder], code=2)
@@ -3596,7 +3965,8 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     rows = [json.loads(x) for x in agent.read_text().split("\n")]
     rows[1]["message"]["content"][0]["is_error"] = True
     agent.write_text("\n".join(json.dumps(x) for x in rows))
-    self.validate(path, "reading", [folder], code=2)
+    # The only successful body Read returned the footer alone.
+    self.assertIn("unread lines", self.validate(path, "reading", [folder], code=2)["open_items"][0]["problem"])
 
   def test_report_write_typo_reuses_real_output_and_binding_rejects_model_change(self):
     path, _ = self.prepare([user()])
@@ -3628,27 +3998,27 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     merge = self.stage(path, "session-merge")["items"][0]
     evidence = [{"session": "human", "source_line": 1, "quote": "source finding"}]
     report = self.report(merge, patterns=[{"id": merge["unit"] + "-P1", "source_finding_ids": ids, "evidence": evidence}])
-    folder = self.transcript(merge, report, reads=[])
-    self.validate(path, "session-merge", [folder], code=2)
+    folder = self.transcript(merge, report)
+    self.assertTrue(self.validate(path, "session-merge", [folder])["open_items"])
     report["dispositions"] = [{"source_finding_id": key, "disposition": "merged", "reason": "same cause"} for key in ids]
-    # Dropping tracking_observations or counterevidence must fail validation.
-    folder = self.transcript(merge, report, reads=[])
-    self.validate(path, "session-merge", [folder], code=2)
+    # Tracking is carried by the program. Missing counterevidence marks only its pattern.
+    folder = self.transcript(merge, report)
+    self.assertTrue(self.validate(path, "session-merge", [folder])["open_items"])
     report["tracking_observations"] = [{"issue_id": "iss-1", "change_id": "chg-1", "outcome": "unreviewed"}]
-    folder = self.transcript(merge, report, reads=[])
-    self.validate(path, "session-merge", [folder], code=2)
+    folder = self.transcript(merge, report)
+    self.assertTrue(self.validate(path, "session-merge", [folder])["open_items"])
     report["patterns"][0]["counterevidence"] = "bounded counterevidence"
-    folder = self.transcript(merge, report, reads=[])
+    folder = self.transcript(merge, report)
     self.validate(path, "session-merge", [folder])
     cross = self.stage(path, "cross")["items"][0]
     sid = report["patterns"][0]["id"]
     cross_report = self.report(cross, patterns=[{"id": "P1", "source_finding_ids": [sid], "evidence": evidence,
       "counterevidence": "bounded counterevidence"}],
       tracking_observations=[{"issue_id": "iss-1", "change_id": "chg-1", "outcome": "unreviewed"}], dispositions=[])
-    folder = self.transcript(cross, cross_report, reads=[])
-    self.validate(path, "cross", [folder], code=2)
+    folder = self.transcript(cross, cross_report)
+    self.assertTrue(self.validate(path, "cross", [folder])["open_items"])
     cross_report["dispositions"] = [{"source_record_id": sid, "disposition": "kept", "reason": "relevant"}]
-    folder = self.transcript(cross, cross_report, reads=[])
+    folder = self.transcript(cross, cross_report)
     self.validate(path, "cross", [folder])
     critics = self.stage(path, "verify")["items"]
     self.assertEqual(len(critics), 2)
@@ -3659,7 +4029,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     for critic in critics:
       dirs.append(self.transcript(critic, self.report(critic, verdicts=[
         {"pattern_id": "P1", "verdict": "UNCERTAIN", "evidence": [{"path": str(path), "quote": "scope"}]}]), reads=critic["input_reports"]))
-    self.validate(path, "verify", dirs, code=2)
+    self.assertTrue(self.validate(path, "verify", dirs)["open_items"])
     dirs = []
     for critic in critics:
       verdict = {"pattern_id": "P1", "verdict": "UNCERTAIN", "evidence": evidence}
@@ -3678,13 +4048,65 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.assertTrue(completion["validation_pass"])
     self.assertEqual(completion["cutoff"], "2026-10-20T04:00:00Z")
 
+  def test_unmerged_long_session_is_selected_again_even_if_too_large_to_dispatch(self):
+    self.source("short", [user("brief")])
+    self.source("long", [user("many pages"), assistant("x" * 850000)])
+    for oversized in (False, True):
+      with self.subTest(oversized=oversized):
+        self.reports = self.new("history")
+        self.reports.mkdir()
+        inv, _ = self.coverage_inventory(NOW)
+        path, _ = self.coverage_plan(inv, "day")
+        reports = {"long": {"limitations": ["y" * 800000]}} if oversized else {}
+        self.read_pass(path, reports=reports)
+        self.assertEqual(len(self.stage(path, "session-merge")["items"]), 0 if oversized else 1)
+        self.finish_from_reading(path)
+        _, preview = self.coverage_inventory("2026-10-22T12:00:00Z")
+        self.assertEqual(preview["coverage"]["selected_sessions"], ["long"])
+        self.assertEqual(json.loads((path.parent / "completion.json").read_text())["unread_sessions"], ["long"])
+
+  def test_missing_merge_and_unread_aggregate_do_not_discard_a_short_session(self):
+    self.source("brief", [user("one small conversation")])
+    path, _ = self.prepare([user("long conversation"), assistant("x" * 850000)])
+    self.read_pass(path)
+    merge, = self.stage(path, "session-merge")["items"]
+    result = self.validate(path, "session-merge", [])
+    self.assertFalse(result["units"][0]["pass"])
+    self.assertEqual(result["open_items"][0]["unit"], merge["unit"])
+    cross, = self.stage(path, "cross")["items"]
+    short, = cross["input_reports"]
+    self.assertEqual(json.loads(Path(short).read_text())["session"], "brief")
+    report = self.report(cross, patterns=[], dispositions=[])
+    unread = self.validate(path, "cross", [self.transcript(cross, report, reads=[])], code=2)
+    self.assertIn("did not read", unread["open_items"][0]["problem"])
+    self.validate(path, "cross", [self.transcript(cross, report)])
+    critics = self.stage(path, "verify")["items"]
+    self.validate(path, "verify", [self.transcript(c, self.report(c), reads=c["input_reports"]) for c in critics])
+    (path.parent / "final.md").write_text("Short session only")
+    self.cli("finish", "--plan", path)
+    self.assertEqual(json.loads((path.parent / "completion.json").read_text())["open_items"], result["open_items"])
+
+  def test_revalidated_bad_source_cannot_reuse_a_clean_cross_receipt(self):
+    path, cross, report, _ = self.main_item_round()
+    self.assertEqual(self.cross_errors(path, cross, report), "")
+    reading = json.loads((path.parent / "validation-reading.json").read_text())
+    original = reading["units"][0]
+    revised = original["original_report"]
+    revised["findings"][0]["evidence"][0]["quote"] = "never occurred"
+    item = original["reading_item"]
+    changed = self.validate(path, "reading", [self.transcript(item, revised)])
+    self.assertTrue(changed["open_items"])
+    self.assertIn("source issues changed", self.stage(path, "verify", code=2)["error"])
+    self.assertEqual(self.stage(path, "cross")["reused_units"], [])
+    self.assertIn("unconfirmed source", self.cross_errors(path, cross, report))
+
   def test_zero_findings_is_valid_and_missing_inputs_are_not_zero(self):
     path, _ = self.prepare([user()])
     self.read_pass(path)
     self.validate(path, "session-merge", [])
     cross = self.stage(path, "cross")["items"][0]
     empty = self.report(cross, patterns=[], secondary_patterns=[], dispositions=[])
-    folder = self.transcript(cross, empty, reads=[])
+    folder = self.transcript(cross, empty)
     selected = cross["input_reports"][0]
     self.validate(path, "cross", [folder])
     self.assertEqual(self.stage(path, "cross")["items"], [])
@@ -3700,6 +4122,27 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     reading = self.stage(Path(result["plan_path"]), "reading")
     self.assertEqual(reading["effort"], "medium")
 
+  def test_report_sources_match_distinguishes_default_and_explicit_projects(self):
+    retro = self.retro()
+    root = Path.home() / ".claude/projects"
+    scope = {"projects_root": str(root.resolve())}
+    plan = {"coverage": {"scope": scope}}
+    self.assertTrue(retro.report_sources_match(plan, root))
+    self.assertFalse(retro.report_sources_match(plan, None))
+    scope["include_other_roots"] = True
+    self.assertTrue(retro.report_sources_match(plan, None))
+    self.assertFalse(retro.report_sources_match(plan, root))
+
+  def test_session_jsonl_reexports_the_ccsi_deduplicator(self):
+    from types import ModuleType
+    library = ModuleType("ccsi_transcripts")
+    library.dedupe_codex_rollouts = object()
+    spec = importlib.util.spec_from_file_location("fixture_session_jsonl", SCRIPT.with_name("session_jsonl.py"))
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"ccsi_transcripts": library}):
+      spec.loader.exec_module(module)
+    self.assertIs(module.dedupe_codex_rollouts, library.dedupe_codex_rollouts)
+
   def test_project_last_success_uses_matching_scope(self):
     self.source("human", [user()])
     completed_window(self.reports / "project/completion.json", self.projects, OLD, "2026-10-19T00:00:00Z",
@@ -3709,7 +4152,25 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
       "--window", "last-success", "--project", self.projects / "work")
     self.assertEqual(summary["window"]["window_start"], "2026-10-19T00:00:00Z")
 
-  def test_source_parse_gap_blocks_completion_even_with_stage_receipts(self):
+  def test_bad_line_keeps_progress_for_readable_events_and_retries_only_the_repaired_line(self):
+    source = self.source("human", [user("first", uuid="first"), assistant("last", uuid="last")])
+    first, last = source.read_bytes().splitlines()
+    source.write_bytes(b"\n".join([first, b"\xff", last]) + b"\n")
+    inv, _ = self.coverage_inventory(NOW)
+    path, _ = self.coverage_plan(inv, "day")
+    self.coverage_finish(path)
+    receipt = json.loads((path.parent / "completion.json").read_text())
+    self.assertIn("invalid-utf8", [item["problem"] for item in receipt["open_items"]])
+    _, preview = self.coverage_inventory("2026-10-22T12:00:00Z")
+    self.assertEqual(preview["coverage"]["selected_sessions"], [])
+    fixed = json.dumps({**assistant("repaired", uuid="middle"), "sessionId": "human"}).encode()
+    source.write_bytes(b"\n".join([first, fixed, last]) + b"\n")
+    inv, _ = self.coverage_inventory("2026-10-22T12:00:00Z")
+    again, _ = self.coverage_plan(inv, "last-success")
+    rows = json.loads((again.parent / "canonical.json").read_text())["human"]
+    self.assertEqual([row["source_line"] for row in rows if row["scope"] == "window"], [2])
+
+  def test_source_parse_gaps_remain_open_without_discarding_readable_events(self):
     source = self.source("human", [user(), {"type": "assistant", "message": {"content": "missing timestamp"}}])
     with source.open("a") as handle:
       handle.write("{broken\n")
@@ -3718,14 +4179,18 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.read_pass(path)
     self.validate(path, "session-merge", [])
     cross = self.stage(path, "cross")["items"][0]
-    folder = self.transcript(cross, self.report(cross, patterns=[], dispositions=[]), reads=[])
+    folder = self.transcript(cross, self.report(cross, patterns=[], dispositions=[]))
     self.validate(path, "cross", [folder])
     critics = self.stage(path, "verify")["items"]
     dirs = [self.transcript(c, self.report(c, findings=[]), reads=c["input_reports"]) for c in critics]
     self.validate(path, "verify", dirs)
     (path.parent / "final.md").write_text("Report of the readable excerpt only")
-    self.cli("finish", "--plan", path, code=2)
-    self.assertFalse((path.parent / "completion.json").exists())
+    self.cli("finish", "--plan", path)
+    completion = json.loads((path.parent / "completion.json").read_text())
+    self.assertNotIn("unread_sessions", completion)
+    self.assertEqual(sorted(row["source_lines"] for row in completion["open_items"]), [[2], [3]])
+    self.assertEqual({x["problem"] for x in completion["open_items"]},
+                     {"activity-without-timestamp", "invalid-record-or-timestamp"})
 
   def test_critic_requires_real_source_reads(self):
     path, _ = self.prepare([user("evidence")])
@@ -3743,7 +4208,7 @@ new AsyncFunction('args', 'agent', 'parallel', 'log', text)({ confirmed: true },
     self.validate(path, "session-merge", [])
     cross = self.stage(path, "cross")["items"][0]
     cross_report["dispositions"] = [{"id": "s01-u01-F1", "verdict": "kept", "reason": "supported"}]
-    folder = self.transcript(cross, cross_report, reads=[])
+    folder = self.transcript(cross, cross_report)
     self.validate(path, "cross", [folder])
     critics = self.stage(path, "verify")["items"]
     directories = []
@@ -3867,7 +4332,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
         self.assertIn("model:", call_body)
         self.assertIn("agentType:", call_body)
     first_dir = self.transcript(out["items"][0], self.report(out["items"][0]))
-    self.validate(path, "reading", [first_dir], code=2)
+    self.assertEqual(self.validate(path, "reading", [first_dir])["open_items"][0]["unit"], "s01-u02")
     progress = self.cli("preview", "--plan", path)["progress"]
     self.assertEqual(progress["validated_reading_units"], ["s01-u01"])
     self.assertEqual(progress["reading_validation"], "partial-or-failed")
@@ -3968,11 +4433,12 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
       mutate(report)
     return report
 
-  def cross_errors(self, path, cross, report, code=2):
-    result = self.validate(path, "cross", [self.transcript(cross, report, reads=[])], code=code)
+  def cross_errors(self, path, cross, report, code=0):
+    result = self.validate(path, "cross", [self.transcript(cross, report)], code=code)
+    self.assertEqual(bool(result["open_items"]), bool(result["units"][0]["errors"]))
     return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
-  def main_item_round(self):
+  def main_item_round(self, fake_quote=False):
     roots = {
       "exact": ("abcd", None, "unknown"), "over": ("abcde", None, "unknown"),
       "open": ("bc", "open", "unknown"), "held": ("a", "held", "unknown"),
@@ -4014,7 +4480,10 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
       findings = []
       for index, (name, finding) in enumerate(observations[item["session"]].items(), 1):
         finding["id"] = f"{item['unit']}-F{index}"
-        findings.append(finding)
+        reading = copy.deepcopy(finding)
+        if fake_quote and item["session"] == "a" and name == "exact":
+          reading["evidence"][0]["quote"] = "never occurred in this conversation"
+        findings.append(reading)
         inputs[name].append(finding)
       dirs.append(self.transcript(item, self.report(item, findings)))
     self.validate(path, "reading", dirs)
@@ -4036,6 +4505,50 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
                     for name, group_rows in inputs.items() for row in group_rows])
     return path, cross, report, group
 
+  def test_fake_quote_and_missing_check_finish_without_promoting_evidence(self):
+    path, cross, report, _ = self.main_item_round(fake_quote=True)
+    run = path.parent
+    reading = json.loads((run / "validation-reading.json").read_text())
+    problem, = reading["open_items"]
+    self.assertIn("never occurred", problem["problem"])
+    first = json.loads((run / "validated" / (problem["unit"] + ".json")).read_text())["findings"]
+    self.assertTrue(first[0]["unconfirmed"])
+    self.assertNotIn("unconfirmed", first[1])
+    self.assertIn("unconfirmed source", self.cross_errors(path, cross, report))
+    stored = json.loads((run / "validated/cross-session.json").read_text())
+    self.assertEqual([r["id"] for r in stored["patterns"] if r.get("unconfirmed")], ["P1"])
+    guard = run / "guard.txt"
+    guard.write_text("Active guard")
+    dirs = []
+    for seat in self.stage(path, "verify")["items"]:
+      current = seat["unit"] == "verify-current"
+      verdicts = [{"pattern_id": row["id"], "verdict": "CONFIRMED", "evidence": row["evidence"][:1],
+                   **({"current_evidence": [{"path": str(guard), "line": 1}]} if current else {})}
+                  for row in report["patterns"] if not (current and row["id"] == "P2")]
+      dirs.append(self.transcript(seat, self.report(seat, verdicts=verdicts),
+                                  reads=seat["input_reports"] + seat["source_documents"] + [guard]))
+    verify = self.validate(path, "verify", dirs)
+    self.assertIn("P2", [entry["record_id"] for entry in verify["open_items"]])
+    (run / "final.md").write_text("Four checked items, two pending")
+    result = self.cli("finish", "--plan", path)
+    self.assertEqual(set(result["main_item_review"]["decision_questions"]), {"P3", "P4", "P5", "P6"})
+    pending = json.loads((run / "completion.json").read_text())["open_items"]
+    self.assertIn(problem, pending)
+    self.assertIn(verify["open_items"][0], pending)
+    packet = self.new("packet.json")
+    store = self.new("store")
+    store.mkdir()
+    self.accumulation_cli("retro-import.py", "--run", run, "--out", packet, "--store", store)
+    imported = json.loads(packet.read_text())
+    self.assertEqual({r["pattern_id"] for r in imported["event_proposals"]}, {"P3", "P4", "P5", "P6"})
+    self.accumulation_cli("retro-store.py", "--store", store, "ingest", "--packet", packet, "--apply")
+    index = self.new("index")
+    self.accumulation_cli("retro-store.py", "--store", store, "issue-index", "--out-dir", index)
+    sessions = {row["id"].split(":")[-1]: row["source_sessions"] for row in json.loads((index / "issue-sessions.json").read_text())["issues"]}
+    self.assertNotIn("P1", sessions)
+    self.assertEqual(sessions["P2"], [])
+    self.assertTrue(sessions["P5"])
+
   def test_verified_irreversible_loss_cannot_leave_through_a_disposition(self):
     # Advisor review 2026-12-21 (Codex 7): the top-level rejected list was checked for surfacing items, but a plain
     # disposition marked rejected was not, and the batch template sends most rejections that way (989 in the first run).
@@ -4047,7 +4560,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     for row in dropped["dispositions"]:
       if row["id"] in loss:
         row.update(verdict="rejected", reason="one-off incident, already resolved")
-    self.assertIn("irreversible", self.cross_errors(path, cross, dropped, code=2))
+    self.assertIn("irreversible", self.cross_errors(path, cross, dropped))
 
   def test_main_item_gate_uses_actions_and_historical_union_before_harm_triage(self):
     path, cross, report, group = self.main_item_round()
@@ -4056,20 +4569,20 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
         wrong = copy.deepcopy(report)
         wrong["secondary_patterns"] = [row for row in wrong["secondary_patterns"] if row["observation"] != name]
         wrong["patterns"].append(group("P7", name))
-        errors = self.cross_errors(path, cross, wrong, code=2)
+        errors = self.cross_errors(path, cross, wrong)
         self.assertIn("main-item threshold", errors)
     wrongly_deferred = copy.deepcopy(report)
     wrongly_deferred["patterns"].pop()
     wrongly_deferred["low_harm_deferred"].append({**group("L2", "delivery"), "downgrade_criterion": "N1",
                                                  "positive_no_harm_evidence": "Claim contradicted by original impact"})
-    self.assertIn("non-harmless outcome_fact", self.cross_errors(path, cross, wrongly_deferred, code=2))
+    self.assertIn("non-harmless outcome_fact", self.cross_errors(path, cross, wrongly_deferred))
     below_but_harmless = copy.deepcopy(report)
     below_but_harmless["low_harm_deferred"][0]["source_finding_ids"].pop()
     dropped = next(row for row in below_but_harmless["dispositions"] if row["id"] not in {
       key for section in ("patterns", "low_harm_deferred", "secondary_patterns")
       for record in below_but_harmless[section] for key in record["source_finding_ids"]} and row["verdict"] != "rejected")
     dropped.update(verdict="rejected", reason="one record removed in this probe")
-    self.assertIn("main-item threshold", self.cross_errors(path, cross, below_but_harmless, code=2))
+    self.assertIn("main-item threshold", self.cross_errors(path, cross, below_but_harmless))
     wrong_exclusion = copy.deepcopy(report)
     entry = group("P7", "excluded")
     wrong_exclusion["patterns"].append(entry)
@@ -4094,8 +4607,52 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     false_exception["patterns"].append({**group("P7", "too_few"), "irreversible_data_loss": True})
     for expected, invalid in (("repairable mechanism", invented_mechanism), ("original irreversible-loss evidence", false_exception)):
       with self.subTest(expected=expected):
-        self.assertIn(expected, self.cross_errors(path, cross, invalid, code=2))
+        self.assertIn(expected, self.cross_errors(path, cross, invalid))
     self.cross_errors(path, cross, report, code=0)
+
+  def test_binary_critic_evidence_only_marks_the_affected_verdict(self):
+    path, cross, report, _ = self.main_item_round()
+    self.cross_errors(path, cross, report)
+    source, current = self.stage(path, "verify")["items"]
+    binary = path.parent / "binary.dat"
+    binary.write_bytes(b"\xff\x80")
+    receipts = []
+    for item in (source, current):
+      rows = [{"pattern_id": row["id"], "verdict": "UNCERTAIN", "evidence": row["evidence"][:1]}
+              for row in report["patterns"]]
+      if item == source:
+        rows[0]["evidence"].append({"path": str(binary), "quote": "missing"})
+      else:
+        rows[0].update(verdict="CONFIRMED", current_evidence=[{"path": str(binary), "line": 1}])
+      receipts.append(self.transcript(item, self.report(item, verdicts=rows),
+                                      reads=item["input_reports"] + item["source_documents"]))
+    result = self.validate(path, "verify", receipts)
+    self.assertEqual(result["counts"]["passed"], 2)
+    self.assertEqual([entry["record_id"] for entry in result["open_items"]], ["P1", "P1"])
+    for item in (source, current):
+      rows = json.loads((path.parent / "validated" / (item["unit"] + ".json")).read_text())["verdicts"]
+      self.assertEqual([row["pattern_id"] for row in rows if row.get("unconfirmed")], ["P1"])
+
+  def test_failed_or_partial_critic_never_supplies_a_decision(self):
+    path, cross, report, _ = self.main_item_round()
+    self.cross_errors(path, cross, report)
+    source, current = self.stage(path, "verify")["items"]
+    guard = self.new("guard")
+    guard.write_text("still active")
+    verdicts = [{"pattern_id": row["id"], "verdict": "CONFIRMED", "evidence": row["evidence"][:1]}
+                for row in report["patterns"]]
+    valid = self.transcript(current, self.report(current, verdicts=[
+      {**row, "current_evidence": [{"path": str(guard), "line": 1}]} for row in verdicts]),
+      reads=current["input_reports"] + current["source_documents"] + [guard])
+    for status in ("failed", "partial"):
+      with self.subTest(status=status):
+        failed = self.transcript(source, self.report(source, verdicts=verdicts, status=status),
+                                 reads=source["input_reports"] + source["source_documents"])
+        result = self.validate(path, "verify", [failed, valid])
+        review = self.cli("review-results", "--plan", path)
+        self.assertEqual(review["decision_questions"], [])
+        self.assertTrue(all(row["source_check"] is None and row["current_check"] for row in review["main_items"]))
+        self.assertEqual(result["counts"]["passed"], 1)
 
   def test_review_results_keep_six_items_and_request_only_five_after_dual_receipts(self):
     path, cross, report, _ = self.main_item_round()
@@ -4117,15 +4674,15 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
         reads=item["input_reports"] + item["source_documents"] + ([present] if check_current else []))
     source_dir = receipt(source, report["patterns"], False)
     current_incomplete = receipt(current, report["patterns"][:5], True)
-    result = self.validate(path, "verify", [source_dir, current_incomplete], code=2)
-    self.assertIn("missing or duplicate critic part verdicts", str(result))
+    result = self.validate(path, "verify", [source_dir, current_incomplete])
+    self.assertEqual([entry["record_id"] for entry in result["open_items"]], ["P6"])
     (run / "final.md").write_text("A synthetic narrative", encoding="utf-8")
-    self.assertIn("failed: verify", self.cli("finish", "--plan", path, code=2)["error"])
+    self.cli("finish", "--plan", path, "--check-only")
     partial = self.cli("review-results", "--plan", path)
     self.assertEqual(partial["status"], "partial")
-    self.assertEqual(partial["decision_questions"], [])
-    self.assertEqual([(row["id"], row["source_check"]["verdict"], row["current_check"]) for row in partial["main_items"]],
-                     [(f"P{i}", "CONFIRMED", None) for i in range(1, 7)])
+    self.assertEqual(partial["decision_questions"], ["P5", "P2", "P1", "P3", "P4"])
+    self.assertIsNone(partial["main_items"][5]["current_check"])
+    self.assertEqual([row["source_check"]["verdict"] for row in partial["main_items"]], ["CONFIRMED"] * 6)
     current_dir = receipt(current, report["patterns"], True)
     self.validate(path, "verify", [source_dir, current_dir])
     summary = self.cli("review-results", "--plan", path)
@@ -4270,12 +4827,13 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
                   for row in rows if row["id"] in ids]
       return self.transcript(critic, self.report(critic, verdicts=verdicts), reads=inputs + critic["source_documents"])
     dirs = [receipt(source, {"P1", "P2", "P3", "P4", "P5", "P6"}), receipt(first, {"P1", "P2", "P3"})]
-    fail = self.validate(path, "verify", [*dirs, receipt(last, {"P4", "P5"})], critic_parts=manifest, code=2)
+    fail = self.validate(path, "verify", [*dirs, receipt(last, {"P4", "P5"})], critic_parts=manifest)
+    self.assertEqual(fail["open_items"][0]["record_id"], "P6")
     self.assertEqual([(row["unit"], row["pass"]) for row in fail["units"]],
-                     [("verify-current-p1", True), ("verify-current-p2", False)])
+                     [("verify-current-p1", True), ("verify-current-p2", True)])
     pending = self.cli("review-results", "--plan", path)
     self.assertEqual([(r["id"], (r["current_check"] or {}).get("verdict")) for r in pending["main_items"]],
-                     [("P1", "UNCERTAIN"), ("P2", "UNCERTAIN"), ("P3", "UNCERTAIN"), ("P4", None), ("P5", None), ("P6", None)])
+                     [("P1", "UNCERTAIN"), ("P2", "UNCERTAIN"), ("P3", "UNCERTAIN"), ("P4", "UNCERTAIN"), ("P5", "UNCERTAIN"), ("P6", None)])
     self.assertEqual([r["unit"] for r in self.stage(path, "verify", critic_parts=manifest)["items"]], ["verify-current-p2"])
     self.validate(path, "verify", [*dirs, receipt(last, {"P4", "P5", "P6"})], critic_parts=manifest)
     result = self.cli("review-results", "--plan", path)
@@ -4296,7 +4854,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     def send(item, rows):
       return self.transcript(item, self.report(item, verdicts=rows), reads=item["input_reports"] + item["source_documents"])
     current_dir = send(current, verdicts)
-    result = self.validate(path, "verify", [send(source, wrong), current_dir], code=2)
+    result = self.validate(path, "verify", [send(source, wrong), current_dir])
     self.assertIn("original action for P1", str(result))
     self.assertTrue(self.validate(path, "verify", [send(source, verdicts), current_dir])["pass"])
 
@@ -4313,7 +4871,8 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     combined = self.new("same-writer")
     combined.mkdir()
     (combined / "agent-fixture.jsonl").write_text("\n".join((folder / "agent-fixture.jsonl").read_text() for folder in folders))
-    same = self.validate(path, "verify", [combined], code=2)
+    same = self.validate(path, "verify", [combined])
+    self.assertEqual(same["open_items"][0]["unit"], "verify-current")
     with self.subTest("independent writer"):
       self.assertIn("independent verify-source and verify-current writers", str(same))
     self.assertTrue(self.validate(path, "verify", folders)["pass"])
@@ -4356,7 +4915,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     report["patterns"] = patterns
     report["dispositions"] = [{"source_record_id": record["id"], "disposition": "kept", "reason": "relevant"}
                                for record in source_records]
-    self.validate(path, "cross", [self.transcript(cross, report, reads=[])])
+    self.validate(path, "cross", [self.transcript(cross, report)])
     run = path.parent
     full_cross = json.loads((run / "validated" / "cross-session.json").read_text())
     patterns = full_cross["patterns"]
@@ -4444,7 +5003,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
         stale = self.report(current, findings=[{"id": "verify-current-F1", "pattern_id": "P1",
                                                 "verdict": "REFUTED", "evidence": evidence}])
         self.transcript(current, stale, reads=[])
-        self.validate(path, "verify", [source_dir], code=2)
+        self.assertEqual(self.validate(path, "verify", [source_dir])["open_items"][0]["unit"], "verify-current")
         map_path = self.new("mapping.json")
         dump(map_path, {"P1": {"id": "I1", "title": "Synthetic handoff"}})
 
@@ -4454,6 +5013,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
           return out, json.loads(out.read_text(encoding="utf-8"))
 
         partial_file, partial = export(path.parent, map_path, store)
+        self.assertEqual(partial["event_proposals"], [])
         discovery = partial["discoveries"][0]
         self.assertEqual(discovery["verification"], "pending")
         self.assertEqual([row["finding"]["verdict"] for row in discovery["raw_reviews"]["reviews"]], ["CONFIRMED"])
@@ -4501,8 +5061,8 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
 
   def test_verify_current_parts_reuses_only_successful_parts_and_keeps_failed_part(self):
     path, manifest, patterns, source_dir, part_dirs = self.verify_parts_with_real_outputs(part_count=2, failed_pattern="P2")
-    first = self.validate(path, "verify", [source_dir], critic_parts=manifest, code=2)
-    self.assertFalse(first["pass"])
+    first = self.validate(path, "verify", [source_dir], critic_parts=manifest)
+    self.assertEqual(first["open_items"][0]["unit"], "verify-current-p2")
     staged = self.stage(path, "verify", critic_parts=manifest)
     self.assertIn("verify-current-p1", staged["reused_units"])
     self.assertIn("verify-current-p2", {failure["unit"] for failure in staged["failures"]})
@@ -4547,10 +5107,9 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     source_dirs = [self.source_part_transcript(path, manifest, pattern["id"], reads_source=pattern["id"] != "P2")
                    for pattern in patterns]
     current_dirs = [self.current_part_transcript(path, manifest, pattern["id"]) for pattern in patterns]
-    failed = self.validate(path, "verify", source_dirs + current_dirs, critic_parts=manifest, code=2)
-    self.assertFalse(failed["pass"])
-    self.assertIn("verify-source-p2", {unit["unit"] for unit in failed["units"] if not unit["pass"]})
-    self.assertFalse(json.loads((path.parent / "validation-verify.json").read_text())["pass"])
+    failed = self.validate(path, "verify", source_dirs + current_dirs, critic_parts=manifest)
+    self.assertEqual({entry["unit"] for entry in failed["open_items"]}, {"verify-source-p2"})
+    self.assertTrue(json.loads((path.parent / "validation-verify.json").read_text())["pass"])
     restaged = self.stage(path, "verify", critic_parts=manifest)
     self.assertEqual([item["unit"] for item in restaged["items"]], ["verify-source-p2"])
     self.assertIn("verify-source-p2", {failure["unit"] for failure in restaged["failures"]})
@@ -4578,7 +5137,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
 
   def test_verify_current_parts_accepts_read_edit_repair_with_own_source_reads(self):
     path, manifest, _patterns, source_dir, _part_dirs = self.verify_parts_with_real_outputs(failed_pattern="P2")
-    self.validate(path, "verify", [source_dir], critic_parts=manifest, code=2)
+    self.assertTrue(self.validate(path, "verify", [source_dir], critic_parts=manifest)["open_items"])
     part = json.loads(manifest.read_text())["parts"][1]
     report_path = Path(part["report_path"])
     before = report_path.read_text()
@@ -4602,8 +5161,9 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     # A report read and edit alone cannot borrow the original writer's source reads.
     rows = rows[-4:]
     (repaired / "agent-fixture.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
-    result = self.validate(path, "verify", [repaired], critic_parts=manifest, code=2)
-    self.assertFalse(result["pass"])
+    result = self.validate(path, "verify", [repaired], critic_parts=manifest)
+    self.assertFalse(result["units"][1]["pass"])
+    self.assertIn("did not read", result["open_items"][0]["problem"])
 
   def test_verify_current_parts_rejects_bad_slice_or_assignment_before_dispatch(self):
     path, manifest, _patterns = self.normal_verify_parts_fixture(part_count=1)
@@ -4675,9 +5235,11 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
       forged["events"] = [fake]
 
     # The forged event would be the only thing carrying toolu_B2 into the output; with events re-derived it is absent.
-    errors = self.cross_errors(path, cross, self.cross_report(cross, units, forge), code=2)
+    errors = self.cross_errors(path, cross, self.cross_report(cross, units, forge))
     self.assertIn("toolu_B2", errors)
-    self.assertFalse((path.parent / "validated" / "cross-session.json").exists())
+    saved = json.loads((path.parent / "validated" / "cross-session.json").read_text())
+    self.assertEqual(saved["tracking_observations"][3]["events"], [])
+    self.assertTrue(any(row.get("unconfirmed") for row in saved["tracking_dispositions"]))
     # Control: the same observation with its evidence in place passes, so the failure above is the forged events.
     self.cross_errors(path, cross, self.cross_report(cross, units), code=0)
 
@@ -4887,7 +5449,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
                      "counterevidence": "Timing is disputed"}
     dispositions = [{"source_finding_id": key, "disposition": "merged", "reason": "same sending action"} for key in child_ids]
     self.validate(path, "session-merge", [self.transcript(merge, self.report(merge, patterns=[child_pattern],
-                  dispositions=dispositions), reads=[])])
+                  dispositions=dispositions))])
     cross, = self.stage(path, "cross")["items"]
     refs = [child_pattern["id"], *parent_ids]
     report = self.report(cross, patterns=[], secondary_patterns=[{"id": "S1", "source_record_ids": refs,
@@ -4906,6 +5468,30 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual([(p["session"], p["source_line"]) for p in group["pending_actions"]], [("human", 7)])
     self.assertEqual({row["value"] for row in group["source_counterevidence"]},
                      {"Preview was missing at send time", "A preview appeared later"})
+
+  def test_mixed_tracking_assessments_keep_the_observation_with_an_invalid_context_quote(self):
+    tracking = self.new("context.json")
+    dump(tracking, {"changes": [{"id": "rev-b", "kind": "rule", "effective_time": "2026-10-20T01:10:00Z",
+                                 "new_text": "Wait for approval"}]})
+    path, _ = self.prepare([user(), call("before", "2026-10-20T01:05:00Z"),
+                            inst("Wait for approval", "2026-10-20T01:15:00Z"),
+                            call("after", "2026-10-20T01:20:00Z")], tracking_context=tracking)
+    item, = self.stage(path, "reading")["items"]
+    actions = [self.point("human", line, "action") for line in (2, 4)]
+    observation = {"issue_id": "issue", "change_id": "rev-b", "outcome": "recurrence",
+                   "opportunity": "applicable", "behavior": "violated", "evidence": actions}
+    def check(row):
+      result = self.validate(path, "reading", [self.transcript(item, self.report(item, tracking_observations=[row]))])
+      stored = json.loads((path.parent / "validated" / (item["unit"] + ".json")).read_text())
+      return stored["tracking_observations"], result["open_items"]
+    split, _ = check(observation)
+    self.assertEqual([row["outcome"] for row in split], ["unreviewed", "recurrence"])
+    retained, pending = check({**observation, "evidence": [*actions, self.point("human", 1, "context", "never said")]})
+    self.assertEqual(len(retained), 1)
+    self.assertEqual(len(retained[0]["evidence"]), 3)
+    self.assertTrue(retained[0]["unconfirmed"])
+    self.assertEqual(retained[0]["events"], [])
+    self.assertIn("never said", pending[0]["problem"])
 
   def test_recurrence_separates_version_load_opportunity_behavior_and_original_time(self):
     def load_rule(text, at):
@@ -5005,7 +5591,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     merge, = self.stage(path, "session-merge")["items"]
     # 2026-12-21: the program carries tracking for every merge, so a seat that drops an action cannot lose it.
     report = self.report(merge, patterns=[], dispositions=[], tracking_observations=claims[:1])
-    self.validate(path, "session-merge", [self.transcript(merge, report, reads=[])])
+    self.validate(path, "session-merge", [self.transcript(merge, report)])
     cross, = self.stage(path, "cross")["items"]
     merged = json.loads(Path(cross["input_reports"][0]).read_text())
     self.assertEqual([(e["observation_key"], e["incident_key"], e["assessment"])
@@ -5045,9 +5631,11 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
       {"id": "s-session-P3", "source_finding_ids": ["u-F1"]}], "dispositions": every})
     self.assertIn("dropped source counterevidence: s-session-P2", content)
     self.assertIn("harmless when any source finding is not harmless: s-session-P2", content)
-    prefix = failure(lambda report: retro.check_report(report, item, "session-merge", {}),
-                     {"session": "s", "unit": "s-session", "status": "complete", "patterns": [{"id": "s-sesion-P1"}]})
-    self.assertIn("s-sesion-P1", prefix)
+    receipt = {}
+    repaired = retro.check_report({"session": "s", "unit": "s-session", "status": "complete",
+                                   "patterns": [{"id": "P1"}]}, item, "session-merge", {}, unit=receipt)
+    self.assertEqual(repaired["patterns"][0]["id"], "s-session-P1")
+    self.assertEqual(receipt["auto_corrections"][0]["from"], "P1")
 
   def test_oversized_merge_seat_reads_findings_only_and_the_program_carries_every_tracking_observation(self):
     tracking = self.new("tracking.json")
@@ -5071,7 +5659,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.validate(small, "reading", [self.transcript(item, self.report(item)) for item in self.stage(small, "reading")["items"]])
     self.assertIn("tracking_note", self.stage(small, "session-merge")["items"][0])
     report = self.report(merge, patterns=[], dispositions=[], tracking_observations=[])
-    self.validate(path, "session-merge", [self.transcript(merge, report, reads=[])])
+    self.validate(path, "session-merge", [self.transcript(merge, report)])
     cross, = self.stage(path, "cross")["items"]
     merged = json.loads(Path(cross["input_reports"][0]).read_text())
     self.assertEqual([(e["observation_key"], e["assessment"]) for obs in merged["tracking_observations"] for e in obs["events"]],
@@ -5185,8 +5773,9 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
                                   ([{**reclassified, "reason": " "}], "reclassified requires a reason")):
       with self.subTest(destinations=destinations):
         dump(transfer, {"tracking_observations": original, "tracking_dispositions": destinations})
-        result = self.cli("compose-cross", "--manifest", manifest, code=2)
-        self.assertIn(message, result["error"])
+        result = self.cli("compose-cross", "--manifest", manifest, "--check-only")
+        self.assertTrue(result["pass"])
+        self.assertIn(message, str(result["open_items"]))
     for disposition in (reclassified, {"observation_key": key, "disposition": "rejected", "reason": "No reliable result"}):
       dump(transfer, {"tracking_observations": original, "tracking_dispositions": [disposition]})
       self.assertTrue(self.cli("compose-cross", "--manifest", manifest, "--check-only")["pass"])
@@ -5255,7 +5844,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
         cross, = self.stage(path, "cross")["items"]
         report = self.report(cross, patterns=[], dispositions=[], tracking_observations=[observation],
           tracking_dispositions=[{"observation_key": "candidate|rev", "disposition": "kept"}])
-        errors = self.cross_errors(path, cross, report, code=0 if source_has_observation else 2)
+        errors = self.cross_errors(path, cross, report)
         if not source_has_observation:
           self.assertIn("candidate|rev", errors)
 
@@ -5314,7 +5903,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
              "behavior": "followed", "evidence": [
                {"session": "human", "source_line": 2, "quote": "ls", "role": "action"},
                {"session": "human", "source_line": 3, "quote": "never said here", "role": "context"}]}
-    result = self.validate(path, "reading", [self.transcript(item, self.report(item, tracking_observations=[claim]))], code=2)
+    result = self.validate(path, "reading", [self.transcript(item, self.report(item, tracking_observations=[claim]))])
     error, = result["units"][0]["errors"]
     self.assertIn("tracking context quote does not match the cited source line", error)
     self.assertIn("[line=3]", error)
@@ -5384,13 +5973,13 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     pattern = {"id": merge["unit"] + "-P1", "source_finding_ids": ids, "evidence": quote, "counterevidence": "bounded counterevidence"}
     merged = self.report(merge, patterns=[pattern], tracking_observations=[observation],
                          dispositions=[{"source_finding_id": key, "disposition": "merged", "reason": "same cause"} for key in ids])
-    self.validate(path, "session-merge", [self.transcript(merge, merged, reads=[])])
+    self.validate(path, "session-merge", [self.transcript(merge, merged)])
     cross = self.stage(path, "cross")["items"][0]
     sid = pattern["id"]
     report = self.report(cross, patterns=[{"id": "P1", "source_finding_ids": [sid], "evidence": quote, "counterevidence": "bounded counterevidence"}],
                          tracking_observations=[observation], dispositions=[{"source_record_id": sid, "disposition": "kept", "reason": "relevant"}],
                          tracking_dispositions=[{"observation_key": "toolu_F5|chg-1", "disposition": "kept"}])
-    self.validate(path, "cross", [self.transcript(cross, report, reads=[])])
+    self.validate(path, "cross", [self.transcript(cross, report)])
     keys = {}
     for stage, unit in (("reading", items[0]["unit"]), ("session-merge", merge["unit"]), ("cross", "cross-session")):
       validated = json.loads((path.parent / "validated" / (unit + ".json")).read_text())
@@ -5421,11 +6010,12 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual([o["evidence"][0]["source_line"] for o in validated["tracking_observations"]], [2, 3])
     self.assertEqual(validated["tracking_observations"][1]["evidence"][0]["quote"], "output")
 
-  def tracking_errors(self, observations, code=2):
+  def tracking_errors(self, observations, code=0):
     path, _ = self.prepare([user(), call("toolu_T", RECENT)], reread=True)
     items = self.stage(path, "reading")["items"]
     dirs = [self.transcript(item, self.report(item, tracking_observations=observations)) for item in items]
     result = self.validate(path, "reading", dirs, code=code)
+    self.assertEqual(bool(result["open_items"]), bool(result["units"][0]["errors"]))
     return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
   def test_tracking_observation_without_a_change_id_fails_and_names_which_one(self):
@@ -5475,7 +6065,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
 
     def merge_with(observations, code):
       report = self.report(merge, patterns=[pattern], tracking_observations=observations, dispositions=merged)
-      result = self.validate(path, "session-merge", [self.transcript(merge, report, reads=[])], code=code)
+      result = self.validate(path, "session-merge", [self.transcript(merge, report)], code=code)
       return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
     # 2026-12-21: every merge carries tracking from the validated readings, so a seat's own tracking is never used.
@@ -5488,13 +6078,13 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
 
     def cross_with(observations, code):
       report = self.report(cross, patterns=[cross_pattern], tracking_observations=observations, dispositions=kept)
-      result = self.validate(path, "cross", [self.transcript(cross, report, reads=[])], code=code)
+      result = self.validate(path, "cross", [self.transcript(cross, report)], code=code)
       return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
-    errors = cross_with([seen, {"issue_id": "iss-null", "change_id": None, "outcome": "unreviewed"}], 2)
+    errors = cross_with([seen, {"issue_id": "iss-null", "change_id": None, "outcome": "unreviewed"}], 0)
     self.assertIn("tracking_observations[1]", errors)
     self.assertIn("iss-null", errors)
-    self.assertIn("iss-bare", cross_with([seen, {"issue_id": "iss-bare", "change_id": "chg-1", "outcome": "not_applicable"}], 2))
+    self.assertIn("iss-bare", cross_with([seen, {"issue_id": "iss-bare", "change_id": "chg-1", "outcome": "not_applicable"}], 0))
     cross_with([seen, {"issue_id": "iss-ok", "change_id": "chg-2", "outcome": "unreviewed"}], 0)
 
   def test_an_observation_without_a_change_never_becomes_a_none_key(self):
@@ -5505,9 +6095,10 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
            "evidence": [{"session": "human", "source_line": 2, "quote": "ls", "role": "action"}]}
     items = self.stage(path, "reading")["items"]
     dirs = [self.transcript(item, self.report(item, tracking_observations=[bad])) for item in items]
-    self.validate(path, "reading", dirs, code=2)
-    # A rejected unit leaves no validated copy for a later stage to read an "…|None" key from.
-    self.assertFalse((path.parent / "validated" / (items[0]["unit"] + ".json")).exists())
+    self.assertTrue(self.validate(path, "reading", dirs)["open_items"])
+    flagged = json.loads((path.parent / "validated" / (items[0]["unit"] + ".json")).read_text())
+    self.assertTrue(flagged["tracking_observations"][0]["unconfirmed"])
+    self.assertEqual(flagged["tracking_observations"][0]["events"], [])
     good = {**bad, "change_id": "chg-1"}
     dirs = [self.transcript(item, self.report(item, tracking_observations=[good])) for item in items]
     self.validate(path, "reading", dirs)
@@ -5615,7 +6206,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
       result = self.validate(path, "reading", dirs, code=code)
       return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
-    errors = validate_with(orphan, 2)
+    errors = validate_with(orphan, 0)
     self.assertIn("iss-orphan", errors)
     self.assertIn("evidence[1]", errors)
     self.assertIn("beta", errors)
@@ -5648,7 +6239,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
 
     def merge_with(observation, code):
       report = self.report(merge, patterns=[pattern], tracking_observations=[observation], dispositions=merged)
-      result = self.validate(path, "session-merge", [self.transcript(merge, report, reads=[])], code=code)
+      result = self.validate(path, "session-merge", [self.transcript(merge, report)], code=code)
       return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
     # 2026-12-21: every merge carries tracking from the validated readings, so a seat's malformed roles are never used.
@@ -5662,12 +6253,12 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     def cross_with(observation, destinations, code):
       report = self.report(cross, patterns=[cross_pattern], tracking_observations=[observation], dispositions=kept,
                            tracking_dispositions=destinations)
-      result = self.validate(path, "cross", [self.transcript(cross, report, reads=[])], code=code)
+      result = self.validate(path, "cross", [self.transcript(cross, report)], code=code)
       return " | ".join(error for unit in result["units"] for error in unit["errors"])
 
     one = [{"observation_key": "toolu_R|chg-1", "disposition": "kept"}]
     for label, observation in bad.items():
-      self.assertTrue(cross_with(observation, one, 2), label)
+      self.assertTrue(cross_with(observation, one, 0), label)
     # One destination for the one action; the context's own call (toolu_R2) owes none and may not be given one.
     cross_with(seen, one, 0)
     validated = json.loads((path.parent / "validated" / "cross-session.json").read_text())
@@ -5675,7 +6266,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.assertEqual([e["observation_key"] for e in kept_observation["events"]], ["toolu_R|chg-1"])
     self.assertEqual([(e["role"], e.get("event_key")) for e in kept_observation["evidence"]], [("action", None), ("context", "toolu_R")])
     extra = one + [{"observation_key": "toolu_R2|chg-1", "disposition": "kept"}]
-    self.assertIn("unknown input observation", cross_with(seen, extra, 2))
+    self.assertIn("unknown input observation", cross_with(seen, extra, 0))
 
   def test_sdk_cli_session_without_human_is_excluded_and_resolved_in_finish(self):
     self.source("human", [user("real human turn")])
@@ -5706,7 +6297,7 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     self.read_pass(path)
     self.validate(path, "session-merge", [])
     cross = self.stage(path, "cross")["items"][0]
-    self.validate(path, "cross", [self.transcript(cross, self.report(cross, patterns=[], dispositions=[]), reads=[])])
+    self.validate(path, "cross", [self.transcript(cross, self.report(cross, patterns=[], dispositions=[]))])
     critics = self.stage(path, "verify")["items"]
     self.validate(path, "verify", [self.transcript(c, self.report(c, findings=[]), reads=c["input_reports"]) for c in critics])
     (path.parent / "final.md").write_text("complete report", encoding="utf-8")
@@ -5793,8 +6384,8 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     data["parts"][0]["transcript_dirs"] = [str(p1_dir)]
     dump(manifest, data)
 
-    # First validate run: p1 passes, p2 is still missing -> validation fails overall, p1 recorded as passed.
-    first = self.validate(path, "verify", [source_dir], critic_parts=manifest, code=2)
+    # The missing p2 stays open. The first slice remains reusable.
+    first = self.validate(path, "verify", [source_dir], critic_parts=manifest)
     self.assertEqual([u["pass"] for u in first["units"]], [True, False])
 
     # Another live session archives ext_one (already validated in p1) and prepends rows to ext_two AFTER p2 reads it.
@@ -5807,7 +6398,8 @@ console.log(JSON.stringify({ unconfirmed, confirmed_ok: confirmed.ok, calls }))
     # Control: if ext_two were completely absent at initial validation of p2, validation must still reject it.
     ext_two_backup = ext_two.read_text(encoding="utf-8")
     ext_two.unlink()
-    self.validate(path, "verify", [source_dir], critic_parts=manifest, code=2)
+    pending = self.validate(path, "verify", [source_dir], critic_parts=manifest)["open_items"]
+    self.assertIn("current-state evidence", pending[0]["problem"])
     ext_two.write_text(ext_two_backup, encoding="utf-8")
 
     # With ext_two present on disk and line 4 recorded in p2's Read transcript, both reused p1 and concurrent-edited p2 pass.
@@ -6362,10 +6954,10 @@ class EventEvidenceCLI(unittest.TestCase):
       if expect_error is None:
         retro.composition_manifest_chain(manifest)
         continue
-      with self.assertRaises(retro.Invalid) as error:
-        retro.composition_manifest_chain(manifest)
-      self.assertIn("did not fully read", str(error.exception))
-      self.assertIn(expect_error, str(error.exception))
+      result = retro.composition_check(manifest)
+      self.assertTrue(result["pass"])
+      self.assertIn("did not fully read", str(result["open_items"]))
+      self.assertIn(expect_error, str(result["open_items"]))
 
   def test_cross_script_computes_read_plans_and_rejects_incomplete_presets(self):
     fixture = RetroCLI()
@@ -6544,7 +7136,7 @@ class EventEvidenceCLI(unittest.TestCase):
     self.assertEqual([item["input_reports"] for item in items], [[str(run / "validated" / "cross-session.json")]] * 2)
     source_report = {"session": "cross-session", "unit": "verify-source", "status": "complete", "findings": []}
     source_dir = fixture.composition_agent("verify-source", [run / "validated" / "cross-session.json"], run / "reports" / "verify-source.json", source_report)
-    fixture.validate(plan_path, "verify", [source_dir], code=2)
+    self.assertEqual(fixture.validate(plan_path, "verify", [source_dir])["open_items"][0]["unit"], "verify-current")
     parts = []
     for index, _ in enumerate(items, 1):
       unit = f"verify-current-p{index}"
@@ -6682,6 +7274,29 @@ class EventEvidenceCLI(unittest.TestCase):
     with self.assertRaisesRegex(retro.Invalid, "duplicate critic part unit"):
       retro.verify_parts_context(manifest, run)
 
+  def test_composition_keeps_good_decisions_next_to_ambiguous_or_missing_ones(self):
+    fixture = RetroCLI()
+    fixture.setUp()
+    self.addCleanup(fixture.tmp.cleanup)
+    retro, run, manifest, _ = fixture.composition_fixture()
+    chain = retro.composition_manifest_chain(manifest)
+    names = ["ok", "twice", "missing", "unknown", "no-reason", "wrong-match"]
+    chain["source_records"] = [{"id": name, "evidence": []} for name in names]
+    candidates = [{"id": name, "pending_source_ids": [name]} for name in names]
+    candidates[-1]["matched_issue_id"] = "bogus"
+    rows = [{"id": name, "verdict": "new_group", "target": name, "reason": "review"} for name in names]
+    rows[-2].pop("reason")
+    chain["decisions"] = [{"artifact": {"unit": "D"}, "input": {"candidates": candidates},
+                           "report": {"decisions": [rows[0], rows[1], rows[1], *rows[3:]]}}]
+    chain["taxonomy_input"] = {"groups": [{"key": key, "target": key, "unit": "D"} for key in names]}
+    chain["taxonomy"] = {"mapping": [{"key": key, "target": key} for key in names],
+                         "definitions": [{"target": key} for key in names if key != "unknown"]}
+    output = retro.composition_output(chain)
+    results = {row["source_finding_ids"][0]: row for row in output["secondary_patterns"]}
+    self.assertEqual(set(results), set(names))
+    self.assertEqual([key for key, row in results.items() if not row.get("unconfirmed")], ["ok"])
+
+
   def test_composition_taxonomy_mapping_joins_by_key_and_rejects_duplicate_or_missing_keys(self):
     fixture = RetroCLI()
     fixture.setUp()
@@ -6702,10 +7317,12 @@ class EventEvidenceCLI(unittest.TestCase):
     chain["transfer"] = {"tracking_observations": [], "tracking_dispositions": []}
     output = retro.composition_output(chain)
     self.assertEqual(output["secondary_patterns"][0]["observation"], "one")
-    with self.assertRaises(retro.Invalid):
-      retro.taxonomy_mapping_by_key(chain["taxonomy_input"]["groups"], [{"key": "G001", "target": "N1"}, {"key": "G001", "target": "N2"}])
-    with self.assertRaises(retro.Invalid):
-      retro.taxonomy_mapping_by_key(chain["taxonomy_input"]["groups"], [{"key": "G001", "target": "N1"}])
+    for mapping in ([{"key": "G001", "target": "N1"}, {"key": "G001", "target": "N2"}],
+                    [{"key": "G002", "target": "N1"}]):
+      chain["taxonomy"]["mapping"] = mapping
+      pending, = retro.composition_output(chain)["secondary_patterns"]
+      self.assertIn("decision target", str(pending["unconfirmed"]))
+      self.assertEqual(pending["source_finding_ids"], ["source-1"])
 
   def test_strip_read_prefix_preserves_tab_indentation_for_verify_part_edit_replay(self):
     spec = importlib.util.spec_from_file_location("session_retro_strip_test", SCRIPT)

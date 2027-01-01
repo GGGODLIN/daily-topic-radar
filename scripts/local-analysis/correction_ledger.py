@@ -103,7 +103,8 @@ def read_batch(retro, path):
     raise ValueError("reading unit list differs from plan")
   candidates = []
   for unit in receipt["units"]:
-    if unit["pass"] is not True:
+    # A usable report with unread lines proves nothing about what the reader missed.
+    if unit["pass"] is not True or unit.get("read_gaps"):
       continue
     if unit.get("reading_item"):
       retro.reading_proof(unit)
@@ -114,6 +115,8 @@ def read_batch(retro, path):
     source = Path(sessions[session]["source"])
     events = canonical[session]
     for finding in report["findings"]:
+      if finding.get("unconfirmed"):
+        continue
       points = [p for p in finding["evidence"] if p["session"] == session]
       requirements = [p for p in points if p.get("role") == "requirement"]
       actions = []
@@ -146,7 +149,7 @@ def read_batch(retro, path):
 
 def intervals(plan, receipt):
   coverage = plan.get("coverage", {})
-  if (receipt["pass"] is not True or any(unit["pass"] is not True for unit in receipt["units"])
+  if (receipt["pass"] is not True or any(unit["pass"] is not True or unit.get("read_gaps") for unit in receipt["units"])
       or plan["scope"] != "all" or not plan.get("preview_id") or not coverage.get("scope")
       or coverage.get("source_gaps") or plan.get("unknown") or any(row.get("limitations") for row in plan["sessions"])):
     return []

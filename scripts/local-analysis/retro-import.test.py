@@ -364,14 +364,15 @@ class ImportCLI(unittest.TestCase):
     self.cli("--run", ok, "--out", self.root / "validated-only.json")
     self.assertTrue((self.root / "validated-only.json").exists())
 
-  def test_destinations_that_are_not_a_list_are_refused(self):
+  def test_destinations_that_are_not_a_list_leave_tracking_out_and_say_so(self):
     cross = self.tracked_cross()
     cross["tracking_dispositions"] = {"observation_key": "x"}
     run = self.run_dir("bad-destinations", cross, "plan.json", reviews=False)
     out = self.root / "bad-destinations.json"
-    error = self.cli("--run", run, "--out", out, code=2)
-    self.assertIn("tracking_dispositions", error["error"])
-    self.assertFalse(out.exists())
+    self.cli("--run", run, "--out", out)
+    packet = json.loads(out.read_text(encoding="utf-8"))
+    self.assertEqual((packet["observation_proposals"], packet["tracking_dispositions"]), ([], []))
+    self.assertIn("tracking_dispositions is not a list; 2 tracking observations left out", json.dumps(packet))
 
   def seeded_store(self):
     """A store with one approved issue and one change effective at 2026-10-20T01:00:00Z, built through the CLI."""

@@ -31,7 +31,7 @@ def verified_events(retro, reports_root, start, end, *, report_args=None, versio
                 raise ValueError('reading units differ from plan')
             spans = {}
             for unit in receipt['units']:
-                if unit['pass'] is not True:
+                if unit['pass'] is not True or unit.get('read_gaps'):
                     continue
                 if unit.get('reading_item'):
                     retro.reading_proof(unit)

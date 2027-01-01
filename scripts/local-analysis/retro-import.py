@@ -93,6 +93,7 @@ def pattern_records(cross, *, validated=False):
     unhandled = cross.keys() - {
       "session", "unit", "status", "source_document", "coverage", "patterns", "findings", "incidents",
       "low_harm_deferred", "dispositions", "tracking_observations", "tracking_dispositions", "rejected", "limitations",
+      "unconfirmed", "tracking_conflicts", "overflow",
     }
     if cross.get("findings", []) != []:
       unhandled.add("findings")
@@ -111,10 +112,11 @@ def pattern_records(cross, *, validated=False):
     pattern_id = string_field(record, "id")
     require(pattern_id not in seen, "duplicate pattern id: " + pattern_id)
     seen.add(pattern_id)
-  return records
+  return ([(role, record) for role, record in records if not record.get("unconfirmed")],
+          [record["id"] for _, record in records if record.get("unconfirmed")])
 
 
-def readable_title(record):
+def readable_title(record, limitations):
   title = record.get("title")
   if isinstance(title, str) and title.strip():
     return title.strip()
@@ -134,7 +136,9 @@ def readable_title(record):
   )
   if texts:
     return "；".join(texts)[:TITLE_LIMIT]
-  reject("pattern has no readable title: " + str(record.get("id")))
+  if limitations is not None:
+    limitations.append("pattern has no readable title, using its id: " + record["id"])
+  return record["id"]
 
 
 def issue_binding(pattern_id, record, issue_map, store_issues=None, limitations=None):
@@ -163,7 +167,7 @@ def issue_binding(pattern_id, record, issue_map, store_issues=None, limitations=
       title = store_issues[issue_id]["title"]
       related_to = store_issues[issue_id]["related_to"]
     else:
-      title = readable_title(record)
+      title = readable_title(record, limitations)
   elif isinstance(mapped, dict):
     require(
       isinstance(mapped.get("id"), str) and mapped["id"].strip(),
@@ -190,7 +194,7 @@ def issue_binding(pattern_id, record, issue_map, store_issues=None, limitations=
         related_to = mapped["related_to"]
   elif mapped is None:
     issue_id = None
-    title = readable_title(record)
+    title = readable_title(record, limitations)
   else:
     reject("issue-map value must be an id or {id, title}: " + pattern_id)
   require(isinstance(title, str) and title.strip(), "issue title must be a string: " + pattern_id)
@@ -264,6 +268,11 @@ def review_anchors(lines, rows_key):
   return anchors
 
 
+def usable_review(row):
+  return (isinstance(row, dict) and isinstance(row.get("pattern_id"), str) and not row.get("unconfirmed")
+          and row.get("verdict") in ("CONFIRMED", "REFUTED", "UNCERTAIN"))
+
+
 def matching_reviews(review, pattern_id):
   matches = []
   if review.get("pattern_id") == pattern_id:
@@ -275,7 +284,7 @@ def matching_reviews(review, pattern_id):
       for index, finding in enumerate(findings)
       if isinstance(finding, dict) and finding.get("pattern_id") == pattern_id
     )
-  return matches
+  return [(index, row) for index, row in matches if usable_review(row)]
 
 
 def review_hits(files, pattern_id):
@@ -307,17 +316,19 @@ def dispositions(cross):
   counts = {"kept": 0, "merged": 0, "rejected": 0}
   seen = {}
   for row in rows:
-    require(isinstance(row, dict), "disposition must be an object")
+    if not isinstance(row, dict) or row.get("unconfirmed"):
+      continue
     item_id = string_field(row, "id" if "id" in row else "source_record_id")
     verdict = string_field(row, "verdict" if "verdict" in row else "disposition")
-    require(item_id not in seen, "duplicate disposition id: " + item_id)
+    if item_id in seen:
+      continue
     require(verdict in counts, "unknown disposition verdict: " + verdict)
     seen[item_id] = verdict
     counts[verdict] += 1
   referenced = set()
   for key in ("patterns", "secondary_patterns", "secondary_findings", "low_harm_deferred"):
     for record in cross.get(key) or []:
-      if isinstance(record, dict):
+      if isinstance(record, dict) and not record.get("unconfirmed"):
         for item_id in record.get("source_record_ids", record.get("source_finding_ids")) or []:
           require(isinstance(item_id, str), "source record id must be a string")
           referenced.add(item_id)
@@ -399,7 +410,6 @@ def retained_material(run, plan_path, cross_path):
   complete = retro.retained_completion(plan, root)
   rule_reviews = []
   if complete:
-    require({"verify-source", "verify-current"} <= reviews.keys(), "completed run lacks both retained critic reports")
     reading = retro.prior_validation(plan, root, "reading", retained=True)
     retro.prior_validation(plan, root, "session-merge", retained=True)
     units = {u["unit"]: u for u in reading["units"]}
@@ -409,8 +419,10 @@ def retained_material(run, plan_path, cross_path):
         continue
       for shard in session["shards"]:
         unit = units[shard["id"]]
+        if not unit["pass"] or unit.get("read_gaps"):
+          continue
         review = unit.get("rule_review", {})
-        require(unit["pass"] is True and all(review.get(k) == v for k, v in basis.items() if k != "reason"),
+        require(all(review.get(k) == v for k, v in basis.items() if k != "reason"),
                 "reading rule review does not match the session")
         rule_reviews.append({"session": session["session"], "unit": unit["unit"], **review})
   return list(reviews.values()), "complete" if complete else "partial", str(plan_path), rule_reviews
@@ -428,6 +440,21 @@ def run_identity(run, plan, plan_path):
     reject("cutoff is not ISO: " + cutoff)
   require(parsed.tzinfo is not None, "cutoff requires timezone: " + cutoff)
   return run_id, cutoff, plan_path
+
+
+def reviewed_tracking(cross, limitations):
+  if not isinstance(cross.get("tracking_dispositions") or [], list):
+    # Without readable destinations no observation can be accounted for, so none is imported and the packet says so.
+    limitations.append(f"tracking_dispositions is not a list; {len(cross.get('tracking_observations') or [])} tracking observations left out")
+    return [], []
+  pending = {d.get("observation_key") for d in cross.get("tracking_dispositions") or []
+             if isinstance(d, dict) and d.get("unconfirmed") and isinstance(d.get("observation_key"), str)}
+  observations = [row for row in cross.get("tracking_observations", []) if not row.get("unconfirmed")
+                  and not any(e.get("observation_key") in pending for e in row.get("events", []))]
+  keys = {event.get("observation_key") for row in observations for event in row.get("events", [])}
+  destinations = [row for row in cross.get("tracking_dispositions") or [] if isinstance(row, dict)
+                  and not row.get("unconfirmed") and (row.get("disposition") == "rejected" or row.get("observation_key") in keys)]
+  return observations, destinations
 
 
 def build_packet(run, issue_map, store_issues=None):
@@ -452,7 +479,10 @@ def build_packet(run, issue_map, store_issues=None):
   reviews_available, limitations = review_files(run, retained_paths)
   if not managed:
     limitations.append("legacy review provenance is unknown; archived quotes are candidates only")
-  for role, record in pattern_records(cross, validated=managed):
+  records, held_back = pattern_records(cross, validated=managed)
+  if held_back:
+    limitations.append("unconfirmed items left out: " + ", ".join(held_back))
+  for role, record in records:
     pattern_id = record["id"]
     line, quote = locate_id(lines, pattern_id)
     mapped_id, title, related_to = issue_binding(
@@ -504,11 +534,8 @@ def build_packet(run, issue_map, store_issues=None):
     "events": 0,
     "limitations": limitations,
   }
-  tracking = cross.get("tracking_observations", [])
-  require(isinstance(tracking, list), "tracking_observations must be a list")
   # 去向跟觀察一起進 packet，ingest 才能核對每個去向都有落點；舊 cross 沒有這欄就是空表。
-  destinations = cross.get("tracking_dispositions", [])
-  require(isinstance(destinations, list), "tracking_dispositions must be a list")
+  tracking, destinations = reviewed_tracking(cross, limitations)
   if isinstance(cross.get("dispositions"), list):
     report["dispositions"] = dispositions(cross)
   elif "retained_original_finding_ids" in (cross.get("coverage") or {}):
@@ -535,7 +562,7 @@ def build_packet(run, issue_map, store_issues=None):
     "issues": issues,
     "discoveries": discoveries,
     "events": [],
-    "event_proposals": event_proposals(reviews_available, run_id),
+    "event_proposals": event_proposals(reviews_available, run_id, cross),
     "run_metadata": {
       "plan": os.path.realpath(plan_path),
       "cross_status": cross.get("status"),
@@ -556,7 +583,16 @@ def build_packet(run, issue_map, store_issues=None):
   return packet
 
 
-def event_proposals(reviews, run_id):
+def event_proposals(reviews, run_id, cross):
+  # A review remains visible on a pending discovery. Only a pair of usable verdicts supports event proposals.
+  seats = {}
+  for _, path, _, report in reviews:
+    seat = Path(path).stem
+    for row in report.get(review_rows_key(report), []):
+      if usable_review(row):
+        seats.setdefault(row.get("pattern_id"), set()).add(seat)
+  eligible = {row["id"] for row in cross["patterns"] if not row.get("unconfirmed")
+              and {"verify-source", "verify-current"} <= seats.get(row["id"], set())}
   proposals = []
   for relative, path, lines, review in reviews:
     if relative.endswith("-addendum.json"):
@@ -567,7 +603,7 @@ def event_proposals(reviews, run_id):
     anchors = review_anchors(lines, rows_key)
     for index, finding in enumerate(findings):
       require(isinstance(finding, dict), "critic finding must be an object")
-      if finding.get("verdict") != "CONFIRMED":
+      if not usable_review(finding) or finding["verdict"] != "CONFIRMED" or finding["pattern_id"] not in eligible:
         continue
       pattern_id = finding.get("pattern_id")
       require(isinstance(pattern_id, str) and pattern_id, "confirmed finding needs pattern_id")
@@ -604,7 +640,7 @@ def validate_retained_packet(packet):
   complete = identity["status"] == "complete"
   require(not complete or status == "complete", "packet completion is not verified")
   cross = load_json(source, "validated cross")
-  records = pattern_records(cross, validated=True)
+  records, _ = pattern_records(cross, validated=True)
   require(len(records) == len(packet["discoveries"]), "packet discoveries differ from the verified cross report")
   reviews, _ = review_files(run, paths)
   for (role, record), discovery in zip(records, packet["discoveries"], strict=True):
@@ -617,12 +653,12 @@ def validate_retained_packet(packet):
     if complete:
       require(discovery["review_sources"] == points and archived.get("reviews") == copies,
               "completed packet omits verified critic results")
-  observations = cross.get("tracking_observations", [])
+  observations, destinations = reviewed_tracking(cross, [])
   require(packet.get("observation_proposals") == observations == metadata.get("tracking_observations")
-          and packet.get("tracking_dispositions") == cross.get("tracking_dispositions", [])
+          and packet.get("tracking_dispositions") == destinations
           and all(metadata.get("raw_" + name) == cross.get(name) for name in ("dispositions", "rejected", "coverage")),
           "packet observations or dispositions differ from the verified cross report")
-  proposals = event_proposals(reviews, run_id)
+  proposals = event_proposals(reviews, run_id, cross)
   supplied = packet.get("event_proposals", [])
   require(not packet["events"] and (supplied == proposals if complete else all(item in proposals for item in supplied)),
           "packet event proposals differ from verified evidence")

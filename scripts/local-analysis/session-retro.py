@@ -496,24 +496,6 @@ def progress_entries(record, copied, uncopied):
             yield (session, *key), None
 
 
-def split_inline_coverage(path):
-  """Move a receipt's inline coverage events into coverage-events.json beside it; a split receipt stays as it is."""
-  path = Path(path)
-  data = load(path)
-  proof = data.get("coverage") if isinstance(data, dict) else None
-  if not isinstance(proof, dict) or "events_path" in proof:
-    return False
-  require(isinstance(proof.get("events"), list) and isinstance(proof.get("preexisting"), list), "no inline coverage events")
-  save(path.parent / COVERAGE_EVENTS, {"events": proof["events"], "preexisting": proof["preexisting"]})
-  header = {key: value for key, value in proof.items() if key not in ("events", "preexisting")}
-  data["coverage"] = {**header, "events_path": COVERAGE_EVENTS, "event_count": len(proof["events"]),
-                      "preexisting_count": len(proof["preexisting"])}
-  pending = path.with_name(".completion-pending.json")
-  save(pending, data)
-  os.replace(pending, path)
-  return True
-
-
 def coverage_history(root):
   history = {}
   for path in sorted(Path(root).expanduser().glob("*/completion.json")):
@@ -560,6 +542,7 @@ def coverage_ranges(history, cutoff):
           "reused_ranges": [[iso(start), iso(stop)] for start, stop in reused]}
 
 
+@functools.cache
 def sanitizer():
   spec = importlib.util.spec_from_file_location("retro_readonly_audit", Path(__file__).with_name("session-audit.py"))
   module = importlib.util.module_from_spec(spec)
@@ -1032,6 +1015,8 @@ def inventory_record(encoded, cutoff):
 
 
 TOUCHED_SOURCE = "source-changed-during-freeze"
+LINE_GAPS = {"activity-without-timestamp", "invalid-record-or-timestamp", "invalid-utf8"}
+SKIPPABLE_GAPS = LINE_GAPS | {"unsupported-visible-block", "human-origin-unconfirmed"}
 
 
 def frozen_lines(source, extent, limits):
@@ -1830,7 +1815,7 @@ def subagent_history(reports, cutoff):
           continue
         reading = prior_validation(plan, run, "reading", must_pass=False)
         evidence = load(run / "private/subagent-evidence.json")
-        checked = {unit["unit"] for unit in reading["units"] if unit["pass"]}
+        checked = fully_read_units(reading)
         for session in plan["sessions"]:
           if plan.get("supplement") and session["session"] not in plan["supplement"]["requested"]:
             continue
@@ -1881,7 +1866,7 @@ def child_estimate(events):
   return {"reader_units": len(groups), "pages": sum(map(len, groups)), "body_chars": len(text)}
 
 
-def select_subagents(data, private, scope, start, cutoff, tracking, policy, audit, *, skipped_parents=frozenset()):
+def select_subagents(data, private, scope, start, cutoff, tracking, policy, audit, *, skipped_parents=frozenset(), retry=()):
   if not data.get("subagents"):
     return [], {}, []
   path = private / "subagents.json"
@@ -1899,7 +1884,7 @@ def select_subagents(data, private, scope, start, cutoff, tracking, policy, audi
       continue
     # Ambiguous identity does not hide when a log was written; only unreadable lines leave its timing open.
     timing_open = any(limit["reason"] != "subagent-identity-ambiguous" for limit in child["limitations"])
-    if not (timing_open or any(moment(t) >= start for t in child["activity"])):
+    if not (child["session"] in retry or timing_open or any(moment(t) >= start for t in child["activity"])):
       continue
     require(not child.get("snapshot") or Path(child["snapshot"]).resolve().parent == private, "child snapshot outside private inventory")
     if parent["classification"] == "unknown":
@@ -1919,9 +1904,10 @@ def select_subagents(data, private, scope, start, cutoff, tracking, policy, audi
       summary.update(classification="pending", reasons=[reason], estimate=None)
       continue
     child.update({"intent": intents.get(child["workflow"]), "project": parents[child["parent_source"]]["project"]})
-    events, omissions = child_events(child, cutoff, start, audit)
+    retrying = child["session"] in retry
+    events, omissions = child_events(child, cutoff, retry[child["session"]] if retrying else start, audit)
     summary["estimate"] = child_estimate(events)
-    required = list(child["flags"])
+    required = list(child["flags"]) or (["unread"] if retrying else [])
     gaps = child["gaps"].copy()
     if child["limitations"] or omissions["unsupported_blocks"] or not events:
       gaps.append("subagent-material-incomplete")
@@ -1962,17 +1948,10 @@ def subagent_gaps(plan):
           for item in plan.get("subagents", []) if item["classification"] == "pending" or item.get("material_gap")]
 
 
-# Pending subagents whose impact cannot be settled locally are listed as limits and do not block a complete
-# cutoff: real tool results carry no impact fields, so blocking on them left every batch partial. Gaps in
-# must-read subagents still block.
+# Keep the original wording for plans whose approval is already recorded.
 def blocking_subagent_gaps(plan):
   mandatory = {item["session"] for item in plan.get("subagents", []) if item["classification"] == "mandatory"}
   return [gap for gap in subagent_gaps(plan) if gap["session"] in mandatory]
-
-
-def blocking_status_gaps(status):
-  mandatory = {item["session"] for item in status["subagents"] if item["classification"] == "mandatory"}
-  return [gap for gap in status["subagent_gaps"] if gap["session"] in mandatory]
 
 
 def subagent_preview(plan):
@@ -2271,8 +2250,16 @@ def prepare(args):
     coverage["omissions"] = dict(unread)
   selection = separate_recordings(selection, {row["session"] for row in data["sessions"]})
   policy = subagent_policy(args.subagent_policy)
-  child_rows, child_evidence, child_selection = select_subagents(data, private, scope_key, start, cutoff, full_tracking, policy, audit,
-                                                                   skipped_parents=gone)
+  retry = {}
+  if args.window == "last-success":
+    for prior in sorted(history, key=lambda row: row["captured_at"]):
+      for name, since in prior.get("child_progress", {}).items():
+        if since:
+          retry[name] = moment(since)
+        else:
+          retry.pop(name, None)
+  child_rows, child_evidence, child_selection = select_subagents(
+    data, private, scope_key, start, cutoff, full_tracking, policy, audit, skipped_parents=gone, retry=retry)
   out = new_dir(args.out)
   sessions = []
   canonical = {}
@@ -2351,6 +2338,8 @@ def prepare(args):
       reason = "forwarded-excluded-by-user"
     if reason is not None and possible_activity(row, start):
       plan["preview_exclusions"].append({"session": row["session"], "reason": reason})
+  if retry:
+    plan["retry_children"] = {key: iso(stamp) for key, stamp in retry.items()}
   if batch_samples:
     plan["batch_samples"] = batch_samples
     plan["excluded"] = [row for row in plan["excluded"] if row["source"] not in gone]
@@ -2735,12 +2724,15 @@ def late_subagent_gaps(plan, run, reading):
   return sorted(candidates.values(), key=lambda item: item["session"])
 
 
+def fully_read_units(reading):
+  return {unit["unit"] for unit in reading["units"] if unit["pass"] and not unit.get("read_gaps")}
+
+
 def reading_subagent_status(plan, run, reading):
-  checked = {unit["unit"] for unit in reading["units"] if unit["pass"]}
+  checked = fully_read_units(reading)
   material = {session["session"]: session["shards"] for session in plan["sessions"]}
   late = late_subagent_gaps(plan, run, reading)
-  gaps = subagent_gaps(plan) + [{key: item[key] for key in ("session", "agent_id", "parent_session", "reasons", "estimate")}
-                              for item in late if item["session"] not in {gap["session"] for gap in subagent_gaps(plan)}]
+  gaps = {gap["session"]: gap for gap in subagent_gaps(plan)}
   summaries = {item["session"]: item for item in late}
   output = []
   for item in plan.get("subagents", []):
@@ -2748,12 +2740,12 @@ def reading_subagent_status(plan, run, reading):
     state = "validated" if shards and all(unit["id"] in checked for unit in shards) else "pending" if shards else "unread"
     view = summaries.get(item["session"], item)
     output.append({**view, "reading": state})
-    if item["classification"] == "mandatory" and state != "validated" and not any(gap["session"] == item["session"] for gap in gaps):
-      gaps.append({key: item[key] for key in ("session", "agent_id", "parent_session", "reasons", "estimate")})
-  audit = sanitizer()
-  blocking = blocking_status_gaps({"subagents": output, "subagent_gaps": gaps})
-  return audit.redact_obj({"subagents": output, "subagent_gaps": blocking,
-                           "subagent_limitations": [gap for gap in gaps if gap not in blocking]})
+    if view != item or (view["classification"] == "mandatory" and state != "validated"):
+      gaps[item["session"]] = {key: view[key] for key in ("session", "agent_id", "parent_session", "reasons", "estimate")}
+  # Real tool results often lack impact fields. Keep those as limitations, separate from missing required reads.
+  mandatory = {item["session"] for item in output if item["classification"] == "mandatory"}
+  return sanitizer().redact_obj({"subagents": output, "subagent_gaps": [g for k, g in gaps.items() if k in mandatory],
+                                 "subagent_limitations": [g for k, g in gaps.items() if k not in mandatory]})
 
 
 def supplement_run(args):
@@ -2810,7 +2802,7 @@ def preview_run(args):
     try:
       reading = prior_validation(plan, run, "reading", must_pass=False)
       validated = [unit["unit"] for unit in reading["units"] if unit["pass"]]
-      status = "passed" if reading["pass"] else "partial-or-failed"
+      status = "passed" if reading["pass"] and not reading.get("open_items") else "partial-or-failed"
       if plan.get("subagents"):
         current = reading.get("subagent_status") or reading_subagent_status(plan, run, reading)
     except (OSError, ValueError, KeyError, TypeError):
@@ -2840,10 +2832,22 @@ def validated_path(run, unit):
   return run / "validated" / (unit + ".json")
 
 
+def source_issues(plan, run, stage):
+  # A changed report can keep its ids but lose its evidence. Old aggregates must not certify those ids.
+  pending = []
+  for previous in STAGES[:STAGES.index(stage)]:
+    if previous == "reading":
+      receipt = reading_receipt(plan, run)
+    else:
+      receipt = load(run / "validation-session-merge.json")
+    pending.extend([item["unit"], item.get("record_id")] for item in receipt.get("open_items", []))
+  return pending
+
+
 def verification_targets(run):
   return {entry["id"]: {
     "sources": sorted({event["event_key"] for event in entry.get("action_events", [])}) or
-               sorted(set(_entry_refs(entry, "source_record_ids") or [])),
+               sorted({key for key in (_entry_refs(entry, "source_record_ids") or []) if isinstance(key, str)}),
     "matched_issue_id": entry.get("matched_issue_id"),
     "current_check_paths": sorted(set(entry.get("current_check_paths") or [])),
   } for entry in load(validated_path(run, "cross-session"))["patterns"]}
@@ -2855,101 +2859,36 @@ def independent_critics(source, current_writer):
           "independent verify-source and verify-current writers are required")
 
 
-def verify_part_reuse(plan, run, context, unit):
-  require(unit.get("pass") is True, "verify-current part failed: " + unit.get("unit", "unknown"))
-  part = next((part for part in context["parts"] if part["unit"] == unit.get("unit")), None)
-  require(part is not None, "verify-current parts unit changed")
-  require(load(unit["validated_path"]) == unit["report"], "validated critic part changed: " + part["unit"])
-  require(load(unit["actual_report_path"]) == unit["original_report"], "original critic part changed: " + part["unit"])
-  transcript_dirs = list(dict.fromkeys([str(path) for path in part["transcript_dirs"]] + (unit.get("transcript_dirs") or [])))
-  if not transcript_dirs and unit.get("agent"):
-    transcript_dirs = [str(Path(unit["agent"]).resolve().parent)]
-  require(transcript_dirs, "successful critic part has no transcript directories")
-  agents = transcript_agents(transcript_dirs)
-  item = {"session": "cross-session", "unit": part["unit"], "report_path": str(part["report_path"]),
-          "input_reports": [str(validated_path(run, "cross-session"))]}
-
-  item.update({key: part[key] for key in ("slice_path", "index_path", "pattern_ids") if key in part})
-  agent, target, report = report_writer(agents, item)
-  require(target == part["report_path"] and report == unit["original_report"], "critic part writer changed: " + part["unit"])
-  canonical = canonical_for_plan(load(run / "canonical.json"), plan)
-  check_report(report, item, "verify", canonical)
-  require(not critic_read_errors(agent, item, report, canonical, plan, reuse=True), "critic part reads changed: " + part["unit"])
-  require({row.get("pattern_id") for row in report.get("verdicts", report.get("findings", []))} == set(part["pattern_ids"]),
-          "critic part assignment changed: " + part["unit"])
+def checked_report(run, unit):
+  retained_report(run, unit)
+  if unit["actual_report_path"] != unit["validated_path"]:
+    require(original_report(unit["actual_report_path"]) == unit["original_report"], "original report changed: " + unit["unit"])
 
 
-def verify_parts_reuse_candidates(plan, run, context, result):
-  units = {unit["unit"]: unit for unit in result.get("units", [])}
-  require(set(units) == {part["unit"] for part in context["parts"]}, "verify-current parts units changed")
-  reused = []
-  failures = []
-  for unit in units.values():
-    if not unit.get("pass"):
-      failures.append({"unit": unit["unit"], "errors": unit.get("errors", [])})
-      continue
-    try:
-      verify_part_reuse(plan, run, context, unit)
-      reused.append(unit["unit"])
-    except (OSError, ValueError, KeyError, TypeError) as error:
-      failures.append({"unit": unit["unit"], "errors": [str(error)]})
-  return reused, failures
-
-
-def verify_source_parts_reuse(plan, run, context):
-  path = run / "validation-verify-source-parts.json"
+def reusable_parts(plan, run, context, stage):
+  path = run / f"validation-{stage}-parts.json"
+  reused, failures = [], []
   if not path.exists():
-    return [], []
-  try:
-    prior = load(path)
-    require(prior.get("run_id") == plan["run_id"] and prior.get("stage") == "verify-source-parts"
-            and prior.get("binding") == binding(plan, run)
-            and Path(prior.get("critic_parts_manifest", "")).expanduser().resolve() == context["path"],
-            "source parts validation identity changed")
-  except (OSError, ValueError, KeyError, TypeError):
-    return [], []
-  reused = []
-  failures = []
-  for unit in prior.get("units", []):
-    if not unit.get("pass"):
-      failures.append({"unit": unit["unit"], "errors": unit.get("errors", [])})
-      continue
-    try:
-      require(load(unit["validated_path"]) == unit["report"] and load(unit["actual_report_path"]) == unit["original_report"],
-              "validated source part changed: " + unit["unit"])
-      reused.append(unit["unit"])
-    except (OSError, ValueError, KeyError, TypeError) as error:
-      failures.append({"unit": unit["unit"], "errors": [str(error)]})
-  return reused, failures
-
-
-def prior_verify_parts(plan, run, must_pass=True):
-  path = run / "validation-verify-current-parts.json"
+    return reused, failures
   result = load(path)
-  require(result.get("schema_version") == 1 and result.get("run_id") == plan["run_id"]
-          and result.get("stage") == "verify-current-parts",
-          "verify-current parts validation is missing or invalid")
-  if must_pass:
-    require(result.get("pass") is True, "verify-current parts validation is missing or failed")
-  if (run / "composition-validation.json").exists():
-    prior_composition(plan, run)
-  else:
-    prior_validation(plan, run, "cross")
-  manifest_value = result.get("critic_parts_manifest", result.get("composition_manifest"))
-  context = verify_parts_context(manifest_value, run, require_outputs=False,
-                                 require_slices=not (run / "composition-validation.json").exists())
-  require(context["manifest"] == result.get("manifest"), "critic parts manifest changed since validation")
-  units = {unit["unit"]: unit for unit in result.get("units", [])}
-  require(set(units) == {part["unit"] for part in context["parts"]}, "verify-current parts units changed")
-  for part in context["parts"]:
-    unit = units[part["unit"]]
-    if not unit.get("pass"):
-      require(not must_pass, "verify-current part failed: " + part["unit"])
-      continue
-    verify_part_reuse(plan, run, context, unit)
-  if must_pass:
-    require(load(result["validated_path"]) == result["report"], "composed verify-current report changed")
-  return result
+  if result.get("binding") != binding(plan, run) or result.get("critic_parts_manifest") != str(context["path"]):
+    return reused, failures
+  assigned = {part["unit"].replace("verify-current", stage): set(part["pattern_ids"]) for part in context["parts"]}
+  for unit in result["units"]:
+    name = unit["unit"]
+    errors = unit["errors"]
+    if unit["pass"] and not errors:
+      try:
+        checked_report(run, unit)
+        report = unit["report"]
+        ids = {row["pattern_id"] for row in report.get("verdicts", report.get("findings", []))}
+        require(ids == assigned[name], "critic part assignment changed: " + name)
+        reused.append(name)
+        continue
+      except (OSError, ValueError, KeyError, TypeError) as error:
+        errors = [str(error)]
+    failures.append({"unit": name, "errors": errors})
+  return reused, failures
 
 
 def prior_validation(plan, run, stage, must_pass=True, check_parts=True, *, retained=False):
@@ -2969,19 +2908,20 @@ def prior_validation(plan, run, stage, must_pass=True, check_parts=True, *, reta
     result = initial["supplement"]
   require(result.get("run_id") == plan["run_id"] and result.get("stage") == stage, "validation identity mismatch")
   require(result.get("binding") == binding(plan, run), "source, plan, or models changed since validation")
-  if stage == "reading" and "reference_texts" in result and not retained:
-    require(result["reference_texts"] == reading_reference_texts(plan), "reading references changed since validation")
+  if (stage == "reading" and "reference_texts" in result and not retained
+      and result["reference_texts"] != reading_reference_texts(plan)):
+    note_older_references(result, {unit["unit"] for unit in result["units"]})
+  if stage == "cross" or (stage == "session-merge" and result["units"]):
+    require(result.get("source_issues", []) == source_issues(plan, run, stage), stage + " source issues changed; validate again")
   if stage == "verify":
     if "verification_targets" in result:
       require(result["verification_targets"] == verification_targets(run), "verify input changed since validation")
-    if retained:
-      retained_cross(plan, run)
-    elif check_parts and (run / "validation-verify-current-parts.json").exists():
-      prior_verify_parts(plan, run, must_pass=must_pass)
-    elif (run / "composition-validation.json").exists():
-      prior_composition(plan, run)
-    else:
-      prior_validation(plan, run, "cross")
+    if check_parts and not retained and (run / "validation-verify-current-parts.json").exists():
+      parts = load(run / "validation-verify-current-parts.json")
+      require(load(parts["critic_parts_manifest"]) == parts["manifest"], "critic parts manifest changed since validation")
+      for part in parts["units"]:
+        if part["pass"]:
+          checked_report(run, part)
   if must_pass:
     require(result.get("pass") is True, "preceding validation failed: " + stage)
   for unit in result.get("units", []):
@@ -2989,10 +2929,14 @@ def prior_validation(plan, run, stage, must_pass=True, check_parts=True, *, reta
       if retained:
         retained_report(run, unit)
       else:
-        require(load(unit["validated_path"]) == unit["report"], "validated report changed: " + unit["unit"])
-        require(load(unit["actual_report_path"]) == unit["original_report"], "original report changed: " + unit["unit"])
-        for proof in unit.get("reading_components", []):
-          reading_proof(proof)
+        try:
+          checked_report(run, unit)
+          for proof in unit.get("reading_components", []):
+            reading_proof(proof)
+        except (ValueError, OSError) as error:
+          if must_pass:
+            raise
+          unit.update({"pass": False, "errors": [str(error)]})
   if inherited:
     result = {**result, "units": inherited + result["units"]}
   return result
@@ -3032,6 +2976,7 @@ def retained_cross(plan, run):
       require(result.get("run_id") == plan["run_id"] and result.get("stage") == "cross"
               and result.get("pass") is True and result.get("binding") == binding(plan, run),
               "composition validation no longer matches its plan")
+      require(result.get("source_issues", []) == source_issues(plan, run, "cross"), "composition source issues changed")
       retained_report(run, {**result, "unit": "cross-session"})
   else:
     receipt = prior_validation(plan, run, "cross", retained=True)
@@ -3044,7 +2989,7 @@ def retained_critics(plan, run):
   if not (run / "validation-verify.json").exists():
     return {}
   receipt = prior_validation(plan, run, "verify", must_pass=False, retained=True)
-  paths = {unit["unit"]: retained_report(run, unit) for unit in receipt["units"] if unit["pass"] is True}
+  paths = {unit["unit"]: Path(unit["validated_path"]) for unit in receipt["units"] if unit["pass"]}
   if "verify-current" not in paths and "verify-source" in paths and (run / "validation-verify-current-parts.json").exists():
     paths.update((unit["unit"], validated_path(run, unit["unit"])) for unit in retained_verify_parts(plan, run) if unit["pass"] is True)
   return paths
@@ -3071,32 +3016,9 @@ def retained_completion(plan, run):
   return True
 
 
-def selected_report(plan, run, session):
-  stage = "session-merge" if len(session["shards"]) > 1 else "reading"
-  unit = session["session"] + "-session" if stage == "session-merge" else session["shards"][0]["id"]
-  result = prior_validation(plan, run, stage)
-  require(any(row["unit"] == unit and row["pass"] for row in result["units"]), "selected report not validated")
-  return str(validated_path(run, unit))
-
-
-def verify_parts_items(plan, run, context):
-  documents = [s["document"] for s in plan["sessions"]]
-  contexts = [s["context_document"] for s in plan["sessions"] if s.get("context_document")]
-  items = []
-  for part in context["parts"]:
-    item = {"session": "cross-session", "unit": part["unit"], "report_path": str(part["report_path"]),
-            "input_reports": [str(validated_path(run, "cross-session"))],
-            "source_documents": documents, "pattern_ids": part["pattern_ids"],
-            **({"context_documents": contexts} if contexts else {})}
-    if "slice_path" in part:
-      item.update({"slice_path": part["slice_path"], "index_path": part["index_path"]})
-    items.append(item)
-  return items
-
-
 # 2026-12-20: merge seats overflowed the 1M context at 1.75M characters and one at 1.49M altered tracked actions;
 # 2026-12-21 small ones did too (s103 stripped the evidence of all 121 tracked actions). session-merge may not
-# change tracking anyway (check_session_tracking), so every merge seat reads findings only and the program
+# change tracking anyway, so every merge seat reads findings only and the program
 # carries the tracking observations.
 # 2026-12-20: 1.41M characters of merge input passed, 1.49M altered tracked actions and 1.75M overflowed after the seat
 # had burned 919K tokens (s33). A seat is not sent more than this; cross then goes through compose-cross instead.
@@ -3122,30 +3044,21 @@ def merge_finding_view(run, unit):
   return str(view)
 
 
-def merge_tracking_sources(plan, run, item):
-  session = next(s for s in plan["sessions"] if s["session"] == item["session"])
-  return [str(validated_path(run, unit["id"])) for unit in session["shards"]]
-
-
-def carry_tracking(report, sources):
-  """The shard observations unchanged except events, which add_event_evidence derives again."""
-  rows = []
-  for path in sources:
-    for observation in load(path).get("tracking_observations") or []:
-      row = copy.deepcopy(observation)
-      row.pop("events", None)
-      rows.append(row)
+def carry_tracking(report, run, item):
+  """The merge seat never receives tracking. Copy the already derived observations verbatim."""
+  rows = [obs for view in item["input_reports"] for obs in
+          load(validated_path(run, Path(view).stem)).get("tracking_observations") or []]
   return {**report, "tracking_observations": rows}
 
 
 def stage_items(plan, run, stage, enforce=True):
-  composition_enabled = (run / "composition-validation.json").exists()
-  if enforce:
-    for previous in STAGES[:STAGES.index(stage)]:
-      if previous == "cross" and stage == "verify" and composition_enabled:
-        prior_composition(plan, run)
-      else:
-        prior_validation(plan, run, previous)
+  passed = {}
+  for previous in STAGES[:STAGES.index(stage)] if enforce else ():
+    if previous == "cross" and (run / "composition-validation.json").exists():
+      prior_composition(plan, run)
+    else:
+      result = prior_validation(plan, run, previous)
+      passed.update((u["unit"], u["validated_path"]) for u in result["units"] if u["pass"])
   documents = [s["document"] for s in plan["sessions"]]
   contexts = {"context_documents": [s["context_document"] for s in plan["sessions"] if s.get("context_document")]}
   contexts = contexts if contexts["context_documents"] else {}
@@ -3164,18 +3077,16 @@ def stage_items(plan, run, stage, enforce=True):
     for s in plan["sessions"]:
       if len(s["shards"]) < 2:
         continue
-      reports = [validated_path(run, u["id"]) for u in s["shards"]]
-      item = {"session": s["session"], "unit": s["session"] + "-session", "packet_path": s["packet"],
-              "report_path": s["report"], "source_document": s["document"], **context(s),
-              "request_index_pages": s["request_index_pages"], "input_reports": [str(path) for path in reports]}
-      if all(path.is_file() for path in reports):
-        item.update(input_reports=[merge_finding_view(run, u["id"]) for u in s["shards"]], tracking_note=MERGE_TRACKING_NOTE)
-      items.append(item)
+      reports = [merge_finding_view(run, u["id"]) for u in s["shards"] if u["id"] in passed]
+      if reports:
+        items.append({"session": s["session"], "unit": s["session"] + "-session", "packet_path": s["packet"],
+                      "report_path": s["report"], "source_document": s["document"], **context(s),
+                      "request_index_pages": s["request_index_pages"], "input_reports": reports, "tracking_note": MERGE_TRACKING_NOTE})
     return items
   if stage == "cross":
+    selected = [s["session"] + "-session" if len(s["shards"]) > 1 else s["shards"][0]["id"] for s in plan["sessions"]]
     return [{"session": "cross-session", "unit": "cross-session", "report_path": str(run / "reports/cross-session.json"),
-             "input_reports": [selected_report(plan, run, s) for s in plan["sessions"]], "source_documents": documents,
-             **contexts}]
+             "input_reports": [passed[key] for key in selected if key in passed], "source_documents": documents, **contexts}]
   cross_file = validated_path(run, "cross-session")
   span = primary_patterns_span(cross_file.read_text(encoding="utf-8")) if cross_file.is_file() else None
   primary_range = {"primary_read_range": {"offset": span[0], "limit": span[1] - span[0] + 1}} if span else {}
@@ -3374,6 +3285,15 @@ def reading_reference_texts(plan):
   return [Path(ref).read_text(encoding="utf-8") for ref in plan["references"]]
 
 
+def note_older_references(result, affected):
+  for unit in result["units"]:
+    if unit["pass"] and unit["unit"] in affected:
+      note = {"unit": unit["unit"], "problem": "本席依舊版說明閱讀，派工後說明檔已變更。",
+              "next_step": "核對新版說明，確認是否需要補讀。"}
+      if note not in result["open_items"]:
+        result["open_items"].append(note)
+
+
 def reading_terms(plan, run, item):
   optional_paths = [item.get("context_document"), str(run / "tracking-context.json")]
   session = next(s for s in plan["sessions"] if s["session"] == item["session"])
@@ -3384,7 +3304,7 @@ def reading_terms(plan, run, item):
 
 
 def reading_proof(checked):
-  require(load(checked["actual_report_path"]) == checked["original_report"] and load(checked["validated_path"]) == checked["report"],
+  require(original_report(checked["actual_report_path"]) == checked["original_report"] and load(checked["validated_path"]) == checked["report"],
           "reading report changed since validation")
   agent_path = Path(checked["agent"])
   # One Retro has hundreds of units in a few directories; parsing every sibling per unit took distill past 25 minutes.
@@ -3416,7 +3336,7 @@ def spans_cover(wanted, slices):
   return not any(any(subtract_spans(low, high, covered.get(tuple(key), []))) for *key, low, high in wanted)
 
 
-def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
+def reading_dispatch(plan, run, path, items, mode, *, validate_only=False, repair=False):
   canonical = reading_canonical(plan, run)
   layout = reading_layout(plan, canonical)
   views = unit_views(plan)
@@ -3449,15 +3369,19 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
     except (OSError, ValueError, KeyError, TypeError):
       stale_sessions.update(entry["item"]["session"] for entry in entries)
       continue
+    completion = other_run / "completion.json"
+    unread = load(completion).get("unread_sessions", []) if completion.exists() else []
     for entry in entries:
       session = entry["item"]["session"]
+      if session in unread and other_path != path:
+        continue
       for number, low, high in entry["spans"]:
         # Offsets count characters of the text as shown; condensed and full pages cannot be compared.
         key = (entry.get("view", "full"), source_span_key(other_events[session][number]))
         occupied.setdefault(key, []).append((low, high, record, entry))
   validation = reading_receipt(plan, run) if (run / "validation-reading.json").exists() else {}
   returned = {unit["unit"]: unit for unit in validation.get("units", [])
-              if unit["pass"] or unit.get("reading_returned") or unit.get("partial_dispatch")}
+              if repair or unit["pass"] or unit.get("reading_returned") or unit.get("partial_dispatch")}
   checked_attempts = validation.get("attempt_by_unit", {})
   # One Workflow takes every remaining unit and its pool keeps plan["concurrency"] seats busy; while that
   # dispatch is unreturned or unchecked, no second one may start. A cancel reply stops it from the main session.
@@ -3480,13 +3404,13 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
     if owner and not validate_only:
       record, entry = owner
       result = returned.get(unit, {})
-      failed = result.get("reading_returned") and not result["pass"]
+      failed = (repair or result.get("reading_returned")) and result.get("errors")
       if mode == "background" and record["mode"] == mode and not failed:
         given.append({**entry, "attempt": record["attempt"], "kind": "background-readback"})
       elif failed and checked_attempts.get(unit) == record["attempt"]:
         if not wave_gap(item):
           given.append({**entry, "attempt": attempt_id, "kind": "confirmed-retry",
-                        "previous_writes": result["reading_writes"]})
+                        "previous_writes": result.get("reading_writes", [])})
       else:
         gaps.append({"unit": unit, "status": "awaiting-readback", "owner": plan["run_id"], "sources": entry["sources"]})
       continue
@@ -3514,7 +3438,7 @@ def reading_dispatch(plan, run, path, items, mode, *, validate_only=False):
       with suppress(OSError, ValueError, KeyError, TypeError, StopIteration):
         donor_receipt = reading_receipt(donor, donor_run)
         donor_unit = next(u.get("partial_dispatch", u) for u in donor_receipt["units"]
-                          if u["unit"] == entry["item"]["unit"] and (u["pass"] or u.get("partial_dispatch"))
+                          if u["unit"] == entry["item"]["unit"] and ((u["pass"] and not u["errors"]) or u.get("partial_dispatch"))
                           and (u.get("partial_dispatch") or not u.get("reading_reused_from")))
         state = "validation-unusable"
         require(record["reference_texts"] == reading_reference_texts(donor) == reading_reference_texts(plan),
@@ -3635,7 +3559,6 @@ def reading_lock(root):
 def stage_args(args):
   plan, run = plan_context(args.plan)
   if args.stage == "reading":
-    verify_reading_confirmation(plan, args.approval_line)
     with reading_lock(reading_root(plan, run)):
       return build_stage_args(args, plan, run)
   return build_stage_args(args, plan, run)
@@ -3673,24 +3596,13 @@ def build_stage_args(args, plan, run):
   parts_reused = []
   parts_failed = []
   if args.stage == "verify" and args.critic_parts:
-    stage_items(plan, run, args.stage)
+    source_item, current_item = stage_items(plan, run, args.stage)
     critic_context = verify_parts_context(args.critic_parts, run, require_outputs=False)
-    parts_validation = run / "validation-verify-current-parts.json"
-    if parts_validation.exists():
-      try:
-        prior_parts = load(parts_validation)
-        manifest_value = prior_parts.get("critic_parts_manifest", prior_parts.get("composition_manifest"))
-        if Path(manifest_value).expanduser().resolve() == critic_context["path"]:
-          require(prior_parts.get("run_id") == plan["run_id"] and prior_parts.get("binding") == binding(plan, run),
-                  "critic parts validation identity changed")
-          parts_reused, parts_failed = verify_parts_reuse_candidates(plan, run, critic_context, prior_parts)
-      except (ValueError, OSError, KeyError, TypeError):
-        parts_reused = []
-    items = verify_parts_items(plan, run, critic_context)
-    source_item = next(item for item in stage_items(plan, run, args.stage) if item["unit"] == "verify-source")
+    parts_reused, parts_failed = reusable_parts(plan, run, critic_context, "verify-current")
+    items = verify_parts_items(current_item, critic_context, run)
     if critic_context["source_split"]:
-      items[0:0] = verify_source_part_items(source_item, critic_context, run)
-      source_reused, source_failed = verify_source_parts_reuse(plan, run, critic_context)
+      items[0:0] = verify_parts_items(source_item, critic_context, run)
+      source_reused, source_failed = reusable_parts(plan, run, critic_context, "verify-source")
       parts_reused.extend(source_reused)
       parts_failed.extend(source_failed)
     else:
@@ -3710,16 +3622,15 @@ def build_stage_args(args, plan, run):
       previous = None
       failures.append({"unit": "validation", "errors": ["previous validation stale or invalid; no units reused"]})
     if previous:
-      reused = [unit["unit"] for unit in previous["units"] if unit["pass"]]
+      reused = [unit["unit"] for unit in previous["units"] if unit["pass"] and not unit["errors"]]
       if critic_context:
         reused = [unit for unit in parts_reused if unit in {item["unit"] for item in items}]
-        reused.extend(unit["unit"] for unit in previous["units"] if unit["unit"] == "verify-source" and unit["pass"])
-        if critic_context["source_split"] and "verify-source" in reused:
-          reused.extend(item["unit"] for item in items if item["unit"].startswith("verify-source-p") and item["unit"] not in reused)
+        if not critic_context["source_split"]:
+          reused.extend(u["unit"] for u in previous["units"] if u["unit"] == "verify-source" and u["pass"] and not u["errors"])
       failures.extend({"unit": unit["unit"], "errors": unit["errors"],
                        **({"quote_failures": unit["quote_failures"]} if unit.get("quote_failures") else {}),
                        **({"cyber_blocked": True} if unit.get("cyber_blocked") else {})}
-                      for unit in previous["units"] if not unit["pass"])
+                      for unit in previous["units"] if unit["errors"])
       failures.extend(parts_failed)
       report_paths = {item["unit"]: Path(item["report_path"]) for item in items if item["unit"] not in reused}
       for failure in failures:
@@ -3774,7 +3685,7 @@ def build_stage_args(args, plan, run):
       failed = {failure["unit"] for failure in failures}
       allowed = failed if allowed is None else allowed & failed
     selected = [item for item in items if allowed is None or item["unit"] in allowed]
-    given, gaps, reuses, attempt_id = reading_dispatch(plan, run, path, selected, "background" if args.background_window else "workflow")
+    given, gaps, reuses, attempt_id = reading_dispatch(plan, run, path, selected, "background" if args.background_window else "workflow", repair=args.reading_repair)
     dispatch = [row for row in given if row["attempt"] == attempt_id]
     payload.update(items=[row["item"] for row in given], reused_units=reused + [unit for unit, reuse in reuses.items() if reuse["full"]])
     if reading_approval_path(plan, run).exists() or args.reading_preview_only:
@@ -3905,7 +3816,8 @@ def transcript_agents(directories, only=None):
   seen = set()
   for directory in directories:
     root = Path(directory).resolve()
-    require(root.is_dir(), "transcript directory missing")
+    if not root.is_dir():
+      continue
     for path in sorted(root.rglob("bg-receipt-*.json")):
       if path.resolve() not in seen:
         seen.add(path.resolve())
@@ -3923,7 +3835,9 @@ def transcript_agents(directories, only=None):
       answered = False
       ended_with = None
       for _, row, error in records(path):
-        require(not error, "malformed agent transcript: " + str(path))
+        if error:
+          uses.clear()
+          break
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         if row.get("type") == "assistant" and message.get("id"):
           messages[message["id"]] = message.get("usage")
@@ -4056,16 +3970,25 @@ def cyber_refusals(agents, item):
           if CYBER_REFUSAL.search(agent.get("ended_with") or "") and str(item["report_path"]) in agent.get("prompt", "")}
 
 
-def reading_line_gaps(agent, item):
+def reading_line_gaps(agent, item, unit=None):
   packet = load(item["packet_path"])
   gaps = []
+  body_read = False
   for kind, entries in (("body", packet["pages"]), ("index", packet["request_index_pages"])):
     for page in entries:
       path = Path(page["path"] if isinstance(page, dict) else page).resolve()
-      required = {n for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1) if line.strip()}
-      missing = required - read_lines(agent, path)
+      lines = path.read_text(encoding="utf-8").split("\n")
+      required = {n for n, line in enumerate(lines, 1) if line.strip()}
+      seen = read_lines(agent, path)
+      if kind == "body":
+        body_read |= any(not (EVENT_HEADER.match(lines[n-1]) or lines[n-1].startswith("END_PAGE ")) for n in seen)
+      missing = required - seen
       if missing:
         gaps.append({"kind": kind, "path": str(path), "missing_lines": sorted(missing)})
+  if unit is not None:
+    unit["read_gaps"] = gaps
+    unit["errors"].extend(f"unread lines: {gap['path']} ({len(gap['missing_lines'])})" for gap in gaps)
+    require(body_read, "reader did not read any assigned body page")
   return gaps
 
 
@@ -4107,6 +4030,11 @@ def escaped_forms(quotes, depth=4):
   return forms
 
 
+def evidence_points(record):
+  evidence = record.get("evidence")
+  return (point for point in evidence if isinstance(point, dict)) if isinstance(evidence, list) else ()
+
+
 def unseen_quotes(agent, report, events, view):
   """A quote found only in a skipped middle must come from the reader's own lookup in the source."""
   by_line = {}
@@ -4115,11 +4043,12 @@ def unseen_quotes(agent, report, events, view):
   looked = [strip_read_prefix(line) or line for op in agent["operations"] if op["name"] in ("Read", "Grep")
             for line in op["text"].split("\n")]
   looked_text = "\n".join(looked)
-  errors = []
   records = report_records(report) + [row for row in report.get("tracking_observations", []) if isinstance(row, dict)]
   for record in records:
-    for evidence in record.get("evidence", []):
-      if not isinstance(evidence, dict) or not isinstance(evidence.get("quote"), str):
+    if record.get("unconfirmed"):
+      continue
+    for evidence in evidence_points(record):
+      if not isinstance(evidence.get("quote"), str):
         continue
       variants = quote_variants(evidence["quote"]) + quote_variants(evidence.get("corrected_from", {}).get("quote", ""))
       variants = [variant for variant in variants if variant.strip()]
@@ -4132,8 +4061,7 @@ def unseen_quotes(agent, report, events, view):
         continue
       if not any(variant in looked_text or any(variant in text for line in looked for text in canonical_strings(line))
                  for variant in variants):
-        errors.append(f"quote beyond the condensed pages lacks the reader's own source lookup (source_line={evidence['source_line']})")
-  return errors
+        flag(record, f"quote beyond the condensed pages lacks the reader's own source lookup (source_line={evidence['source_line']})")
 
 
 def sample_comparison(plan, units):
@@ -4148,10 +4076,10 @@ def sample_comparison(plan, units):
         rows.append({"unit": unit["id"], "sample_of": unit["sample_of"], "status": "pending"})
         continue
       condensed_lines = {e.get("source_line") for record in report_records(paired["report"])
-                         for e in record.get("evidence", []) if isinstance(e, dict)}
+                         for e in evidence_points(record) if type(e.get("source_line")) is int}
       rows.append({"unit": unit["id"], "sample_of": unit["sample_of"], "full_only_findings": [
         finding["id"] for finding in sample["report"].get("findings", [])
-        if not any(isinstance(e, dict) and e.get("source_line") in condensed_lines for e in finding.get("evidence", []))]})
+        if not any(type(e.get("source_line")) is int and e["source_line"] in condensed_lines for e in evidence_points(finding))]})
   return rows
 
 
@@ -4280,7 +4208,23 @@ def edit_problem(state, fields, repair):
 UNCOUNTED_EDIT = "report Edit not counted"
 
 
-def report_writer(agents, item):
+def parse_report(text, fixes=None):
+  try:
+    return json.loads(text)
+  except json.JSONDecodeError:
+    # Consume quoted strings whole. A comma in an example like "x,]" belongs to the quote.
+    cleaned = re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])', lambda m: "" if m[0] == "," else m[0], text)
+    result = json.loads(cleaned)
+    if fixes is not None:
+      fixes.append({"rule": "trailing-comma"})
+    return result
+
+
+def original_report(path, fixes=None):
+  return sanitizer().redact_obj(parse_report(Path(path).read_text(encoding="utf-8"), fixes))
+
+
+def report_writer(agents, item, fixes=None):
   candidates = []
   uncounted = []
   expected_path = Path(item["report_path"]).resolve()
@@ -4300,18 +4244,8 @@ def report_writer(agents, item):
         if target not in paths:
           paths.append(target)
     for target in paths:
-      if not target.is_file():
-        continue
-      try:
-        report = load(target)
-      except (ValueError, OSError):
-        continue
-      expected_session = item.get("session")
-      if not isinstance(report, dict) or report.get("unit") != item["unit"] or (expected_session is not None and report.get("session") != expected_session):
-        continue
       # A receipt typo can point at a real report in this run, never at another run's output.
-      run_root = expected_path.parent.parent
-      if not target.is_relative_to(run_root):
+      if not target.is_relative_to(expected_path.parent.parent) or not target.is_file():
         continue
       writes = [op for op in agent["operations"] if operation_path(op) == target and op["name"] in {"Read", "Write", "Edit"}]
       state = bash_states.get(target)
@@ -4350,15 +4284,19 @@ def report_writer(agents, item):
           state = state.replace(fields["old_string"], fields["new_string"], 1)
         if state is None:
           break
-      if state is not None:
-        try:
-          if json.loads(state) != report:
-            continue
-        except (ValueError, TypeError):
-          continue
-      else:
+      if state is None:
         continue
-      candidates.append((agent, target, report))
+      try:
+        report = parse_report(state)
+        if not isinstance(report, dict) or report.get("unit") != item["unit"]:
+          continue
+        if item.get("session") and report.get("session") != item["session"]:
+          continue
+        changes = []
+        if parse_report(target.read_text(encoding="utf-8"), changes) == report:
+          candidates.append((agent, target, sanitizer().redact_obj(report), changes))
+      except (ValueError, TypeError, OSError):
+        continue
   if not candidates:
     endings = list(dict.fromkeys(agent["ended_with"] for agent in agents if agent.get("ended_with")
                                  and str(item["report_path"]) in agent.get("prompt", "")))
@@ -4367,7 +4305,10 @@ def report_writer(agents, item):
                       for agent, op, problem in uncounted[:2])
             + (f"; the seat ended with: {' | '.join(text[:200] for text in endings[:2])}" if endings else ""))
   # Later transcript arguments are repair attempts; never union another writer's Read evidence.
-  return candidates[-1]
+  agent, target, report, changes = candidates[-1]
+  if fixes is not None:
+    fixes.extend(changes)
+  return agent, target, report
 
 
 def composition_path(run, value, label):
@@ -4403,18 +4344,7 @@ def composition_context(manifest_path):
   return data, run, plan, manifest_path
 
 
-def composition_require_reads(agents, paths, label):
-  for path in paths:
-    path = Path(path).resolve()
-    require(path.is_file(), label + " input missing: " + str(path))
-    required = {number for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1) if line.strip()}
-    covered = set()
-    for agent in agents:
-      covered.update(read_lines(agent, path))
-    require(required <= covered, label + " did not fully read " + str(path))
-
-
-def composition_writer(artifact, run, cache, label, expected_session=None):
+def composition_writer(artifact, run, cache, label, expected_session=None, reads=()):
   unit = artifact.get("unit")
   report_path = composition_path(run, artifact.get("report_path"), label + " report")
   dirs = composition_transcript_dirs(artifact.get("transcript_dirs"), label)
@@ -4422,13 +4352,20 @@ def composition_writer(artifact, run, cache, label, expected_session=None):
   if key not in cache:
     cache[key] = transcript_agents(dirs)
   agents = cache[key]
-  require(agents, label + " has no agent transcript")
   item = {"unit": unit, "report_path": str(report_path)}
   if expected_session is not None:
     item["session"] = expected_session
   agent, target, report = report_writer(agents, item)
   require(target == report_path, label + " report was not written at the manifest path")
-  return {"agent": agent, "target": target, "report": report, "agents": agents, "writer_agent": agent, "dirs": dirs}
+  seen = False
+  for path in reads:
+    required = {n for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1) if line.strip()}
+    covered = read_lines(agent, path)
+    seen |= bool(covered)
+    if required - covered:
+      flag(report, label + " did not fully read " + str(path))
+  require(not reads or seen, label + " did not fully read any assigned material")
+  return {"agent": agent, "target": target, "report": report}
 
 
 def run_issue_index(run, name="issue-index.jsonl"):
@@ -4465,44 +4402,42 @@ def composition_read_views(partition_item, sources, run, label):
 def composition_batch_report(artifact, source_reports, run, plan, canonical, cache, label, reads=None):
   input_packets = [composition_path(run, path, label + " input packet") for path in artifact.get("input_packets", [])]
   source_reports = [Path(path).resolve() for path in source_reports]
-  dirs = composition_transcript_dirs(artifact.get("transcript_dirs"), label)
-  key = tuple(str(path) for path in dirs)
-  if key not in cache:
-    cache[key] = transcript_agents(dirs)
-  result = composition_writer(artifact, run, cache, label, expected_session="cross-session")
+  result = composition_writer(artifact, run, cache, label, "cross-session",
+                              input_packets + (reads or source_reports) + run_issue_index(run))
   base = result["report"]
-  composition_require_reads([result["writer_agent"]], input_packets + (reads or source_reports) + run_issue_index(run), label)
-  require(base.get("unit") == artifact.get("unit"), label + " report identity mismatch")
   supplement = artifact.get("supplement")
   # The combined report is marked complete below; without a supplement that only holds if the seat finished
   # (advisor review 2026-12-21, Codex 6: partial and failed batch reports passed as complete).
-  require(supplement is not None or base.get("status") == "complete", label + " report is not complete: " + str(base.get("status")))
+  require(supplement or base.get("status") == "complete" or base.get("patterns"), label + " report is not complete")
   supplement_result = None
   combined = copy.deepcopy(base)
   if supplement is not None:
     supplement_paths = [composition_path(run, path, label + " supplement input") for path in supplement.get("input_packets", [])]
     supplement_report = composition_path(run, supplement.get("source_report"), label + " supplement source") if supplement.get("source_report") else None
-    supplement_dirs = composition_transcript_dirs(supplement.get("transcript_dirs"), label + " supplement")
-    supplement_key = tuple(str(path) for path in supplement_dirs)
-    if supplement_key not in cache:
-      cache[supplement_key] = transcript_agents(supplement_dirs)
-    supplement_result = composition_writer(supplement, run, cache, label + " supplement", expected_session="cross-session")
-    composition_require_reads([supplement_result["writer_agent"]], supplement_paths + ([supplement_report] if supplement_report else []), label + " supplement")
+    supplement_result = composition_writer(supplement, run, cache, label + " supplement", "cross-session",
+                                           supplement_paths + ([supplement_report] if supplement_report else []))
     extra = supplement_result["report"]
-    require(extra.get("status") == "complete", label + " supplement is not complete")
+    combined["status"] = extra.get("status")
+    for reason in extra.get("unconfirmed", []):
+      flag(combined, reason)
     for key in ("patterns", "secondary_patterns", "low_harm_deferred", "dispositions"):
       combined.setdefault(key, [])
       combined[key].extend(copy.deepcopy(extra.get(key, [])))
     combined["supplement_limitations"] = extra.get("limitations", [])
-  combined["tracking_observations"] = []
-  for path in source_reports:
-    combined["tracking_observations"].extend(copy.deepcopy(load(path).get("tracking_observations", [])))
-  combined["status"] = "complete"
+  combined["tracking_observations"] = [obs for path in source_reports for obs in load(path).get("tracking_observations", [])]
   item = {"session": "cross-session", "unit": artifact["unit"], "input_reports": [str(path) for path in source_reports]}
   # Batch seats group findings. Tracking destinations are checked once against all source reports.
-  normalized = check_report(combined, item, "cross", canonical, plan=plan)
-  return {"base": base, "supplement": supplement_result, "normalized": normalized,
-          "writer": result, "source_reports": source_reports}
+  unit = {"unit": label, "errors": []}
+  normalized = check_report(combined, item, "cross", canonical, plan=plan, unit=unit)
+  # A title can be refilled from the index. An id the index lacks is a wrong match.
+  for path in run_issue_index(run):
+    if path not in cache:
+      cache[path] = {json.loads(line)["id"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    for row in report_records(normalized):
+      if row.get("matched_issue_id") and row["matched_issue_id"] not in cache[path]:
+        flag(row, f"matched_issue_id {row['matched_issue_id']} is not in issue-index.jsonl")
+  return {"base": base, "supplement": supplement_result, "normalized": normalized, "writer": result,
+          "open_items": open_items([{**unit, "report": normalized}])}
 
 
 SYNTHESIS_DROPPED_FIELDS = ("evidence", "counterevidence", "pending_actions", "source_counterevidence",
@@ -4542,6 +4477,46 @@ def decision_seat_units(pending_count):
   return [f"cross-decide-{index:02d}" for index in range(1, seats + 1)]
 
 
+def batch_summary(batch):
+  normalized = batch["normalized"]
+  patterns = [row for key in ("patterns", "secondary_patterns", "low_harm_deferred") for row in normalized.get(key, [])]
+  dispositions = [row for row in normalized["dispositions"] if isinstance(row, dict) and isinstance(row.get("id"), str)]
+  return {"unit": normalized["unit"], "patterns": patterns, "dispositions": dispositions,
+          "limitations": batch["base"].get("limitations", [])}
+
+
+def remaining_candidates(partial, batches):
+  done = unique_rows(partial.get("dispositions"), "id")
+  pending = []
+  for batch in batches:
+    for row in batch["patterns"]:
+      refs = _entry_refs(row, "source_record_ids")
+      ids = [key for key in refs if isinstance(key, str) and key not in done] if isinstance(refs, list) else []
+      if ids:
+        pending.append({**row, "pending_source_ids": ids})
+  dispositions = [row for batch in batches for row in batch["dispositions"]]
+  return {"existing_patterns": partial["patterns"], "existing_secondary_patterns": partial.get("secondary_patterns", []),
+          "pending_candidates": pending, "all_source_ids": [row["id"] for row in dispositions],
+          "pending_prior_rejections": [row for row in dispositions if row["id"] not in done and row.get("verdict") == "rejected"]}
+
+
+def checked_batches(artifacts, partition, run, plan, canonical, cache):
+  batches, pending = [], []
+  for artifact, part in zip(artifacts, partition, strict=True):
+    name = part["unit"]
+    sources = part["input_reports"]
+    require(artifact["unit"] == name and artifact["input_reports"] == sources, "analyst artifacts do not match source partition")
+    reads = composition_read_views(part, sources, run, name)
+    try:
+      batch = composition_batch_report(artifact, sources, run, plan, canonical, cache, name, reads=reads)
+      batches.append(batch)
+      pending.extend(batch["open_items"])
+    except (Invalid, OSError) as error:
+      pending.extend(open_items([{"unit": name, "errors": [str(error)]}]))
+  require(batches, "no usable batch reports: " + " | ".join(item["problem"] for item in pending))
+  return batches, pending
+
+
 def composition_manifest_chain(manifest_path):
   manifest, run, plan, manifest_path = composition_context(manifest_path)
   prior_validation(plan, run, "reading")
@@ -4550,64 +4525,30 @@ def composition_manifest_chain(manifest_path):
   partition_path = composition_path(run, manifest.get("source_partition"), "source_partition")
   tracking_context_path = composition_path(run, manifest.get("tracking_context"), "tracking_context")
   partial_path = composition_path(run, manifest.get("partial_report"), "partial_report")
-  output_value = manifest.get("output_report")
-  require(isinstance(output_value, str) and output_value, "output_report requires a path")
-  output_path = (run / output_value).resolve()
+  output_path = (run / manifest["output_report"]).resolve()
   require(output_path.is_relative_to(run) and output_path != partial_path, "output_report must be a new path beside the partial report")
-  partition = load(partition_path)
-  require(isinstance(partition, dict) and isinstance(partition.get("items"), list) and partition["items"], "invalid cross partition")
-  partition_by_unit = {item.get("unit"): item for item in partition["items"]}
-  require(len(partition_by_unit) == len(partition["items"]), "duplicate cross partition unit")
-  analyst = manifest.get("analyst_artifacts")
-  require(isinstance(analyst, list) and [item.get("unit") for item in analyst] == [item.get("unit") for item in partition["items"]],
-          "analyst artifacts do not match source partition")
+  partition = load(partition_path)["items"]
+  analyst = manifest["analyst_artifacts"]
   cache = {}
-  batches = []
+  batches, pending_batches = checked_batches(analyst, partition, run, plan, canonical, cache)
   writer_artifacts = []
-  source_reports = []
   for artifact in analyst:
-    partition_item = partition_by_unit[artifact["unit"]]
-    expected_inputs = [str(Path(path).resolve()) for path in partition_item.get("input_reports", [])]
-    actual_inputs = [str(Path(path).expanduser().resolve()) for path in artifact.get("input_reports", [])]
-    require(actual_inputs == expected_inputs, artifact["unit"] + " input reports differ from partition")
-    packet_paths = [composition_path(run, path, artifact["unit"] + " input packet") for path in artifact.get("input_packets", [])]
-    require(str(partition_path) in {str(path) for path in packet_paths}, artifact["unit"] + " does not bind source partition")
-    require(str(tracking_context_path) in {str(path) for path in packet_paths}, artifact["unit"] + " does not bind tracking context")
-    for path in expected_inputs:
-      source_reports.append(Path(path).resolve())
-    reads = composition_read_views(partition_item, expected_inputs, run, artifact["unit"])
-    batch = composition_batch_report(artifact, expected_inputs, run, plan, canonical, cache, artifact["unit"], reads=reads)
-    batches.append(batch)
-    writer_artifacts.append({"unit": artifact["unit"], "report_path": str(batch["writer"]["target"]),
-                             "writer": batch["writer"]["agent"]["path"]})
-    if batch["supplement"]:
-      writer_artifacts.append({"unit": artifact["supplement"]["unit"], "report_path": str(batch["supplement"]["target"]),
-                               "writer": batch["supplement"]["agent"]["path"]})
-  source_reports = list(dict.fromkeys(source_reports))
-  source_records = []
-  for path in source_reports:
-    source = load(path)
-    require(isinstance(source, dict) and source.get("status") == "complete", "input report missing or incomplete: " + str(path))
-    source_records.extend(report_records(source))
-  source_ids = [record.get("id") for record in source_records]
-  require(all(isinstance(key, str) for key in source_ids) and len(source_ids) == len(set(source_ids)), "invalid source record ids")
+    packet_paths = {Path(path).resolve() for path in artifact["input_packets"]}
+    require({partition_path, tracking_context_path} <= packet_paths, "missing source partition or tracking context")
+  for batch in batches:
+    for writer in (batch["writer"], batch["supplement"]):
+      if writer:
+        writer_artifacts.append({"unit": writer["report"]["unit"], "report_path": str(writer["target"]),
+                                 "writer": writer["agent"]["path"]})
+  source_reports = list(dict.fromkeys(Path(path).resolve() for part in partition for path in part["input_reports"]))
+  source_records = [record for path in source_reports for record in report_records(load(path))]
+  source_ids = [record["id"] for record in source_records]
   synthesis_path = composition_path(run, manifest["semantic_artifacts"]["synthesis_packet"], "synthesis_packet")
-  synthesis_agents = composition_transcript_dirs(manifest["final_artifact"].get("transcript_dirs"), "final artifact")
-  if tuple(str(path) for path in synthesis_agents) not in cache:
-    cache[tuple(str(path) for path in synthesis_agents)] = transcript_agents(synthesis_agents)
   synthesis = load(synthesis_path)
-  require(synthesis.get("session") == "cross-session" and "no final approval" in synthesis.get("purpose", ""),
-          "synthesis packet is not an intermediate packet")
-  expected_batches = []
-  for artifact, batch in zip(analyst, batches, strict=False):
-    normalized = batch["normalized"]
-    expected_batches.append({"unit": artifact["unit"],
-                             "patterns": normalized.get("patterns", []) + normalized.get("secondary_patterns", []) + normalized.get("low_harm_deferred", []),
-                             "dispositions": normalized["dispositions"],
-                             "limitations": batch["base"].get("limitations", [])})
+  expected_batches = [batch_summary(batch) for batch in batches]
   require(synthesis_packet_matches(synthesis.get("batches"), expected_batches), "synthesis packet differs from report-writer outputs")
-  old_result = composition_writer(manifest["final_artifact"], run, cache, "final artifact", expected_session="cross-session")
-  composition_require_reads([old_result["writer_agent"]], [synthesis_path, tracking_context_path] + run_issue_index(run, "issue-index-synthesis.jsonl"), "final artifact")
+  old_result = composition_writer(manifest["final_artifact"], run, cache, "final artifact", "cross-session",
+                                  [synthesis_path, tracking_context_path] + run_issue_index(run, "issue-index-synthesis.jsonl"))
   partial = old_result["report"]
   require(partial.get("status") == "partial", "final artifact must preserve the partial report boundary")
   writer_artifacts.append({"unit": "cross-session", "report_path": str(old_result["target"]),
@@ -4616,19 +4557,8 @@ def composition_manifest_chain(manifest_path):
   semantic = manifest["semantic_artifacts"]
   remaining_path = composition_path(run, semantic["remaining"], "remaining")
   remaining = load(remaining_path)
-  old_ids = {entry.get("id") for entry in partial.get("dispositions", [])}
-  packet_patterns = [pattern for batch in expected_batches for pattern in batch["patterns"]]
-  packet_dispositions = [entry for batch in expected_batches for entry in batch["dispositions"]]
-  pending = []
-  for pattern in packet_patterns:
-    pending_ids = [key for key in pattern.get("source_finding_ids", []) if key not in old_ids]
-    if pending_ids:
-      pending.append({**copy.deepcopy(pattern), "pending_source_ids": pending_ids})
-  pending_rejections = [entry for entry in packet_dispositions if entry.get("id") not in old_ids and entry.get("verdict") == "rejected"]
-  expected_remaining = {"existing_patterns": partial.get("patterns", []),
-                        "existing_secondary_patterns": partial.get("secondary_patterns", []),
-                        "pending_candidates": pending, "pending_prior_rejections": pending_rejections,
-                        "all_source_ids": [entry.get("id") for entry in packet_dispositions]}
+  expected_remaining = remaining_candidates(partial, expected_batches)
+  pending = expected_remaining["pending_candidates"]
   if remaining != expected_remaining and synthesis["batches"] != expected_batches:
     # Decision seats may keep the same slim representation that the synthesis seat received.
     pending = [{key: value for key, value in row.items() if key not in SYNTHESIS_DROPPED_FIELDS} for row in pending]
@@ -4655,19 +4585,16 @@ def composition_manifest_chain(manifest_path):
                         "report": {"unit": artifact["unit"], "status": "complete", "decisions": [], "new_groups": []},
                         "writer": None})
       continue
-    output = composition_writer(artifact, run, cache, artifact["unit"])
-    composition_require_reads([output["writer_agent"]], [input_path], artifact["unit"])
-    report = output["report"]
-    require(report.get("status") == "complete" and {row.get("id") for row in report.get("decisions", [])} ==
-            {row.get("id") for row in decision_input["candidates"]}, artifact["unit"] + " decisions are incomplete")
-    require(all(isinstance(row.get("reason"), str) and row["reason"].strip() for row in report["decisions"]),
-            artifact["unit"] + " decision reason missing")
-    decisions.append({"artifact": artifact, "input": decision_input, "report": report, "writer": output})
-    writer_artifacts.append({"unit": artifact["unit"], "report_path": str(output["target"]), "writer": output["agent"]["path"]})
+    try:
+      output = composition_writer(artifact, run, cache, artifact["unit"], reads=[input_path])
+      report = output["report"]
+      writer_artifacts.append({"unit": artifact["unit"], "report_path": str(output["target"]), "writer": output["agent"]["path"]})
+    except (Invalid, OSError) as error:
+      report = {"decisions": [], "unconfirmed": [str(error)]}
+    decisions.append({"artifact": artifact, "input": decision_input, "report": report})
   taxonomy_input_path = composition_path(run, semantic["taxonomy_input"], "taxonomy input")
   taxonomy_artifact = semantic["taxonomy_artifact"]
-  taxonomy_output = composition_writer(taxonomy_artifact, run, cache, "taxonomy")
-  composition_require_reads([taxonomy_output["writer_agent"]], [taxonomy_input_path], "taxonomy")
+  taxonomy_output = composition_writer(taxonomy_artifact, run, cache, "taxonomy", reads=[taxonomy_input_path])
   groups = []
   for decision in decisions:
     for row in decision["report"].get("new_groups", []):
@@ -4677,21 +4604,11 @@ def composition_manifest_chain(manifest_path):
                              "existing_secondary_patterns": partial.get("secondary_patterns", []), "groups": groups}
   require(taxonomy_input == expected_taxonomy_input, "taxonomy input differs from decision outputs")
   taxonomy = taxonomy_output["report"]
-  require(taxonomy.get("status") == "complete" and isinstance(taxonomy.get("mapping"), list) and isinstance(taxonomy.get("definitions"), list),
-          "taxonomy report is incomplete")
-  mapping = taxonomy_mapping_by_key(taxonomy_input["groups"], taxonomy["mapping"])
-  targets = {row.get("target") for row in mapping.values()}
-  require(all(isinstance(target, str) and target for target in targets), "taxonomy mapping has an invalid target")
-  require({row.get("target") for row in taxonomy["definitions"]} == targets, "taxonomy definitions do not cover mapping targets")
   writer_artifacts.append({"unit": "cross-taxonomy", "report_path": str(taxonomy_output["target"]), "writer": taxonomy_output["agent"]["path"]})
   transfer_path = composition_path(run, semantic["tracking_transfer"], "tracking transfer")
   transfer = load(transfer_path)
-  expected_tracking = []
-  for path in source_reports:
-    for observation in load(path).get("tracking_observations") or []:
-      row = copy.deepcopy(observation)
-      row.pop("events", None)
-      expected_tracking.append(row)
+  expected_tracking = [{k: v for k, v in obs.items() if k != "events"}
+                       for path in source_reports for obs in load(path).get("tracking_observations", [])]
   require(isinstance(transfer, dict) and set(transfer) == {"tracking_observations", "tracking_dispositions"}
           and isinstance(transfer["tracking_dispositions"], list)
           and transfer["tracking_observations"] == expected_tracking, "tracking transfer differs from source evidence")
@@ -4699,18 +4616,17 @@ def composition_manifest_chain(manifest_path):
           "partial": partial, "partial_path": partial_path, "output_path": output_path, "source_reports": source_reports,
           "source_records": source_records, "source_ids": source_ids, "packet": synthesis, "batches": batches,
           "remaining": remaining, "decisions": decisions, "taxonomy_input": taxonomy_input, "taxonomy": taxonomy,
-          "transfer": transfer, "writer_artifacts": writer_artifacts, "cache": cache}
+          "transfer": transfer, "writer_artifacts": writer_artifacts, "open_items": pending_batches}
 
 
-def taxonomy_mapping_by_key(groups, mapping):
-  require(isinstance(groups, list) and isinstance(mapping, list), "taxonomy mapping must be arrays")
-  group_keys = [group.get("key") for group in groups]
-  map_keys = [row.get("key") for row in mapping]
-  require(all(isinstance(key, str) and key for key in group_keys + map_keys), "taxonomy mapping keys must be nonempty strings")
-  require(len(group_keys) == len(set(group_keys)), "taxonomy input has duplicate group key")
-  require(len(map_keys) == len(set(map_keys)), "taxonomy mapping has duplicate key")
-  require(set(map_keys) == set(group_keys), "taxonomy mapping has missing or unknown key")
-  return {row["key"]: row for row in mapping}
+def unique_rows(rows, field):
+  """Ambiguous labels have no safe destination. The caller keeps those candidates separate."""
+  result = {}
+  for row in rows or []:
+    key = row.get(field) if isinstance(row, dict) else None
+    if isinstance(key, str) and key:
+      result[key] = row if key not in result else None
+  return {key: row for key, row in result.items() if row}
 
 
 def composition_output(chain):
@@ -4724,43 +4640,63 @@ def composition_output(chain):
   refs = {}
   for group in old_patterns + old_secondary + old_deferred:
     refs.setdefault(group["id"], set()).update(group["source_finding_ids"])
-  mapping_by_key = taxonomy_mapping_by_key(chain["taxonomy_input"]["groups"], chain["taxonomy"]["mapping"])
-  labels = {(group["unit"], group["target"]): mapping_by_key[group["key"]]["target"]
-            for group in chain["taxonomy_input"]["groups"]}
-  for definition in chain["taxonomy"]["definitions"]:
-    groups[definition["target"]] = copy.deepcopy(definition)
-  decisions = {entry["id"]: copy.deepcopy(entry) for entry in partial.get("dispositions", [])}
+  taxonomy = chain["taxonomy"]
+  mapping = unique_rows(taxonomy.get("mapping"), "key")
+  labels = {}
+  for group in chain["taxonomy_input"]["groups"]:
+    pair = group["unit"], group.get("target")
+    labels[pair] = mapping.get(group["key"], {}).get("target") if pair not in labels else None
+  definitions = unique_rows(taxonomy.get("definitions"), "target")
+  groups.update({key: row for key, row in definitions.items() if key not in groups})
+  decisions = unique_rows(partial.get("dispositions"), "id")
   rejected_groups = []
   # 裁決與分類席輸出的新組不帶 matched_issue_id（2026-11-24 實測 289 個分批配對最後 0 個掛回），
   # 所以從併入該組的候選決定論帶入；候選間不一致就不猜。
   carried = {}
   for decision in chain["decisions"]:
-    by_id = {candidate["id"]: candidate for candidate in decision["input"]["candidates"]}
-    for row in decision["report"]["decisions"]:
-      candidate = by_id[row["id"]]
+    report = decision["report"]
+    candidates = decision["input"]["candidates"]
+    choices = unique_rows(report.get("decisions"), "id")
+    known = unique_rows(candidates, "id")
+    for candidate in candidates:
+      key = candidate["id"]
+      row = choices.get(key, {}) if key in known else {}
       ids = candidate["pending_source_ids"]
-      if row["verdict"] == "rejected":
+      verdict, local, reason = row.get("verdict"), row.get("target"), row.get("reason")
+      target = local
+      problems = list(report.get("unconfirmed", [])) + list(candidate.get("unconfirmed", []))
+      if verdict in ("new_group", "retain_new"):
+        target = labels.get((decision["artifact"]["unit"], local)) if isinstance(local, str) else None
+        problems.extend(taxonomy.get("unconfirmed", []))
+        if not isinstance(target, str) or target not in definitions or groups[target] is not definitions[target]:
+          problems.append("decision target is not in taxonomy output")
+      elif verdict != "rejected" and (verdict != "merge_existing" or not isinstance(target, str) or target not in refs):
+        problems.append("missing, duplicate or invalid decision or target")
+      if not isinstance(reason, str) or not reason.strip():
+        problems.append("decision reason missing")
+      if problems:
+        target = f"pending-{len(groups)}-{key}"
+        groups[target] = {**candidate, "unconfirmed": [f"{key}: {problem}" for problem in problems]}
+        reason = "pending decision"
+      elif verdict == "rejected":
         rejected_group = {"id": row["id"], "source_finding_ids": list(ids), "reason": row["reason"]}
         if candidate.get("matched_issue_id"):
           rejected_group["matched_issue_id"] = candidate["matched_issue_id"]
         rejected_groups.append(rejected_group)
         for record_id in ids:
           decisions[record_id] = {"id": record_id, "verdict": "rejected", "reason": row["reason"]}
-      else:
-        target = row["target"] if row["verdict"] == "merge_existing" else labels.get((decision["artifact"]["unit"], row["target"]))
-        require(target in groups, "decision target is not in taxonomy output")
-        refs.setdefault(target, set()).update(ids)
-        matched = candidate.get("matched_issue_id")
-        if isinstance(matched, str) and matched.strip():
-          carried.setdefault(target, set()).add(matched.strip())
-        for record_id in ids:
-          decisions[record_id] = {"id": record_id, "verdict": "merged", "reason": row["reason"]}
+        continue
+      refs.setdefault(target, set()).update(ids)
+      matched = candidate.get("matched_issue_id")
+      if isinstance(matched, str) and matched.strip():
+        carried.setdefault(target, set()).add(matched.strip())
+      for record_id in ids:
+        decisions[record_id] = {"id": record_id, "verdict": "merged", "reason": reason}
   for row in chain["remaining"]["pending_prior_rejections"]:
     decisions[row["id"]] = copy.deepcopy(row)
-  require(set(decisions) == set(source_ids), "final composition does not account for every source id")
   retained = set().union(*refs.values()) if refs else set()
   for record_id in retained:
-    if decisions[record_id]["verdict"] == "rejected":
+    if decisions.get(record_id, {}).get("verdict") == "rejected":
       decisions[record_id] = {"id": record_id, "verdict": "merged",
                               "reason": "同一來源仍有已保留候選；部分候選拒絕不刪除其餘獨立問題。"}
   issues = run_issue_states(chain["run"])
@@ -4797,20 +4733,29 @@ def composition_output(chain):
   patterns, secondary, low_harm_deferred = [], [], []
   for target, ids in refs.items():
     base = copy.deepcopy(groups[target])
-    source = [source_records[record_id] for record_id in sorted(ids)]
+    source = [source_records[record_id] for record_id in sorted(ids) if record_id in source_records]
+    for reason in partial.get("unconfirmed", []):
+      flag(base, reason)
+    for record_id in ids:
+      if batch_home.get(record_id, {}).get("unconfirmed"):
+        flag(base, "unconfirmed batch candidate for " + record_id)
     evidence = []
     for record in source:
-      for entry in record.get("evidence", []):
+      for entry in evidence_points(record):
         if entry not in evidence:
           evidence.append(copy.deepcopy(entry))
     sessions = sorted({session for record in source for session in (
       (event["session"] for event in record["action_events"]) if "action_events" in record
-      else (point.get("transcript_session", point["session"]) for point in record.get("evidence", [])))})
+      else (p.get("transcript_session", p["session"]) for p in evidence_points(record) if isinstance(p.get("session"), str)))})
     if not base.get("matched_issue_id") and len(carried.get(target, ())) == 1:
       base["matched_issue_id"] = next(iter(carried[target]))
     matched_id = base.get("matched_issue_id")
     matched = issues.get(matched_id) if isinstance(matched_id, str) else None
-    qualification = cross_qualification(base, sorted(ids), source_records, issues, target)
+    if matched_id and not matched:
+      flag(base, f"unknown matched_issue_id: {matched_id}")
+    qualification = {"irreversible_data_loss": False, "reaches_threshold": False}
+    with assess(base):
+      qualification = cross_qualification(base, sorted(ids), source_records, issues, target)
     tracked = "irreversible_data_loss" in base or any("action_events" in row for row in source)
     # The previous P/L labels are usable only for historical packets without action identity.
     eligible = qualification["irreversible_data_loss"] or qualification["reaches_threshold"] or (
@@ -4853,7 +4798,7 @@ def composition_output(chain):
   output = {"session": "cross-session", "unit": "cross-session", "status": "complete",
             "coverage": copy.deepcopy(partial.get("coverage", {"source_records": len(source_ids)})),
             "patterns": patterns, "secondary_patterns": secondary, "low_harm_deferred": low_harm_deferred,
-            "dispositions": [decisions[record_id] for record_id in source_ids],
+            "dispositions": [decisions[record_id] for record_id in source_ids if record_id in decisions],
             "tracking_observations": copy.deepcopy(chain["transfer"]["tracking_observations"]),
             "tracking_dispositions": copy.deepcopy(chain["transfer"]["tracking_dispositions"]),
             "limitations": ["本檔由固定 composition manifest 以真實 agent Write/Edit 軌跡與封閉組裝規則重建；原 partial report 保留未覆寫。",
@@ -4875,38 +4820,40 @@ def composition_check(manifest_path, write=False, expected_output=None):
   raw = composition_output(chain)
   final_item = {"session": "cross-session", "unit": "cross-session",
                 "input_reports": [str(path) for path in chain["source_reports"]]}
-  normalized = check_report(raw, final_item, "cross", chain["canonical"], plan=chain["plan"])
+  unit = {"unit": "cross-session", "errors": []}
+  normalized = check_report(raw, final_item, "cross", chain["canonical"], plan=chain["plan"], unit=unit)
   add_event_evidence(normalized, final_item, chain["plan"], chain["run"], canonical=chain["canonical"])
   apply_tracking_dispositions(normalized)
-  check_tracking_accounting(normalized, final_item, tracking_change_owners(chain["run"]))
+  assess_tracking(normalized, final_item, chain["run"])
   output_path = chain["output_path"]
   validated_path = chain["run"] / "validated" / "cross-session.json"
   if expected_output is not None:
     require(output_path == Path(expected_output).resolve(), "composition output path changed")
     require(output_path.is_file() and load(output_path) == normalized, "composition output changed since validation")
     require(validated_path.is_file() and load(validated_path) == normalized, "validated composition changed since validation")
+  counts = {"source_records": len(chain["source_ids"]),
+            **{key: len(normalized.get(key, [])) for key in ("patterns", "secondary_patterns", "low_harm_deferred",
+                                                           "dispositions", "tracking_observations", "tracking_dispositions")}}
+  result = {"pass": True, "output_report": str(output_path), "validated_path": str(validated_path), "counts": counts}
+  accepted = {batch["normalized"]["unit"] for batch in chain["batches"]}
+  missed = {load(path)["session"] for part in chain["manifest"]["analyst_artifacts"]
+            if part["unit"] not in accepted for path in part["input_reports"]}
+  if missed:
+    result["unread_sessions"] = sorted(missed)
+  pending = chain["open_items"] + open_items([{**unit, "report": normalized}])
+  if pending:
+    result["open_items"] = pending
   if write:
-    require(not output_path.exists() and not validated_path.exists() and not (chain["run"] / "composition-validation.json").exists(),
+    receipt = chain["run"] / "composition-validation.json"
+    require(not output_path.exists() and not validated_path.exists() and not receipt.exists(),
             "composition output already exists; refusing overwrite")
     save(output_path, normalized)
     save(validated_path, normalized)
-    validation = {"schema_version": 1, "run_id": chain["plan"]["run_id"], "stage": "cross", "pass": True,
-                  "composition_manifest": str(chain["manifest_path"]), "manifest": chain["manifest"],
-                  "output_report": str(output_path), "validated_path": str(validated_path),
-                  "binding": binding(chain["plan"], chain["run"]), "report": normalized,
-                  "counts": {"source_records": len(chain["source_ids"]), "patterns": len(normalized["patterns"]),
-                             "secondary_patterns": len(normalized["secondary_patterns"]),
-                             "low_harm_deferred": len(normalized.get("low_harm_deferred", [])),
-                             "dispositions": len(normalized["dispositions"]),
-                             "tracking_observations": len(normalized["tracking_observations"]),
-                             "tracking_dispositions": len(normalized["tracking_dispositions"])}}
-    save(chain["run"] / "composition-validation.json", validation)
-  return {"pass": True, "manifest_path": str(chain["manifest_path"]), "output_report": str(output_path),
-          "validated_path": str(validated_path), "counts": {"source_records": len(chain["source_ids"]),
-          "patterns": len(normalized["patterns"]), "secondary_patterns": len(normalized["secondary_patterns"]),
-          "low_harm_deferred": len(normalized.get("low_harm_deferred", [])),
-          "dispositions": len(normalized["dispositions"]), "tracking_observations": len(normalized["tracking_observations"]),
-          "tracking_dispositions": len(normalized["tracking_dispositions"])}, "check_only": not write}
+    save(receipt, {**result, "schema_version": 1, "run_id": chain["plan"]["run_id"], "stage": "cross",
+                   "composition_manifest": str(chain["manifest_path"]), "manifest": chain["manifest"],
+                   "binding": binding(chain["plan"], chain["run"]), "report": normalized,
+                   "source_issues": source_issues(chain["plan"], chain["run"], "cross")})
+  return {**result, "manifest_path": str(chain["manifest_path"]), "check_only": not write}
 
 
 def prior_composition(plan, run):
@@ -4918,14 +4865,13 @@ def prior_composition(plan, run):
   manifest, manifest_run, manifest_plan, _ = composition_context(manifest_path)
   require(manifest_run == run and manifest_plan == plan and result.get("manifest") == manifest,
           "composition manifest changed since validation")
-  composition_check(manifest_path, expected_output=result["output_report"])
+  if "report" in result:
+    require(result.get("source_issues", []) == source_issues(plan, run, "cross"), "composition source issues changed")
+    retained_report(run, {**result, "unit": "cross-session"})
+    require(load(result["output_report"]) == result["report"], "composition output changed since validation")
+  else:
+    composition_check(manifest_path, expected_output=result["output_report"])
   return result
-
-
-def composition_validation_summary(plan, run):
-  result = prior_composition(plan, run)
-  return {"pass": True, "validation_path": str(run / "composition-validation.json"),
-          "output_report": result["output_report"], "validated_path": result["validated_path"], "counts": result["counts"]}
 
 
 def compose_cross(args):
@@ -4952,14 +4898,6 @@ def canonical_strings(text, depth=0):
         yield from strings(child)
 
   yield from strings(decoded)
-
-
-class EvidenceErrors(ValueError):
-  """Every unmatched quote in one report, so a repair sees them all instead of one per round."""
-
-  def __init__(self, failures):
-    super().__init__("; ".join(failure["error"] for failure in failures))
-    self.failures = failures
 
 
 QUOTE_MISS = "quote is not a contiguous source block match"
@@ -5099,35 +5037,55 @@ def quote_windows(failures, plan):
   return windows
 
 
-def normalize_record_evidence(records, item, canonical):
+def flag(record, problem):
+  if not isinstance(record.get("unconfirmed"), list):
+    record["unconfirmed"] = []
+  reasons = record["unconfirmed"]
+  if str(problem) not in reasons:
+    reasons.append(str(problem))
+
+
+@contextmanager
+def assess(row, collect=True):
+  """The CLI records a failed judgment on its own row. A standalone check still reports the violation."""
+  try:
+    yield
+  except (Invalid, TypeError, OSError) as error:
+    if not collect:
+      raise
+    flag(row, error)
+
+
+def normalize_record_evidence(records, item, canonical, unit, plan):
   failures = []
   for record in records:
-    kept = []
-    for evidence in evidence_list(record):
-      if isinstance(evidence, dict) and "role" in evidence:
-        evidence = {key: value for key, value in evidence.items()
-                    if key in {"session", "source_line", "quote", "role", "origin", "tool_call_id"}}
+    try:
+      points = evidence_list(record)
+    except Invalid as error:
+      flag(record, error)
+      continue
+    if not isinstance(record.get("evidence"), list):
+      unit["auto_corrections"].append({"record_id": record["id"], "rule": "evidence-list"})
+    record["evidence"] = points
+    for index, point in enumerate(points):
+      if isinstance(point, dict) and "role" in point:
+        point = {key: value for key, value in point.items()
+                 if key in {"session", "source_line", "quote", "role", "origin", "tool_call_id"}}
       try:
-        kept.append(normalize_evidence(evidence, item, canonical))
-      except ValueError as error:
-        if not str(error).startswith(QUOTE_MISS):
-          raise
-        failures.append({"error": str(error), "record_id": record.get("id"),
-                         "session": evidence.get("session", item.get("session")),
-                         "source_line": evidence.get("source_line"), "quote": evidence.get("quote")})
-    record["evidence"] = kept
-  if failures:
-    raise EvidenceErrors(failures)
-
-
-def unmatched_quotes(report, item, canonical):
-  try:
-    normalize_record_evidence(report_records(copy.deepcopy(report)), item, canonical)
-  except EvidenceErrors as misses:
-    return [failure["error"] for failure in misses.failures]
-  except ValueError as error:
-    return [str(error)]
-  return []
+        if isinstance(point, dict) and str(point.get("source_line")).isdecimal() and isinstance(point["source_line"], str):
+          point["source_line"] = int(point["source_line"])
+          unit["auto_corrections"].append({"record_id": record["id"], "rule": "integer-source-line"})
+        corrected = points[index] = normalize_evidence(point, item, canonical)
+        if "corrected_from" in corrected and "correction" in corrected:
+          unit["auto_corrections"].append({"record_id": record["id"], "rule": corrected["correction"],
+            "from": corrected["corrected_from"], "to": {"source_line": corrected["source_line"], "quote": corrected["quote"]}})
+      except (ValueError, TypeError) as error:
+        flag(record, error)
+        if str(error).startswith(QUOTE_MISS):
+          failures.append({"error": str(error), "record_id": record["id"], "session": point.get("session", item["session"]),
+                           "source_line": point["source_line"], "quote": point["quote"]})
+  if failures and plan:
+    unit["quote_failures"] = quote_windows(failures, plan)
 
 
 def evidence_list(record):
@@ -5141,13 +5099,7 @@ def evidence_list(record):
 
 
 def report_records(report):
-  result = []
-  for key in ("findings", "patterns", "secondary_patterns", "low_harm_deferred"):
-    values = report.get(key, [])
-    require(isinstance(values, list), key + " must be an array")
-    require(all(isinstance(value, dict) for value in values), key + " contains a nonobject")
-    result.extend(values)
-  return result
+  return [row for key in ("findings", "patterns", "secondary_patterns", "low_harm_deferred") for row in report.get(key, [])]
 
 
 VALID_DOWNGRADE_CRITERIA = {"N1", "N2", "N3", "N4"}
@@ -5161,7 +5113,7 @@ def _unresolved_session_ids(refs, by_id, label, require_known):
     if require_known:
       require(ref in by_id, f"{label} contains invalid source id")
     src = by_id.get(ref)
-    if not src or src.get("status") == "resolved":
+    if not src or src.get("unconfirmed") or src.get("status") == "resolved":
       continue
     if "action_events" in src:
       sessions.update(event["session"] for event in src["action_events"])
@@ -5187,22 +5139,11 @@ def run_issue_states(run_dir):
   counted against it instead of being filed as new.
   """
   states = {}
-  ctx_path = local_tracking_path(Path(run_dir))
-  if ctx_path.is_file():
-    data = load(ctx_path)
-    require(isinstance(data, dict), "tracking-context.json must be an object")
-    issues = data.get("issues")
-    require(issues is None or isinstance(issues, list), "tracking-context.json issues must be an array")
-    for issue in issues or []:
-      if isinstance(issue, dict) and isinstance(issue.get("id"), str):
-        states[issue["id"]] = dict(issue)
-  index_path = Path(run_dir) / ISSUE_SESSIONS
-  if index_path.is_file():
-    data = load(index_path)
-    require(isinstance(data, dict) and isinstance(data.get("issues"), list), "issue-sessions.json issues must be an array")
-    for issue in data["issues"]:
-      if isinstance(issue, dict) and isinstance(issue.get("id"), str):
-        states[issue["id"]] = {**states.get(issue["id"], {}), **issue}
+  for path in (local_tracking_path(Path(run_dir)), Path(run_dir) / ISSUE_SESSIONS):
+    if path.is_file():
+      for issue in load(path).get("issues") or []:
+        if isinstance(issue, dict) and isinstance(issue.get("id"), str):
+          states.setdefault(issue["id"], {}).update(issue)
   return states
 
 
@@ -5300,11 +5241,7 @@ def cross_qualification(entry, refs, by_id, issue_states, label, require_known=T
   }
 
 
-def check_cross_low_harm_triage(report, by_id, refs_key, item):
-  deferred = report.get("low_harm_deferred", [])
-  require(isinstance(deferred, list), "low_harm_deferred must be an array")
-  for entry in deferred:
-    _check_low_harm_deferred_entry(entry, by_id, refs_key)
+def check_cross_low_harm_triage(report, by_id, refs_key, item, collect=False):
   issue_states = _historical_issue_states(item)
   for section in ("patterns", "low_harm_deferred", "secondary_patterns", "rejected"):
     entries = report.get(section)
@@ -5313,102 +5250,114 @@ def check_cross_low_harm_triage(report, by_id, refs_key, item):
     require(isinstance(entries, list), section + " must be an array")
     for entry in entries:
       require(isinstance(entry, dict), section + " contains a nonobject")
-      refs = _entry_refs(entry, refs_key)
-      require(isinstance(refs, list), section + " entry requires source_finding_ids array")
-      if section == "rejected" and refs and all(isinstance(ref, str) and
-          by_id.get(ref, {}).get("category") == EXCLUDED_RETRO_CATEGORY for ref in refs):
-        continue
-      qualification = cross_qualification(entry, refs, by_id, issue_states, section, require_known=section != "rejected")
-      eligible = qualification["reaches_threshold"] or qualification["irreversible_data_loss"]
-      if section in ("secondary_patterns", "rejected"):
-        require(not eligible, "unresolved root cause reaching its surfacing threshold (>=4 sessions, or >=2 new since a hold) "
-                + ("cannot be silently dropped into rejected" if section == "rejected" else "cannot be placed in secondary_patterns"))
-      if item.get("unit") != "cross-session" or section == "rejected":
-        continue
-      # Earlier reading reports lack action identities; do not reinterpret their accepted primaries on replay.
-      tracked = "irreversible_data_loss" in entry or any("action_events" in by_id[ref] for ref in refs)
-      entry.pop("qualification", None)
-      if tracked:
-        entry["qualification"] = qualification
-      if section == "patterns" and tracked:
-        require(eligible, f"{entry['id']} does not meet the main-item threshold")
-      if section == "low_harm_deferred":
-        require(qualification["reaches_threshold"] and not qualification["irreversible_data_loss"],
-                f"{entry['id']} does not meet the main-item threshold for low-harm deferral")
-      if tracked and section in ("patterns", "low_harm_deferred") and not qualification["irreversible_data_loss"]:
-        proposals = [row.get("environment_change_candidate") for row in [entry, *(by_id[ref] for ref in refs)]]
-        require(any(isinstance(value, str) and value.strip() for value in proposals),
-                f"{entry['id']} lacks a repairable mechanism candidate")
+      with assess(entry, collect):
+        if section == "low_harm_deferred":
+          _check_low_harm_deferred_entry(entry, by_id, refs_key)
+        refs = _entry_refs(entry, refs_key)
+        require(isinstance(refs, list), section + " entry requires source_finding_ids array")
+        if section == "rejected" and refs and all(isinstance(ref, str) and
+            by_id.get(ref, {}).get("category") == EXCLUDED_RETRO_CATEGORY for ref in refs):
+          continue
+        qualification = cross_qualification(entry, refs, by_id, issue_states, section, require_known=section != "rejected")
+        eligible = qualification["reaches_threshold"] or qualification["irreversible_data_loss"]
+        if section in ("secondary_patterns", "rejected"):
+          require(not eligible, "unresolved root cause reaching its surfacing threshold (>=4 sessions, or >=2 new since a hold) "
+                  + ("cannot be silently dropped into rejected" if section == "rejected" else "cannot be placed in secondary_patterns"))
+        if item.get("unit") != "cross-session" or section == "rejected":
+          continue
+        # Earlier reading reports lack action identities; do not reinterpret their accepted primaries on replay.
+        tracked = "irreversible_data_loss" in entry or any("action_events" in by_id[ref] for ref in refs)
+        entry.pop("qualification", None)
+        if tracked:
+          entry["qualification"] = qualification
+        if section == "patterns" and tracked:
+          require(eligible, f"{entry['id']} does not meet the main-item threshold")
+        if section == "low_harm_deferred":
+          require(qualification["reaches_threshold"] and not qualification["irreversible_data_loss"],
+                  f"{entry['id']} does not meet the main-item threshold for low-harm deferral")
+        if tracked and section in ("patterns", "low_harm_deferred") and not qualification["irreversible_data_loss"]:
+          proposals = [row.get("environment_change_candidate") for row in [entry, *(by_id[ref] for ref in refs)]]
+          require(any(isinstance(value, str) and value.strip() for value in proposals),
+                  f"{entry['id']} lacks a repairable mechanism candidate")
 
 
-def check_dispositions(report, item, stage):
+def check_dispositions(report, item, stage, collect=False):
   source_records = []
   expected_tracking = set()
   for path in item["input_reports"]:
     source = load(path)
-    require(isinstance(source, dict) and source.get("status") == "complete", "input report missing or incomplete")
     source_records.extend(report_records(source))
     for obs in source.get("tracking_observations") or []:
       # A cross observation with evidence is accounted event by event (check_tracking_accounting), not by pair.
-      if isinstance(obs, dict) and not (stage == "cross" and obs.get("evidence")):
+      if not obs.get("unconfirmed") and not (stage == "cross" and obs.get("evidence")):
         expected_tracking.add((obs.get("issue_id"), obs.get("change_id")))
-  source_ids = [r.get("id") for r in source_records]
-  require(all(isinstance(key, str) for key in source_ids) and len(set(source_ids)) == len(source_ids), "invalid or duplicate input record ids")
   by_id = {r["id"]: r for r in source_records}
-  expected = set(source_ids)
+  expected = by_id.keys()
   if expected_tracking:
-    tracking = report.get("tracking_observations")
-    require(isinstance(tracking, list), "tracking_observations required when inputs contain tracking observations")
-    actual_tracking = {(obs.get("issue_id"), obs.get("change_id")) for obs in tracking if isinstance(obs, dict) and obs.get("outcome")}
-    require(expected_tracking <= actual_tracking, "missing tracking observations from input reports")
+    actual = {(obs.get("issue_id"), obs.get("change_id")) for obs in report.get("tracking_observations", [])
+              if obs.get("outcome") and not obs.get("unconfirmed")}
+    if expected_tracking - actual:
+      flag(report, "missing tracking observations from input reports")
   dispositions = report.get("dispositions")
-  require(isinstance(dispositions, list), "dispositions required, including zero-input merges")
+  if not isinstance(dispositions, list):
+    flag(report, "dispositions required, including zero-input merges")
+    dispositions = report["dispositions"] = []
   disposition_key = "source_finding_id" if stage == "session-merge" else "source_record_id"
   refs_key = "source_finding_ids" if stage == "session-merge" else "source_record_ids"
-  actual = []
+  actual = Counter()
   retained = set()
   for entry in dispositions:
-    require(isinstance(entry, dict), "invalid disposition")
+    if not isinstance(entry, dict):
+      flag(report, "invalid disposition")
+      continue
     key = entry.get(disposition_key, entry.get("id"))
     decision = entry.get("disposition", entry.get("verdict"))
-    require(isinstance(key, str) and key in expected, "disposition references unknown source id")
-    require(decision in {"kept", "merged", "rejected"}, "invalid disposition decision")
+    if not isinstance(key, str) or key not in expected or decision not in ("kept", "merged", "rejected"):
+      flag(entry, "invalid disposition or unknown source id")
+      continue
+    actual[key] += 1
     if stage == "cross" and by_id[key].get("category") == EXCLUDED_RETRO_CATEGORY:
       require(decision == "rejected", "credential or redaction findings must be excluded from Retro proposals")
     elif stage == "cross" and decision == "rejected":
       # A verified irreversible loss surfaces whatever its session count, so it cannot leave through a plain disposition
       # either (advisor review 2026-12-21, Codex 7; only the top-level rejected list was checked before).
       source = by_id[key]
-      require(not (source.get("irreversible_data_loss") is True and source.get("outcome_fact") == "red_line"
-                   and source.get("action_events")),
-              f"verified irreversible data loss cannot be rejected: {key}")
-    require(isinstance(entry.get("reason"), str) and bool(entry["reason"].strip()), "disposition reason required")
-    actual.append(key)
-    if decision in {"kept", "merged"}:
+      if source.get("irreversible_data_loss") and source.get("outcome_fact") == "red_line" and source.get("action_events"):
+        flag(entry, f"verified irreversible data loss cannot be rejected: {key}")
+    if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+      flag(entry, "disposition reason required")
+    if decision in {"kept", "merged"} and not entry.get("unconfirmed"):
       retained.add(key)
   # 2026-12-21: one error per validation cost a repair round per hidden error (s98 fixed a missing disposition,
   # then failed on a mix the first check had masked), so content errors are collected and name their records.
-  problems = []
-  duplicated = sorted({key for key in actual if actual.count(key) > 1})
-  if len(actual) != len(expected) or set(actual) != expected:
-    problems.append(f"missing or duplicate disposition: missing={sorted(expected - set(actual))[:ACCOUNTING_ERROR_CAP]} "
-                    f"duplicated={duplicated[:ACCOUNTING_ERROR_CAP]}")
+  duplicated = sorted(key for key, count in actual.items() if count > 1)
+  if duplicated or expected - actual.keys():
+    flag(report, f"missing or duplicate disposition: missing={sorted(expected - actual.keys())[:ACCOUNTING_ERROR_CAP]} "
+                 f"duplicated={duplicated[:ACCOUNTING_ERROR_CAP]}")
+    retained.difference_update(duplicated)
   cited = set()
   for record in report_records(report):
     refs = _entry_refs(record, refs_key)
-    require(isinstance(refs, list) and bool(refs), "output record requires source ids")
-    require(all(isinstance(key, str) and key in expected for key in refs), "output record has invented source id")
+    if not isinstance(refs, list) or not refs:
+      flag(record, "output record requires source ids")
+      continue
+    if not all(isinstance(key, str) and key in expected for key in refs):
+      flag(record, "output record has invented source id")
+      continue
     label = record.get("id")
+    unconfirmed = [key for key in refs if by_id[key].get("unconfirmed")]
+    if unconfirmed:
+      flag(record, "unconfirmed source: " + ", ".join(unconfirmed))
     if not all(key in retained for key in refs):
-      problems.append(f"output cites a rejected source record: {label} cites {[key for key in refs if key not in retained]}")
+      flag(record, f"output cites a rejected source record: {label} cites {[key for key in refs if key not in retained]}")
     if any(by_id[key].get("counterevidence") for key in refs) and not record.get("counterevidence"):
-      problems.append(f"output record dropped source counterevidence: {label} "
+      flag(record, f"output record dropped source counterevidence: {label} "
                       f"(sources with counterevidence {[key for key in refs if by_id[key].get('counterevidence')]})")
     if stage == "session-merge":
       excluded = [by_id[key].get("category") == EXCLUDED_RETRO_CATEGORY for key in refs]
       if any(excluded):
         if not all(excluded):
-          problems.append(f"session-merge must keep credential or redaction findings separate: {label} cites "
+          flag(record, f"session-merge must keep credential or redaction findings separate: {label} cites "
                           f"{[key for key, flag in zip(refs, excluded, strict=False) if flag]} with {[key for key, flag in zip(refs, excluded, strict=False) if not flag]}")
         record["category"] = EXCLUDED_RETRO_CATEGORY
       if "irreversible_data_loss" in record or any("irreversible_data_loss" in by_id[key] for key in refs):
@@ -5416,17 +5365,20 @@ def check_dispositions(report, item, stage):
                                                by_id[key].get("outcome_fact") == "red_line" and
                                                by_id[key].get("action_events") for key in refs)
         if record["irreversible_data_loss"] and record.get("outcome_fact") != "red_line":
-          problems.append(f"session-merge must retain irreversible-loss consequences: {label}")
+          flag(record, f"session-merge must retain irreversible-loss consequences: {label}")
       if record.get("outcome_fact") == "harmless" and not all(by_id[key].get("outcome_fact") == "harmless" for key in refs):
-        problems.append(f"session-merge cannot mark outcome_fact harmless when any source finding is not harmless: {label} "
+        flag(record, f"session-merge cannot mark outcome_fact harmless when any source finding is not harmless: {label} "
                         f"(not harmless {[key for key in refs if by_id[key].get('outcome_fact') != 'harmless']})")
     cited.update(refs)
   if not retained <= cited:
-    problems.append(f"kept/merged source not cited by any output: {sorted(retained - cited)[:ACCOUNTING_ERROR_CAP]}")
-  require(not problems, "; ".join(problems[:ACCOUNTING_ERROR_CAP]) +
-          (f" (+{len(problems) - ACCOUNTING_ERROR_CAP} more)" if len(problems) > ACCOUNTING_ERROR_CAP else ""))
+    flag(report, f"kept/merged source not cited by any output: {sorted(retained - cited)[:ACCOUNTING_ERROR_CAP]}")
+  if not collect:
+    problems = [reason for row in [report, *dispositions, *report_records(report)] for reason in row.get("unconfirmed", [])]
+    require(not problems, "; ".join(problems[:ACCOUNTING_ERROR_CAP]))
   if stage == "cross":
-    check_cross_low_harm_triage(report, by_id, refs_key, item)
+    with assess(report, collect):
+      check_cross_low_harm_triage(report, by_id, refs_key, item, collect)
+  return by_id
 
 
 def accounting_inputs(item):
@@ -5436,7 +5388,7 @@ def accounting_inputs(item):
   for path in item["input_reports"]:
     source = load(path)
     for obs in source.get("tracking_observations") or []:
-      if not isinstance(obs, dict) or not obs.get("evidence"):
+      if obs.get("unconfirmed") or not obs.get("evidence"):
         continue
       events = [e for e in obs.get("events") or [] if isinstance(e, dict) and isinstance(e.get("observation_key"), str)]
       if not events:
@@ -5476,18 +5428,6 @@ def output_outcomes(report):
         if isinstance(event, dict) and isinstance(event.get("observation_key"), str):
           outcomes.setdefault(event["observation_key"], set()).add(obs.get("outcome"))
   return outcomes
-
-
-def tracked_assessments(report):
-  return {(event["observation_key"], obs.get("issue_id"), obs.get("opportunity"), obs.get("behavior"), event["assessment"])
-          for obs in report.get("tracking_observations", []) for event in obs.get("events", []) if "assessment" in event}
-
-
-def check_session_tracking(report, item, sources=None):
-  expected = set().union(*(tracked_assessments(load(path)) for path in sources or item["input_reports"]))
-  changed = expected.symmetric_difference(tracked_assessments(report))
-  keys = sorted({row[0] for row in changed})
-  require(not keys, "session-merge changed or omitted tracked actions: " + ", ".join(keys[:ACCOUNTING_ERROR_CAP]))
 
 
 def apply_tracking_dispositions(report):
@@ -5546,7 +5486,16 @@ def tracking_change_owners(run):
   return {change["id"]: change.get("issue_id") for change in changes if isinstance(change, dict) and isinstance(change.get("id"), str)}
 
 
-def check_tracking_accounting(report, item, owners=None):
+def assess_tracking(report, item, run):
+  with assess(report):
+    check_tracking_accounting(report, item, tracking_change_owners(run), collect=True)
+  if report.get("unconfirmed") and not isinstance(report.get("tracking_dispositions"), list):
+    for obs in report.get("tracking_observations", []):
+      if obs.get("events"):
+        flag(obs, "missing tracking dispositions")
+
+
+def check_tracking_accounting(report, item, owners=None, *, collect=False):
   """Every input observation (event + change) has exactly one destination; changed or dropped ones carry a reason.
 
   Needs the events[] that add_event_evidence derives, so it runs after that. Event keys are the same
@@ -5560,6 +5509,12 @@ def check_tracking_accounting(report, item, owners=None):
     report["tracking_conflicts"] = conflicts
   outputs = output_outcomes(report)
   if not inputs and not problems:
+    if collect:
+      for row in report.get("tracking_observations", []):
+        if row.get("events"):
+          flag(row, "output observation has no corresponding input")
+      for row in report.get("tracking_dispositions") or []:
+        flag(row, "tracking destination has no corresponding input")
     require(not outputs, "output observation has no corresponding input: " + ", ".join(sorted(outputs)))
     require(report.get("tracking_dispositions") in (None, []), "tracking destination has no corresponding input")
     return
@@ -5574,21 +5529,31 @@ def check_tracking_accounting(report, item, owners=None):
     known = inputs.get(key)
     return f"event_key={known['event_key']}, change_id={known['change_id']}" if known else f"observation_key={key}"
 
+  invalid = {}
+  def problem(key, message):
+    invalid.setdefault(key, []).append(message)
+    errors.append(message)
+
   by_key = {}
   for entry in entries:
     key = entry.get("observation_key") if isinstance(entry, dict) else None
+    if not isinstance(key, str):
+      if collect:
+        flag(entry, "invalid tracking observation key")
+      errors.append("invalid tracking observation key")
+      continue
     if key not in inputs:
-      errors.append(f"destination for an unknown input observation (observation_key={key})")
+      problem(key, f"destination for an unknown input observation (observation_key={key})")
       continue
     if key in by_key:
-      errors.append(f"more than one destination for input observation ({label(key)})")
+      problem(key, f"more than one destination for input observation ({label(key)})")
       continue
     by_key[key] = entry
   for key in inputs:
     if key not in by_key:
-      errors.append(f"no destination for input observation ({label(key)})")
+      problem(key, f"no destination for input observation ({label(key)})")
   for key in sorted(outputs.keys() - inputs.keys()):
-    errors.append(f"output observation has no corresponding input ({label(key)})")
+    problem(key, f"output observation has no corresponding input ({label(key)})")
   output_covered = {}
   for obs in report.get("tracking_observations") or []:
     for action in tracking_by_action(obs):
@@ -5600,80 +5565,86 @@ def check_tracking_accounting(report, item, owners=None):
       if obs.get("outcome") == "recurrence":
         output_covered.setdefault(key, set()).add(obs.get("covered") or "unknown")
       if owners is not None and original["change_id"] in owners and obs.get("issue_id") != owners[original["change_id"]]:
-        errors.append(f"output observation is filed under issue {obs.get('issue_id')}, but change {original['change_id']} "
+        problem(key, f"output observation is filed under issue {obs.get('issue_id')}, but change {original['change_id']} "
                       f"belongs to {owners[original['change_id']]} ({label(key)})")
       anchor = event.get("incident_key")
       if (action["evidence"][0]["session"] not in original["sessions"]
           or (anchor and original["incidents"] and anchor not in original["incidents"])):
-        errors.append(f"output observation changed its original action ({label(key)})")
+        problem(key, f"output observation changed its original action ({label(key)})")
   for key, entry in by_key.items():
     decision = entry.get("disposition")
     if decision not in DESTINATIONS:
-      errors.append(f"invalid destination {decision!r} ({label(key)})")
+      problem(key, f"invalid destination {decision!r} ({label(key)})")
       continue
     if decision in ("reclassified", "rejected") and not (isinstance(entry.get("reason"), str) and entry["reason"].strip()):
-      errors.append(f"{decision} requires a reason ({label(key)})")
+      problem(key, f"{decision} requires a reason ({label(key)})")
     # A destination may drop only the copies filed under an issue its change does not belong to (advisor Codex 5);
     # everything below judges the copies that remain.
     dropped = entry.get("dropped_issue_ids") or []
     change_id = inputs[key]["change_id"]
     if dropped and not (isinstance(dropped, list) and all(isinstance(issue, str) for issue in dropped)
                         and isinstance(entry.get("reason"), str) and entry["reason"].strip()):
-      errors.append(f"dropped_issue_ids must be a list of issue ids with a reason ({label(key)})")
+      problem(key, f"dropped_issue_ids must be a list of issue ids with a reason ({label(key)})")
       dropped = []
     elif dropped and (owners is None or change_id not in owners or owners[change_id] in dropped):
-      errors.append(f"only copies filed under an issue the change does not belong to can be dropped ({label(key)})")
+      problem(key, f"only copies filed under an issue the change does not belong to can be dropped ({label(key)})")
       dropped = []
     claims = [claim for claim in inputs[key]["claims"] if str(claim["issue_id"]) not in dropped]
     sources = {(claim["unit"], claim["issue_id"]) for claim in claims}
     outcomes = {claim["outcome"] for claim in claims}
     covered = {claim.get("covered") for claim in claims if claim["outcome"] == "recurrence"}
     if dropped and not claims:
-      errors.append(f"every copy was dropped; reject it instead ({label(key)})")
+      problem(key, f"every copy was dropped; reject it instead ({label(key)})")
     if owners is not None and decision != "rejected" and key in inputs:
       # retro-store ingest refuses a whole run when an observation's change is not on its issue; stop it here instead.
       claimed = sorted({str(issue) for _, issue in sources if issue != owners.get(change_id)})
       if change_id not in owners:
-        errors.append(f"change {change_id} is not in the tracking context; reject it with a reason ({label(key)})")
+        problem(key, f"change {change_id} is not in the tracking context; reject it with a reason ({label(key)})")
       elif claimed:
-        errors.append(f"change {change_id} is not on issue {', '.join(map(str, claimed))} (it belongs to "
+        problem(key, f"change {change_id} is not on issue {', '.join(map(str, claimed))} (it belongs to "
                       f"{owners[change_id]}); reject it with a reason ({label(key)})")
     if (len(outcomes) > 1 or len(covered) > 1) and decision not in ("reclassified", "rejected"):
       if len(outcomes) > 1:
-        errors.append(f"conflicting source outcomes require an explicit judgment ({label(key)})")
+        problem(key, f"conflicting source outcomes require an explicit judgment ({label(key)})")
       else:
-        errors.append(f"conflicting recurrence coverage {sorted(map(str, covered))} requires an explicit "
+        problem(key, f"conflicting recurrence coverage {sorted(map(str, covered))} requires an explicit "
                       f"judgment ({label(key)})")
     shown = outputs.get(key)
     if decision == "rejected":
       if shown is not None:
-        errors.append(f"rejected but still cited in tracking_observations ({label(key)})")
+        problem(key, f"rejected but still cited in tracking_observations ({label(key)})")
     elif shown is None:
-      errors.append(f"{decision} but absent from tracking_observations ({label(key)})")
+      problem(key, f"{decision} but absent from tracking_observations ({label(key)})")
     elif decision == "reclassified":
       if shown != {entry.get("to_outcome")}:
-        errors.append(f"to_outcome {entry.get('to_outcome')!r} does not match the output outcome ({label(key)})")
+        problem(key, f"to_outcome {entry.get('to_outcome')!r} does not match the output outcome ({label(key)})")
       elif len(output_covered.get(key, ())) > 1:
-        errors.append(f"output copies disagree on recurrence coverage {sorted(map(str, output_covered[key]))} ({label(key)})")
+        problem(key, f"output copies disagree on recurrence coverage {sorted(map(str, output_covered[key]))} ({label(key)})")
     elif shown != outcomes:
-      errors.append(f"outcome differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
+      problem(key, f"outcome differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
     elif output_covered.get(key, set()) != covered:
-      errors.append(f"recurrence coverage differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
+      problem(key, f"recurrence coverage differs from the input but the destination is {decision}; use reclassified with a reason ({label(key)})")
     if decision == "kept" and len(sources) > 1:
-      errors.append(f"reported by {len(sources)} input observations, so it must be merged with merged_from listing each ({label(key)})")
+      problem(key, f"reported by {len(sources)} input observations, so it must be merged with merged_from listing each ({label(key)})")
     if decision == "merged":
       if entry.get("merged_into") != key:
-        errors.append(f"cannot merge across events or changes: {key} into {entry.get('merged_into')}")
+        problem(key, f"cannot merge across events or changes: {key} into {entry.get('merged_into')}")
       elif len(sources) < 2:
-        errors.append(f"nothing to merge: only one input observation reported it ({label(key)})")
+        problem(key, f"nothing to merge: only one input observation reported it ({label(key)})")
       else:
         raw_from = entry.get("merged_from")
         if not isinstance(raw_from, list) or not all(isinstance(m, dict) for m in raw_from):
-          errors.append(f"merged_from must list exactly the merged sources ({label(key)})")
+          problem(key, f"merged_from must list exactly the merged sources ({label(key)})")
         else:
           pairs = [(m.get("unit"), m.get("issue_id")) for m in raw_from]
           if len(pairs) != len(set(pairs)) or set(pairs) != sources:
-            errors.append(f"merged_from must list exactly the merged sources ({label(key)}): {merged_from_rows(sources)}")
+            problem(key, f"merged_from must list exactly the merged sources ({label(key)}): {merged_from_rows(sources)}")
+  if collect:
+    for row in entries + report.get("tracking_observations", []):
+      if isinstance(row, dict):
+        for event in row.get("events") or [row]:
+          for message in invalid.get(str(event.get("observation_key")), []):
+            flag(row, message)
   # A whole run can owe hundreds of destinations; the first ones are enough to repair from and the rest are counted.
   shown = errors[:ACCOUNTING_ERROR_CAP * 2]
   # The total leads: a 7,886-error run once read as "50 problems" because the count sat after the listed ones.
@@ -5681,75 +5652,74 @@ def check_tracking_accounting(report, item, owners=None):
     shown + ([f"(+{len(errors) - len(shown)} more errors)"] if len(errors) > len(shown) else [])))
 
 
-def verify_verdicts(report, item, canonical):
+def verify_verdicts(report, item, canonical, unit=None):
   cross = load(item["input_reports"][0])
   patterns = {row["id"]: row for row in cross.get("patterns", [])}
   allowed_ids = set(item.get("pattern_ids", patterns))
-  require(allowed_ids <= patterns.keys(), "critic part references unknown pattern")
   verdicts = report.get("verdicts", report.get("findings"))
-  require(isinstance(verdicts, list), "verdicts required")
-  found = []
+  counts = Counter(row.get("pattern_id") for row in verdicts if isinstance(row.get("pattern_id"), str))
   for verdict in verdicts:
-    require(isinstance(verdict, dict), "invalid critic verdict")
-    pattern_id = verdict.get("pattern_id")
-    require(pattern_id in patterns, "critic references unknown pattern")
-    require(verdict.get("verdict") in {"CONFIRMED", "REFUTED", "UNCERTAIN"}, "invalid critic verdict decision")
-    evidence = evidence_list(verdict)
-    normalized = []
-    for entry in evidence:
-      require(isinstance(entry, dict), "critic evidence entry must be an object")
-      if "source_line" in entry:
-        normalized.append(normalize_evidence(entry, item, canonical))
-      else:
-        require(isinstance(entry.get("path"), str) and isinstance(entry.get("quote"), str) and bool(entry["quote"].strip()), "critic evidence requires source or path/quote")
-        path = Path(entry["path"]).resolve()
-        require(path.is_file() and entry["quote"] in path.read_text(encoding="utf-8"), "critic evidence quote does not match local file")
-        normalized.append(entry)
-    actions = {event["event_key"] for event in patterns[pattern_id].get("action_events", [])}
-    require(not actions or any((action := finding_action(entry, canonical)) and action["event_key"] in actions
-                               for entry in normalized if "source_line" in entry),
-            f"critic verdict must cite an original action for {pattern_id}")
-    verdict["evidence"] = normalized
-    found.append(pattern_id)
-  require(len(found) == len(allowed_ids) and set(found) == allowed_ids, "missing or duplicate critic part verdicts")
+    with assess(verdict, unit is not None):
+      pattern_id = verdict.get("pattern_id")
+      require(pattern_id in allowed_ids, "critic references unknown pattern")
+      require(counts[pattern_id] == 1, "duplicate critic verdict")
+      require(verdict.get("verdict") in {"CONFIRMED", "REFUTED", "UNCERTAIN"}, "invalid critic verdict decision")
+      evidence = evidence_list(verdict)
+      normalized = []
+      for entry in evidence:
+        require(isinstance(entry, dict), "critic evidence entry must be an object")
+        if "source_line" in entry:
+          normalized.append(normalize_evidence(entry, item, canonical))
+        else:
+          require(isinstance(entry.get("path"), str) and isinstance(entry.get("quote"), str) and bool(entry["quote"].strip()), "critic evidence requires source or path/quote")
+          path = Path(entry["path"]).resolve()
+          try:
+            matches = path.is_file() and entry["quote"] in path.read_text(encoding="utf-8")
+          except UnicodeDecodeError:
+            raise Invalid("critic evidence is not UTF-8 text") from None
+          require(matches, "critic evidence quote does not match local file")
+          normalized.append(entry)
+      actions = {event["event_key"] for event in patterns[pattern_id].get("action_events", [])}
+      require(not actions or any((action := finding_action(entry, canonical)) and action["event_key"] in actions
+                                 for entry in normalized if "source_line" in entry),
+              f"critic verdict must cite an original action for {pattern_id}")
+      verdict["evidence"] = normalized
+  missing = sorted(allowed_ids - counts.keys())
+  if missing and unit is not None:
+    unit["missing_verdicts"] = missing
 
 
-def check_tracking_shape(report):
+def check_tracking_shape(report, fixes=None):
   """Each tracking observation names its change, and carries structured evidence unless it is unreviewed.
 
   Without a change id the observation key becomes "...|None"; without evidence there is no event to key.
   Both used to pass here and then made ingest refuse the whole run.
   """
-  observations = report.get("tracking_observations")
-  if observations is None:
-    return
-  require(isinstance(observations, list), "tracking_observations must be an array")
-  errors = []
-  for index, obs in enumerate(observations):
-    if not isinstance(obs, dict):
-      errors.append(f"tracking_observations[{index}] is not an object")
-      continue
+  for index, obs in enumerate(report.get("tracking_observations", [])):
     name = f"tracking_observations[{index}] (issue_id={obs.get('issue_id')}, change_id={obs.get('change_id')})"
     if not (isinstance(obs.get("change_id"), str) and obs["change_id"].strip()):
-      errors.append(f"{name}: change_id is missing or null")
+      flag(obs, f"{name}: change_id is missing or null")
     evidence = obs.get("evidence")
     if obs.get("outcome") == "unreviewed" and evidence in (None, []):
       continue
+    if isinstance(evidence, dict):
+      evidence = obs["evidence"] = [evidence]
+      if fixes is not None:
+        fixes.append({"rule": "evidence-list", "record_id": obs.get("change_id")})
     points = evidence if isinstance(evidence, list) else None
     if not points:
-      errors.append(f"{name}: evidence must be a nonempty list of {{session, source_line, quote}} unless the outcome is unreviewed")
+      flag(obs, f"{name}: evidence must be a nonempty list of {{session, source_line, quote}} unless the outcome is unreviewed")
     elif not all(isinstance(point, dict) and isinstance(point.get("session"), str) and point["session"].strip()
                  and isinstance(point.get("source_line"), int) and not isinstance(point["source_line"], bool) and point["source_line"] >= 1
                  and isinstance(point.get("quote"), str) and point["quote"].strip() for point in points):
-      errors.append(f"{name}: every evidence entry needs session, a positive integer source_line and a quote")
+      flag(obs, f"{name}: every evidence entry needs session, a positive integer source_line and a quote")
     else:
       # 沒有 role 就分不出哪些是事件、哪些是佐證；補救動作會被各算一個事件（11-04 搜尋輸出過大：人工 22、程式 29）。
       unroled = [position for position, point in enumerate(points) if point.get("role") not in EVIDENCE_ROLES]
-      errors.extend(f"{name}: evidence[{position}] role must be 'action' or 'context'" for position in unroled)
+      for position in unroled:
+        flag(obs, f"{name}: evidence[{position}] role must be 'action' or 'context'")
       if not unroled and obs.get("outcome") != "unreviewed" and not any(point["role"] == "action" for point in points):
-        errors.append(f"{name}: needs at least one evidence with role 'action' (the mistaken or followed action itself)")
-  shown = errors[:ACCOUNTING_ERROR_CAP]
-  require(not errors, "; ".join(shown + ([f"(+{len(errors) - len(shown)} more tracking observation errors)"] if len(errors) > len(shown) else [])))
+        flag(obs, f"{name}: needs at least one evidence with role 'action' (the mistaken or followed action itself)")
 
 
 FINDING_ROLES = {"requirement", "action", "result", "context", "retelling", "counterevidence"}
@@ -5798,12 +5768,13 @@ def index_incidents(report, records):
     report["incidents"] = sorted(incidents.values(), key=lambda event: (event["session"], event["source_line"], event["event_key"]))
 
 
-def finding_incidents(report, records, item, stage, canonical, parents, assigned):
-  source = {record["id"]: record for path in item.get("input_reports", []) for record in report_records(load(path))}
+def finding_incidents(report, records, source, stage, canonical, parents, assigned):
   for record in records:
     for key in ("action_events", "pending_actions", "source_counterevidence"):
       record.pop(key, None)
     refs = _entry_refs(record, "source_record_ids" if stage == "cross" else "source_finding_ids")
+    if record.get("unconfirmed"):
+      continue
     inputs = [source[ref] for ref in refs or []] if stage != "reading" else []
     if inputs:
       if not any("action_events" in row for row in inputs):
@@ -5814,7 +5785,9 @@ def finding_incidents(report, records, item, stage, canonical, parents, assigned
       counterevidence = [claim for row in inputs for claim in row.get("source_counterevidence", [])]
     elif any("role" in point for point in record["evidence"]):
       evidence = record["evidence"]
-      require(all(point.get("role") in FINDING_ROLES for point in evidence), "invalid finding evidence role")
+      if not all(point.get("role") in FINDING_ROLES for point in evidence):
+        flag(record, "invalid finding evidence role")
+        continue
       actions = [event for point in evidence if point["role"] == "action"
                  if (event := finding_action(point, canonical, assigned)) is not None]
       counterevidence = ([{"source_record_id": record["id"], "value": record["counterevidence"]}]
@@ -5847,54 +5820,92 @@ def finding_incidents(report, records, item, stage, canonical, parents, assigned
   index_incidents(report, records)
 
 
-def check_report(report, item, stage, canonical, *, plan=None, assigned=None):
-  require(isinstance(report, dict), "report must be an object")
-  require(report.get("status") == "complete", "report is missing, partial, or failed")
-  require(report.get("unit") == item["unit"] and report.get("session") == item.get("session", "cross-session"), "report identity mismatch")
-  if report.get("source_document") is not None and item.get("source_document"):
-    require(Path(report["source_document"]).resolve() == Path(item["source_document"]).resolve(), "report source document mismatch")
-  record_key = "findings" if stage == "reading" else "patterns" if stage in {"session-merge", "cross"} else "findings" if "findings" in report else "verdicts"
-  require(isinstance(report.get(record_key), list), record_key + " must be an array; missing/null is not zero")
-  require(not report.get("overflow"), "overflow requires partial coverage")
-  if stage != "verify":
-    try:
-      check_tracking_shape(report)
-    except Invalid as shape:
-      # A repair round is scarce: name the unmatched quotes along with the field errors, not one round later.
-      raise Invalid("; ".join([str(shape), *unmatched_quotes(report, item, canonical)])) from None
+def check_report(report, item, stage, canonical, *, plan=None, assigned=None, unit=None):
+  name = item["unit"]
+  receipt = unit if unit is not None else {"auto_corrections": []}
+  fixes = receipt.setdefault("auto_corrections", [])
   normalized = copy.deepcopy(report)
   normalized.pop("subagent_adoptions", None)
-  all_records = report_records(normalized)
-  ids = [r.get("id") for r in all_records]
-  unprefixed = [key for key in ids if not (isinstance(key, str) and (key.startswith(item["unit"] + "-") or key.startswith(item["unit"] + ":")
-                                                                    or (stage == "cross" and re.fullmatch(r"P\d+|S\d+|L\d+", key))))]
-  require(not unprefixed, f"record id must have full unit prefix {item['unit']}: {unprefixed[:ACCOUNTING_ERROR_CAP]}")
-  require(len(ids) == len(set(ids)), "duplicate output record ids")
-  if stage == "reading":
-    normalize_record_evidence(all_records, item, canonical)
-  elif stage in {"session-merge", "cross"}:
-    check_dispositions(normalized, item, stage)
-    normalize_record_evidence(all_records, item, canonical)
-  else:
-    verify_verdicts(normalized, item, canonical)
-  if stage != "verify":
-    parents = {child["session"]: child["parent_session"] for child in (plan or {}).get("subagents", [])}
-    finding_incidents(normalized, all_records, item, stage, canonical, parents, assigned)
+  primary = "findings" if stage == "reading" else "patterns"
+  if stage == "verify":
+    primary = "verdicts" if "verdicts" in report else "findings"
+    require(report.get("status") == "complete" and not report.get("overflow"),
+            "critic report is incomplete, failed or overflowing")
+  require(report.get("status") == "complete" or report.get(primary), "report is missing, partial, or failed")
+  require(report.get(primary) is not None, primary + " missing/null is not zero")
+  for key in ("findings", "patterns", "secondary_patterns", "low_harm_deferred", "verdicts",
+              "tracking_observations", "dispositions", "tracking_dispositions"):
+    if key not in normalized:
+      continue
+    rows = normalized[key]
+    if isinstance(rows, dict):
+      rows = [rows]
+      fixes.append({"rule": "wrap-in-list", "field": key})
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+      flag(normalized, key + " requires an array of objects")
+      rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+      require(key != primary or rows, key + " has no readable records")
+    normalized[key] = rows
+  if report.get("status") != "complete" or report.get("overflow"):
+    flag(normalized, "partial or overflowing report")
+    normalized["status"] = "complete"
+  if report.get("source_document") and item.get("source_document") and report["source_document"] != item["source_document"]:
+    flag(normalized, "report source document mismatch")
+  if stage == "verify":
+    verify_verdicts(normalized, item, canonical, unit)
+    return normalized
+  records = report_records(normalized)
+  seen = {}
+  reserved = {row["id"].strip() for row in records if isinstance(row.get("id"), str)}
+  for index, record in enumerate(records, 1):
+    raw = record.get("id")
+    key = raw.strip() if isinstance(raw, str) else ""
+    if key and not key.startswith((name + "-", name + ":")) and not (stage == "cross" and re.fullmatch(r"[PSL]\d+", key)):
+      key = name + "-" + key
+      fixes.append({"rule": "unit-prefix", "from": raw, "record_id": key})
+    if not key or key in seen:
+      flag(record, "duplicate or missing record id")
+      if key in seen:
+        flag(seen[key], "duplicate record id")
+      key = f"{name}-unknown-{index}"
+      while key in seen or key in reserved or key.removeprefix(name + "-") in reserved:
+        key += "-"
+    record["id"] = key
+    seen[key] = record
+  check_tracking_shape(normalized, fixes)
+  sources = {}
+  if stage != "reading":
+    for record in records:
+      for key in ("source_record_ids", "source_finding_ids", "current_check_paths", "source_sessions"):
+        value = record.get(key, [])
+        if isinstance(value, str) and value.strip():
+          record[key] = [value]
+          fixes.append({"rule": "wrap-in-list", "field": key, "record_id": record["id"]})
+        elif not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+          flag(record, key + " must be a list of strings")
+          record[key] = []
+    sources = check_dispositions(normalized, item, stage, collect=unit is not None)
+  # A repair round is scarce: name the unmatched quotes along with the field errors, not one round later.
+  normalize_record_evidence(records, item, canonical, receipt, plan)
+  parents = {child["session"]: child["parent_session"] for child in (plan or {}).get("subagents", [])}
+  finding_incidents(normalized, records, sources, stage, canonical, parents, assigned)
   return normalized
 
 
-def critic_input_paths(item):
+def critic_index(patterns):
+  return [{"id": row["id"], "observation": row.get("observation"), "sessions": len(row.get("source_sessions", [])),
+           "matched_issue_id": row.get("matched_issue_id"), "current_check_paths": row.get("current_check_paths", [])}
+          for row in patterns]
+
+
+def critic_input_paths(item, cross=None):
   if not item.get("slice_path"):
     return item["input_reports"]
-  cross = load(item["input_reports"][0])
+  cross = cross or load(item["input_reports"][0])
   assigned = set(item["pattern_ids"])
   selected = [row for row in cross["patterns"] if row["id"] in assigned]
-  index = [{"id": row["id"], "observation": row.get("observation"),
-            "sessions": len(row.get("source_sessions", [])),
-            "matched_issue_id": row.get("matched_issue_id"),
-            "current_check_paths": row.get("current_check_paths", [])} for row in cross["patterns"]]
   require(load(item["slice_path"])["patterns"] == selected, "critic slice differs from assigned full patterns")
-  require(load(item["index_path"]) == index, "critic index differs from full primary index")
+  require(load(item["index_path"]) == critic_index(cross["patterns"]), "critic index differs from full primary index")
   return [item["slice_path"], item["index_path"]]
 
 
@@ -5947,50 +5958,69 @@ def critic_required_lines(path, primary_only=False):
   return {n for n, line in enumerate(lines, 1) if line.strip()}
 
 
-def critic_read_errors(agent, item, report, canonical, plan, reuse=False):
+def critic_read_errors(agent, item, report, canonical, plan, reuse=False, *, collect=False):
   errors = []
   primary_only = not item.get("slice_path")
-  for path in critic_input_paths(item):
+  read = False
+  # verify_parts_context already compared the slice and index to the full report before reading seat receipts.
+  paths = [item["slice_path"], item["index_path"]] if not primary_only else item["input_reports"]
+  for path in paths:
     required = critic_required_lines(path, primary_only=primary_only)
-    if required - read_lines(agent, path):
+    seen = read_lines(agent, path)
+    read |= bool(required & seen)
+    if required - seen:
       errors.append("critic did not read assigned verify input fully")
+  if collect:
+    require(read, "critic did not read assigned verify input")
+    for error in errors:
+      flag(report, error)
+      for row in report.get("verdicts", report.get("findings", [])):
+        flag(row, error)
   documents = {s["session"]: Path(s["document"]).resolve() for s in plan["sessions"]}
   verdicts = report.get("verdicts", report.get("findings", []))
   for verdict in verdicts:
-    if not any("source_line" in e for e in evidence_list(verdict)):
-      errors.append("critic verdict requires canonical source evidence")
-    for evidence in evidence_list(verdict):
-      if "source_line" in evidence:
-        path = documents[evidence.get("session")]
-        quote = evidence["quote"]
-        esc1 = json.dumps(quote, ensure_ascii=False)[1:-1]
-        esc2 = json.dumps(esc1, ensure_ascii=False)[1:-1]
-        quotes = {quote, esc1, esc2}
-        if not any(op["name"] == "Read" and operation_path(op) == path and any(q in op["text"] for q in quotes) for op in agent["operations"]):
-          errors.append(f"critic source quote lacks its own successful Read evidence (pattern={verdict.get('pattern_id')}, session={evidence.get('session')}, source_line={evidence.get('source_line')}, quote={quote!r})")
+    if collect and verdict.get("unconfirmed"):
+      continue
+
+    def problem(message, verdict=verdict):
+      if collect:
+        flag(verdict, message)
+      errors.append(message)
+
+    sources = [point for point in evidence_list(verdict) if "source_line" in point]
+    if not sources:
+      problem("critic verdict requires canonical source evidence")
+    for evidence in sources:
+      path = documents.get(evidence.get("session"))
+      quote = evidence["quote"]
+      esc1 = json.dumps(quote, ensure_ascii=False)[1:-1]
+      esc2 = json.dumps(esc1, ensure_ascii=False)[1:-1]
+      quotes = {quote, esc1, esc2}
+      if not path or not any(op["name"] == "Read" and operation_path(op) == path and any(q in op["text"] for q in quotes) for op in agent["operations"]):
+        problem(f"critic source quote lacks its own successful Read evidence (pattern={verdict.get('pattern_id')}, session={evidence.get('session')}, source_line={evidence.get('source_line')}, quote={quote!r})")
     if (item["unit"] == "verify-current" or re.fullmatch(r"verify-current-p\d+", item["unit"])) and verdict["verdict"] != "UNCERTAIN":
       current = verdict.get("current_evidence", [])
       if not isinstance(current, list) or not current:
-        errors.append(f"current-state verdict lacks current evidence (pattern={verdict.get('pattern_id')})")
+        problem(f"current-state verdict lacks current evidence (pattern={verdict.get('pattern_id')})")
         continue
       run_root = Path(item["input_reports"][0]).resolve().parent.parent if item.get("input_reports") else None
       for evidence in current:
         if not isinstance(evidence, dict) or not isinstance(evidence.get("path"), str) or not evidence["path"].strip():
-          errors.append(f"current-state evidence lacks matching successful Read (pattern={verdict.get('pattern_id')}, path=invalid)")
+          problem(f"current-state evidence lacks matching successful Read (pattern={verdict.get('pattern_id')}, path=invalid)")
           continue
         path = Path(evidence["path"]).expanduser().resolve()
         line = evidence.get("line")
         valid_line = type(line) is int and line >= 1
         inside_run = run_root is not None and path.is_relative_to(run_root)
-        if reuse:
-          ok = valid_line and (line in read_lines(agent, path) if inside_run else line in transcript_read_lines(agent, path))
-        elif inside_run:
-          ok = path.is_file() and valid_line and line in read_lines(agent, path)
-        else:
-          # External workspace files can shift concurrently between the critic's Read and main's validate call.
-          ok = path.is_file() and valid_line and line in transcript_read_lines(agent, path)
+        # External workspace files can shift concurrently between the critic's Read and main's validate call.
+        lines = read_lines if inside_run else transcript_read_lines
+        try:
+          ok = valid_line and (path.is_file() or (reuse and not inside_run)) and line in lines(agent, path)
+        except (OSError, UnicodeDecodeError):
+          problem(f"current-state evidence is not readable text (pattern={verdict.get('pattern_id')})")
+          continue
         if not ok:
-          errors.append(f"current-state evidence lacks matching successful Read (pattern={verdict.get('pattern_id')}, path={path})")
+          problem(f"current-state evidence lacks matching successful Read (pattern={verdict.get('pattern_id')}, path={path})")
   return errors
 
 
@@ -6026,8 +6056,6 @@ def verify_parts_context(manifest_path, run, require_outputs=True, require_slice
     pattern_ids = part.get("pattern_ids")
     require(isinstance(pattern_ids, list) and all(isinstance(key, str) and key for key in pattern_ids),
             "critic part pattern_ids must be nonempty strings")
-    require(len(pattern_ids) == len(set(pattern_ids)), "duplicate critic part pattern id")
-    require(not set(pattern_ids) & set(all_ids), "critic part pattern ids overlap")
     all_ids.extend(pattern_ids)
     slice_fields = {}
     has_slice = part.get("slice_path") is not None or part.get("index_path") is not None
@@ -6038,8 +6066,8 @@ def verify_parts_context(manifest_path, run, require_outputs=True, require_slice
         value = Path(part.get(field, "")).expanduser().resolve()
         require(value.is_file() and value.is_relative_to(run), "critic " + field + " outside run or missing")
         slice_fields[field] = str(value)
-    elif require_slices:
-      require(False, "critic parts require slice_path and index_path")
+    elif require_slices or source_split:
+      raise Invalid("critic parts require slice_path and index_path")
     normalized.append({"unit": part["unit"], "report_path": report_path,
                        "transcript_dirs": transcript_dirs, "pattern_ids": pattern_ids, **slice_fields})
   cross_path = validated_path(run, "cross-session")
@@ -6049,168 +6077,99 @@ def verify_parts_context(manifest_path, run, require_outputs=True, require_slice
   require(all(isinstance(key, str) and key for key in expected), "cross report contains invalid pattern id")
   require(set(all_ids) == expected and len(all_ids) == len(expected), "critic parts must cover every pattern exactly once")
   for part in normalized:
-    critic_input_paths({**part, "input_reports": [str(cross_path)]})
-  require(not source_split or all("slice_path" in part for part in normalized), "split source parts require slices")
+    critic_input_paths({**part, "input_reports": [str(cross_path)]}, cross)
   return {"manifest": data, "parts": normalized, "cross": cross, "path": path, "source_split": source_split}
 
 
-def verify_source_part_items(source_item, context, run):
+def verify_parts_items(base, context, run):
   # 2026-12-21: 65 primary items put 1.48M characters in the single source seat's required read, where 1.49M had
   # already degraded a merge seat. Split runs give each source seat the same slice as its current-state twin.
+  common = {key: value for key, value in base.items() if key != "primary_read_range"}
   items = []
   for part in context["parts"]:
-    unit = part["unit"].replace("verify-current-", "verify-source-")
-    item = {key: value for key, value in source_item.items() if key != "primary_read_range"}
-    item.update({"unit": unit, "report_path": str(run / "reports" / (unit + ".json")), "pattern_ids": part["pattern_ids"],
-                 "slice_path": part["slice_path"], "index_path": part["index_path"]})
-    items.append(item)
+    name = part["unit"].replace("verify-current", base["unit"])
+    target = part["report_path"] if name == part["unit"] else run / "reports" / (name + ".json")
+    items.append({**common, "unit": name, "report_path": str(target),
+                  **{key: part[key] for key in ("pattern_ids", "slice_path", "index_path") if key in part}})
   return items
 
 
-def validate_verify_source(args, plan, run, canonical):
-  item = next(item for item in stage_items(plan, run, "verify", enforce=False) if item["unit"] == "verify-source")
-  agents = transcript_agents(args.transcript_dir)
-  result = {"unit": item["unit"], "pass": False, "errors": []}
-  try:
-    agent, target, original = report_writer(agents, item)
-    require(target == Path(item["report_path"]).resolve(), "verify-source report path differs from stage item")
-
-    report = check_report(original, item, "verify", canonical)
-    errors = critic_read_errors(agent, item, report, canonical, plan)
-    require(not errors, "; ".join(errors))
-    destination = validated_path(run, item["unit"])
-    save(destination, report)
-    result.update({"pass": True, "agent": agent["path"], "actual_report_path": str(target),
-                   "validated_path": str(destination), "original_report": original, "report": report,
-                   "transcript_dirs": list(args.transcript_dir)})
-  except (OSError, ValueError, KeyError, TypeError) as error:
-    result["errors"].append(str(error))
-  return result
+def validation_receipt(plan, run, stage, units, pending=None):
+  pending = open_items(units) if pending is None else pending
+  passed = sum(unit["pass"] for unit in units)
+  counts = {"expected": len(units), "passed": passed, "failed": len(units) - passed}
+  if not stage.endswith("-parts"):
+    counts["auto_corrected"] = sum(len(u.get("auto_corrections", [])) for u in units)
+  return {"schema_version": 1, "run_id": plan["run_id"], "stage": stage, "binding": binding(plan, run),
+          "pass": bool(passed) or (stage == "session-merge" and not units), "units": units, "open_items": pending,
+          "counts": counts, "reusable_units": [u["unit"] for u in units if u["pass"] and not u["errors"]]}
 
 
-def validate_verify_source_parts(args, plan, run, canonical, context):
-  """Validate each split source seat on its slice, then merge them into the one verify-source result downstream reads."""
-  base = next(item for item in stage_items(plan, run, "verify", enforce=False) if item["unit"] == "verify-source")
-  previous_path = run / "validation-verify-source-parts.json"
-  previous = load(previous_path) if previous_path.exists() else {}
-  units = []
-  union = []
-  writers = []
-  for item in verify_source_part_items(base, context, run):
-    prior = next((unit for unit in previous.get("units", []) if unit.get("unit") == item["unit"]), {})
-    transcript_dirs = list(dict.fromkeys(prior.get("transcript_dirs", []) + [str(Path(value).expanduser().resolve())
-                                                                             for value in args.transcript_dir]))
-    result = {"unit": item["unit"], "pass": False, "errors": [], "transcript_dirs": transcript_dirs}
-    try:
-      agent, target, original = report_writer(transcript_agents(transcript_dirs), item)
-      writers.append(agent["path"])
-      require(target == Path(item["report_path"]).resolve(), "source part report path differs from stage item")
-      report = check_report(original, item, "verify", canonical)
-      result["errors"].extend(critic_read_errors(agent, item, report, canonical, plan))
-      require(not result["errors"], "; ".join(result["errors"]))
-      destination = validated_path(run, item["unit"])
-      save(destination, report)
-      result.update({"pass": True, "agent": agent["path"], "actual_report_path": str(target),
-                     "validated_path": str(destination), "original_report": original, "report": report})
-      union.extend(report.get("verdicts", report.get("findings", [])))
-    except (OSError, ValueError, KeyError, TypeError) as error:
-      if not result["errors"]:
-        result["errors"].append(str(error))
-    units.append(result)
-  counts = {"expected": len(units), "passed": sum(unit["pass"] for unit in units), "failed": sum(not unit["pass"] for unit in units)}
-  validation = {"schema_version": 1, "run_id": plan["run_id"], "stage": "verify-source-parts", "pass": counts["failed"] == 0,
-                "binding": binding(plan, run), "critic_parts_manifest": str(context["path"]), "units": units, "counts": counts}
-  save(previous_path, validation)
-  summary = [{"unit": unit["unit"], "pass": unit["pass"], "errors": unit["errors"]} for unit in units]
-  if counts["failed"]:
-    return {"unit": "verify-source", "pass": False, "errors": ["source part validation failed"], "agents": writers,
-            "critic_parts_validation": str(previous_path), "part_units": summary}
-  combined = {"session": "cross-session", "unit": "verify-source", "status": "complete", "verdicts": union}
-  check_report(combined, {"session": "cross-session", "unit": "verify-source", "input_reports": [str(validated_path(run, "cross-session"))]},
-               "verify", canonical)
-  destination = validated_path(run, "verify-source")
-  save(destination, combined)
-  return {"unit": "verify-source", "pass": True, "errors": [], "agents": writers, "actual_report_path": str(destination),
-          "validated_path": str(destination), "original_report": combined, "report": combined,
-          "critic_parts_validation": str(previous_path), "part_units": summary}
-
-
-def validate_verify_parts(args, plan, run, canonical, source_unit, targets):
+def validate_verify_parts(args, plan, run, canonical, items):
   context = verify_parts_context(args.critic_parts, run, require_outputs=False,
                                  require_slices=not (run / "composition-validation.json").exists())
-  units = []
-  union = []
-  previous_path = run / "validation-verify-current-parts.json"
-  previous = load(previous_path) if previous_path.exists() else {}
-  for part in context["parts"]:
-    prior = next((unit for unit in previous.get("units", []) if unit.get("unit") == part["unit"]), {})
-    transcript_dirs = list(dict.fromkeys([str(path) for path in part["transcript_dirs"]]
-                                        + prior.get("transcript_dirs", []) + list(args.transcript_dir)))
-    item = {"session": "cross-session", "unit": part["unit"], "report_path": str(part["report_path"]),
-            "input_reports": [str(validated_path(run, "cross-session"))]}
-    item.update({key: part[key] for key in ("slice_path", "index_path", "pattern_ids") if key in part})
-    result = {"unit": part["unit"], "pass": False, "errors": [], "transcript_dirs": transcript_dirs}
-    try:
-      agents = transcript_agents(transcript_dirs)
-      agent, target, original = report_writer(agents, item)
-      require(target == part["report_path"], "critic part report path differs from manifest")
-      independent_critics(source_unit, agent["path"])
-      report = check_report(original, item, "verify", canonical)
-      verdicts = report.get("verdicts", report.get("findings", []))
-      require({row.get("pattern_id") for row in verdicts} == set(part["pattern_ids"]), "critic part verdicts differ from assigned patterns")
-      result["errors"].extend(critic_read_errors(agent, item, report, canonical, plan))
-      require(not result["errors"], "; ".join(result["errors"]))
-      destination = validated_path(run, part["unit"])
-      save(destination, report)
-      result.update({"pass": True, "agent": agent["path"], "actual_report_path": str(target),
+  targets = verification_targets(run)
+  formal = run / "validation-verify.json"
+  critics, pending, summary = [], [], []
+  for base in items:
+    name = base["unit"]
+    current = name == "verify-current"
+    split = current or context["source_split"]
+    seats = verify_parts_items(base, context, run) if split else [base]
+    path = run / f"validation-{name}-parts.json" if split else formal
+    previous = load(path) if path.exists() else {}
+    prior_units = {u["unit"]: u for u in previous.get("units", [])} if previous.get("binding") == binding(plan, run) else {}
+    units = []
+    for index, item in enumerate(seats):
+      prior = prior_units.get(item["unit"], {})
+      dirs = context["parts"][index]["transcript_dirs"] if current else []
+      paths = list(dict.fromkeys([*map(str, dirs), *prior.get("transcript_dirs", []), *args.transcript_dir]))
+      unit = {"unit": item["unit"], "pass": False, "errors": [], "transcript_dirs": paths, "auto_corrections": []}
+      try:
+        if not split and prior.get("pass") and not prior["errors"] and previous.get("verification_targets") == targets:
+          checked_report(run, prior)
+          units.append(prior)
+          continue
+        agent, target, original = report_writer(transcript_agents(paths), item, unit["auto_corrections"])
+        require(target == Path(item["report_path"]).resolve(), "critic report path differs from assignment")
+        if current and critics[0]["pass"]:
+          independent_critics(critics[0], agent["path"])
+        report = check_report(original, item, "verify", canonical, unit=unit)
+        # A previously verified workspace file may have been moved. The critic still needs its own read receipt.
+        reuse = prior.get("pass") and not prior["errors"] and prior["agent"] == agent["path"] and prior["original_report"] == original
+        critic_read_errors(agent, item, report, canonical, plan, reuse=reuse, collect=True)
+        destination = validated_path(run, item["unit"])
+        atomic_json(destination, report)
+        unit.update({"pass": True, "agent": agent["path"], "actual_report_path": str(target),
                      "validated_path": str(destination), "original_report": original, "report": report})
-      union.extend(verdicts)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-      if not result["errors"]:
-        result["errors"].append(str(error))
-      if prior.get("pass") is True:
-        with suppress(OSError, ValueError, KeyError, TypeError):
-          agents = transcript_agents(transcript_dirs)
-          agent, _, _ = report_writer(agents, item)
-          if Path(agent["path"]).resolve() == Path(prior["agent"]).resolve():
-            independent_critics(source_unit, prior["agent"])
-            verify_part_reuse(plan, run, context, prior)
-            result = {**prior, "transcript_dirs": transcript_dirs}
-            union.extend(prior["report"].get("verdicts", prior["report"].get("findings", [])))
-    units.append(result)
-  counts = {"expected": len(units), "passed": sum(unit["pass"] for unit in units), "failed": sum(not unit["pass"] for unit in units)}
+      except (OSError, ValueError, KeyError, TypeError) as error:
+        unit["errors"].append(str(error))
+      units.append(unit)
+    # Split source seats may fail one slice. Keep independent results and only resend the affected slices.
+    validation = validation_receipt(plan, run, name + "-parts", units)
+    pending.extend(validation["open_items"])
+    if not split:
+      critics.append(units[0])
+      continue
+    validation.update(critic_parts_manifest=str(context["path"]), manifest=context["manifest"])
+    summary.extend({k: u[k] for k in ("unit", "pass", "errors")} for u in units)
+    accepted = [u for u in units if u["pass"]]
+    unit = {"unit": name, "pass": bool(accepted), "errors": [e for u in units for e in u["errors"]],
+            "agents": [u["agent"] for u in accepted], "critic_parts_validation": str(path)}
+    if accepted:
+      rows = [v for u in accepted for v in u["report"].get("verdicts", u["report"].get("findings", []))]
+      combined = {"session": "cross-session", "unit": name, "status": "complete", "verdicts": rows}
+      destination = validated_path(run, name)
+      atomic_json(destination, combined)
+      validation.update(validated_path=str(destination), report=combined)
+      unit.update(actual_report_path=str(destination), validated_path=str(destination), original_report=combined, report=combined)
+    atomic_json(path, validation)
+    critics.append(unit)
   require(targets == verification_targets(run), "verify input changed during validation")
-  validation = {"schema_version": 1, "run_id": plan["run_id"], "stage": "verify-current-parts", "pass": counts["failed"] == 0,
-                "binding": binding(plan, run), "critic_parts_manifest": str(context["path"]), "manifest": context["manifest"],
-                "units": units, "counts": counts, "reusable_units": [unit["unit"] for unit in units if unit["pass"]]}
-  if counts["failed"]:
-    validation["errors"] = [error for unit in units for error in unit["errors"]]
-    save(run / "validation-verify-current-parts.json", validation)
-    formal = {"schema_version": 1, "run_id": plan["run_id"], "stage": "verify", "pass": False,
-              "binding": binding(plan, run), "verification_targets": targets, "units": [source_unit, {"unit": "verify-current", "pass": False,
-              "errors": ["critic part validation failed"]}],
-              "counts": {"expected": 2, "passed": int(source_unit.get("pass") is True), "failed": 1, "auto_corrected": 0},
-              "reusable_units": ["verify-source"] if source_unit.get("pass") else []}
-    save(run / "validation-verify.json", formal)
-    return {"pass": False, "validation_path": str(run / "validation-verify-current-parts.json"),
-            "counts": counts, "units": source_unit.get("part_units", []) + [{"unit": unit["unit"], "pass": unit["pass"], "errors": unit["errors"]} for unit in units]}
-  combined = {"session": "cross-session", "unit": "verify-current", "status": "complete", "verdicts": union}
-  check_report(combined, {"session": "cross-session", "unit": "verify-current", "input_reports": [str(validated_path(run, "cross-session"))]}, "verify", canonical)
-  destination = validated_path(run, "verify-current")
-  save(destination, combined)
-  validation.update({"validated_path": str(destination), "report": combined})
-  save(run / "validation-verify-current-parts.json", validation)
-  current_unit = {"unit": "verify-current", "pass": True, "errors": [], "actual_report_path": str(destination),
-                  "validated_path": str(destination), "original_report": combined, "report": combined,
-                  "critic_parts_validation": str(run / "validation-verify-current-parts.json")}
-  source_passed = source_unit.get("pass") is True
-  formal = {"schema_version": 1, "run_id": plan["run_id"], "stage": "verify", "pass": source_passed, "binding": binding(plan, run),
-            "verification_targets": targets, "units": [source_unit, current_unit],
-            "counts": {"expected": 2, "passed": 1 + int(source_passed), "failed": int(not source_passed), "auto_corrected": 0},
-            "reusable_units": ["verify-source", "verify-current"] if source_passed else ["verify-current"]}
-  save(run / "validation-verify.json", formal)
-  return {"pass": source_passed, "validation_path": str(run / "validation-verify-current-parts.json"), "validated_path": str(destination),
-          "counts": counts, "units": source_unit.get("part_units", []) + [{"unit": unit["unit"], "pass": unit["pass"], "errors": unit["errors"]} for unit in units]}
+  result = validation_receipt(plan, run, "verify", critics, pending)
+  atomic_json(formal, {**result, "verification_targets": targets})
+  return {"pass": result["pass"], "validation_path": str(path), "counts": validation["counts"], "units": summary,
+          "open_items": pending, **({"validated_path": validation["validated_path"]} if validation["pass"] else {})}
 
 
 CHANGE_KINDS = ("rule", "skill", "command", "hook", "script")
@@ -6520,6 +6479,8 @@ def tracking_assessment(event, opportunity, behavior):
 
 
 def tracking_by_action(observation):
+  if observation.get("unconfirmed"):
+    return
   evidence = observation.get("evidence") or []
   if isinstance(evidence, dict):
     evidence = [evidence]
@@ -6552,18 +6513,22 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
   if tracking.is_file():
     with suppress(ValueError, OSError):
       context = load(tracking)
-  orphans = []
   normalized = []
   for index, observation in enumerate(observations):
+    if observation.get("unconfirmed"):
+      observation["events"] = []
+      normalized.append(observation)
+      continue
     structured = "opportunity" in observation or "behavior" in observation
     opportunity = observation.get("opportunity")
     behavior = observation.get("behavior")
     if structured:
-      require(opportunity in TRACKING_OPPORTUNITIES and behavior in TRACKING_BEHAVIORS,
-              "tracking observation requires separate opportunity and behavior")
-      if opportunity in ("exception", "no_opportunity"):
-        require(isinstance(observation.get("reason"), str) and observation["reason"].strip(),
-                "tracking exception or lack of opportunity requires a reason")
+      with assess(observation):
+        require(opportunity in TRACKING_OPPORTUNITIES and behavior in TRACKING_BEHAVIORS,
+                "tracking observation requires separate opportunity and behavior")
+        if opportunity in ("exception", "no_opportunity"):
+          require(isinstance(observation.get("reason"), str) and observation["reason"].strip(),
+                  "tracking exception or lack of opportunity requires a reason")
     evidence = observation.get("evidence") if isinstance(observation, dict) else None
     entries = [evidence] if isinstance(evidence, dict) else evidence if isinstance(evidence, list) else []
     if (not structured and plan.get("tracking_counts") is not None
@@ -6597,9 +6562,10 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
           unlocated.append(entry)
           continue
       elif structured and canonical is not None:
-        require(any(point["source_line"] == line and strict_match(point, quote_variants(entry["quote"]))
-                    for point in canonical.get(session, [])),
-                f"tracking context quote does not match the cited source line: [line={line}] {str(entry['quote'])[:200]!r}")
+        with assess(observation):
+          require(any(point["source_line"] == line and strict_match(point, quote_variants(entry["quote"]))
+                      for point in canonical.get(session, [])),
+                  f"tracking context quote does not match the cited source line: [line={line}] {str(entry['quote'])[:200]!r}")
       original = sources.get(session, "")
       source_file = snapshots.get(session, "") if frozen_only or (structured and snapshot_path.is_file()) else original
       # 2026-12-21: after the step-4 cleanup removed the snapshot, every event fell back to "unchecked" without a word
@@ -6645,7 +6611,7 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
     for position, entry, session, line in supports:
       mine = [action for action in actions if action[0] == session]
       if not mine:
-        orphans.append(f"tracking_observations[{index}] (issue_id={observation.get('issue_id')}, change_id={change_id}): "
+        flag(observation, f"tracking_observations[{index}] (issue_id={observation.get('issue_id')}, change_id={change_id}): "
                        f"context evidence[{position}] (session={session}, source_line={entry.get('source_line')}) "
                        "has no action in the same session")
         continue
@@ -6653,8 +6619,10 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
       home = max(earlier, key=lambda action: action[1]) if earlier else min(mine, key=lambda action: action[1])
       entry["event_key"] = home[2].get("event_key")
     # Always overwrite: an observation without action evidence must not keep events the model wrote itself.
-    observation["events"] = events
-    if structured and events:
+    # A failed context check can flag the observation after the initial shape check.
+    # Keep its citations together for repair. tracking_by_action ignores unconfirmed rows.
+    observation["events"] = [] if observation.get("unconfirmed") else events
+    if structured and observation["events"]:
       outcomes = {event["assessment"] if event["assessment"] in OBSERVED_OUTCOMES
                   else "not_applicable" if event["assessment"] in ("exception", "no_opportunity") else "unreviewed"
                   for event in events}
@@ -6673,9 +6641,6 @@ def add_event_evidence(report, item, plan, run, *, canonical=None, assigned=None
     if pending:
       normalized.append(pending)
   report["tracking_observations"] = normalized
-  shown = orphans[:ACCOUNTING_ERROR_CAP]
-  require(not orphans, "; ".join(shown + ([f"(+{len(orphans) - len(shown)} more context evidence without an action)"]
-                                          if len(orphans) > len(shown) else [])))
 
 
 def reading_approval_path(plan, run):
@@ -6743,36 +6708,41 @@ def validate(args):
   return validate_stage(args, plan, run)
 
 
+def open_items(units):
+  """Derive the repair list afresh so replacing a report also clears its old problems."""
+  pending = []
+  for unit in units:
+    report = unit.get("report", {})
+    rows = [report, *report_records(report)]
+    for key in ("verdicts", "tracking_observations", "tracking_dispositions", "dispositions", "rejected"):
+      if isinstance(report.get(key), list):
+        rows.extend(row for row in report[key] if isinstance(row, dict))
+    problems = {}
+    for key in unit.get("missing_verdicts", []):
+      problems["missing critic verdict for " + key] = [key]
+    for row in rows:
+      key = next((row.get(k) for k in ("pattern_id", "id", "observation_key", "change_id", "source_record_id",
+                                       "source_finding_id") if row.get(k)), None)
+      reasons = row.get("unconfirmed") or []
+      for reason in reasons if isinstance(reasons, list) else [reasons]:
+        problems.setdefault(str(reason), []).append(key)
+    errors = list(dict.fromkeys([*unit["errors"], *problems]))
+    unit["errors"] = sanitizer().redact_obj(errors)
+    if any(not error.startswith(QUOTE_MISS) for error in errors):
+      unit.pop("quote_failures", None)
+    for error in errors:
+      for key in problems.get(error, [None]):
+        step = "核對原始材料後修正這筆紀錄並重新驗收。" if key else "補讀指定材料、補交報告後重新驗收。"
+        pending.append({"unit": unit["unit"], "problem": error, "next_step": step,
+                        **({"record_id": key} if key else {})})
+  return sanitizer().redact_obj(pending)
+
+
 def validate_stage(args, plan, run):
-  canonical = canonical_for_plan(load(run / "canonical.json"), plan)
-  contract = binding(plan, run)
-  if args.stage == "verify" and args.critic_parts:
-    if (run / "composition-validation.json").exists():
-      prior_composition(plan, run)
-    else:
-      prior_validation(plan, run, "cross")
-    targets = verification_targets(run)
-    previous = {"units": []}
-    if (run / "validation-verify.json").exists():
-      with suppress(OSError, ValueError, KeyError, TypeError):
-        previous = prior_validation(plan, run, "verify", must_pass=False, check_parts=False)
-    source_unit = next((unit for unit in previous["units"] if unit["unit"] == "verify-source" and unit["pass"]), None)
-    split = verify_parts_context(args.critic_parts, run, require_outputs=False)["source_split"]
-    if source_unit is None:
-      if split:
-        source_unit = validate_verify_source_parts(args, plan, run, canonical,
-                                                   verify_parts_context(args.critic_parts, run, require_outputs=False))
-      else:
-        source_unit = validate_verify_source(args, plan, run, canonical)
-    # Split source seats may fail one slice; current parts still validate so a repair round resends only that slice.
-    require(split or source_unit.get("pass") is True, "verify-source must pass before verify-current parts")
-    source_passed = source_unit.get("pass") is True
-    save(run / "validation-verify.json", {"schema_version": 1, "run_id": plan["run_id"], "stage": "verify",
-      "pass": False, "binding": contract, "verification_targets": targets, "units": [source_unit],
-      "counts": {"expected": 1, "passed": int(source_passed), "failed": int(not source_passed), "auto_corrected": 0},
-      "reusable_units": ["verify-source"] if source_passed else []})
-    return validate_verify_parts(args, plan, run, canonical, source_unit, targets)
+  canonical = reading_canonical(plan, run) if plan.get("supplement") else canonical_for_plan(load(run / "canonical.json"), plan)
   items = stage_items(plan, run, args.stage)
+  if args.stage == "verify" and args.critic_parts:
+    return validate_verify_parts(args, plan, run, canonical, items)
   targets = verification_targets(run) if args.stage == "verify" else None
   agents = transcript_agents(args.transcript_dir)
   previous = None
@@ -6781,25 +6751,10 @@ def validate_stage(args, plan, run):
   original_sealed = False
   supplement = args.stage == "reading" and plan.get("supplement")
   if supplement:
-    receipt_path = run / "private/supplement-approval.json"
-    require(receipt_path.is_file(), "supplement reading requires its separate human confirmation")
-    receipt = load(receipt_path)
-    require(receipt.get("preview_id") == plan["preview_id"], "supplement confirmation receipt identity mismatch")
-    verify_reading_confirmation(plan, receipt.get("line"))
     previous = prior_validation(plan, run, "reading", must_pass=False)
     requested = set(supplement["requested"])
     original_units = {item["unit"] for item in items if item["session"] not in requested}
     inherited = {unit["unit"]: unit for unit in previous["units"] if unit["unit"] in original_units}
-    if requested.difference(canonical):
-      evidence = load(run / "private/subagent-evidence.json")
-      start, cutoff = (moment(plan[key]) for key in ("window_start", "cutoff"))
-      audit = sanitizer()
-      for session in plan["sessions"]:
-        key = session["session"]
-        if key in requested and key not in canonical:
-          events, _ = child_events(evidence[key], cutoff, start, audit)
-          require(render_events_body(events) == Path(session["document"]).read_bytes().decode("utf-8"), "supplement source changed")
-          canonical[key] = events
   elif args.stage == "reading" and (run / "supplement-plan.json").is_file():
     previous = prior_validation(plan, run, "reading")
     inherited = {unit["unit"]: unit for unit in previous["units"]}
@@ -6811,6 +6766,8 @@ def validate_stage(args, plan, run):
   authorizations, reuses, dispatch_gaps, attempt_by_unit = {}, {}, [], {}
   if managed:
     plan_path = Path(args.plan).resolve()
+    references = reading_reference_texts(plan)
+    verified_lines = set()
     for record in reading_attempts(reading_root(plan, run)):
       if record["plan_path"] == str(plan_path) and record["preview_id"] == plan["preview_id"]:
         authorizations.update((entry["item"]["unit"], (record, entry)) for entry in record["units"])
@@ -6839,8 +6796,10 @@ def validate_stage(args, plan, run):
         require(authorization, "reading not dispatched: " + (", ".join(dict.fromkeys(reasons)) or "no ownership or receipt"))
         record, entry = authorization
         attempt_by_unit[unit_id] = record["attempt"]
-        verify_reading_confirmation(plan, record["approval_line"])
-        require(reading_reference_texts(plan) == record["reference_texts"], "reading references changed since dispatch")
+        # A later approval cannot revive a dispatch whose own approval was withdrawn.
+        if record["approval_line"] not in verified_lines:
+          verify_reading_confirmation(plan, record["approval_line"])
+          verified_lines.add(record["approval_line"])
         session_events = canonical[item["session"]]
         item = entry["item"]
         view = entry.get("view", "full")
@@ -6852,56 +6811,50 @@ def validate_stage(args, plan, run):
                    else session_events[n]["text"][max(0, left):right]} for n, left, right in entry["spans"]]
         if not entry["full_unit"]:
           target_canonical = {**canonical, item["session"]: scoped}
-      agent, target, original = report_writer(agents, item)
+      corrections = []
+      agent, target, original = report_writer(agents, item, corrections)
+      unit["auto_corrections"] = corrections
       if managed:
         previous_writes = set(entry.get("previous_writes", []))
         returned = {f"{writer['path']}:{op['tool_id']}" for writer in agents for op in writer["operations"]
                     if (op["name"] in {"Write", "Edit"} and operation_path(op) == target) or
                     (writer is agent and op["name"] == "Bash" and (bash_report(op, item) or (None,))[0] == target)}
+        if not returned - previous_writes and previous:
+          # A retry can end without writing anything. The validated original was checked above.
+          prior = next((p for p in previous["units"] if p["unit"] == unit_id and p["pass"]), None)
+          if prior:
+            units.append(prior)
+            continue
         require(returned - previous_writes, "reading retry awaiting a new report receipt; prior failure was already used")
         unit.update(reading_returned=True, reading_writes=sorted(returned | previous_writes))
-      if args.stage == "reading":
+      assigned = None
+      if args.stage in ("session-merge", "cross"):
+        require(any(read_lines(agent, p) for p in item["input_reports"]), "writer did not read any assigned input report")
+      elif args.stage == "reading":
         writer, agent = agent, covering_editor(agents, agent, target, item)
-        read_gaps = reading_line_gaps(agent, item)
-        unit["read_gaps"] = read_gaps
-        unit["errors"].extend(f"unread lines: {gap['path']} ({len(gap['missing_lines'])})" for gap in read_gaps)
+        reading_line_gaps(agent, item, unit)
         unit["source_lookups"] = source_lookups(agent, item)
-      try:
-        assigned = None
-        if args.stage == "reading":
-          session = item["session"]
-          assigned = {session: scoped if managed else canonical[session]}
-        carried = merge_tracking_sources(plan, run, item) if item.get("tracking_note") else None
-        normalized = check_report(carry_tracking(original, carried) if carried else original, item, args.stage,
-                                  target_canonical, plan=plan, assigned=assigned)
-        if args.stage == "reading":
-          basis = next(s.get("rule_basis") for s in plan["sessions"] if s["session"] == item["session"])
-          if basis:
-            unit["rule_review"] = {**basis, **rule_review(agent, item, original, basis, assigned[item["session"]])}
-            normalized.pop("rule_review", None)
-        if args.stage in ("reading", "session-merge", "cross"):
-          add_event_evidence(normalized, item, plan, run, canonical=target_canonical, assigned=assigned)
-        if managed and entry.get("view") == "condensed":
-          lookups = {"operations": [op for editor in report_editors(agents, writer, target) for op in editor["operations"]]}
-          unit["errors"].extend(unseen_quotes(lookups, normalized, canonical[item["session"]], "condensed"))
-        if args.stage == "session-merge":
-          check_session_tracking(normalized, item, carried)
-        if args.stage == "cross":
-          check_tracking_accounting(normalized, item, tracking_change_owners(run))
-      except EvidenceErrors as misses:
-        normalized = None
-        unit["errors"].extend(failure["error"] for failure in misses.failures)
-        unit["quote_failures"] = quote_windows(misses.failures, plan)
-      if args.stage == "verify" and normalized is not None:
-        unit["errors"].extend(critic_read_errors(agent, item, normalized, canonical, plan))
-      require(not unit["errors"], "; ".join(unit["errors"]))
+        session = item["session"]
+        assigned = {session: scoped if managed else canonical[session]}
+      supplied = carry_tracking(original, run, item) if item.get("tracking_note") else original
+      normalized = check_report(supplied, item, args.stage, target_canonical, plan=plan, assigned=assigned, unit=unit)
+      if args.stage == "reading":
+        basis = next(s.get("rule_basis") for s in plan["sessions"] if s["session"] == item["session"])
+        if basis:
+          unit["rule_review"] = {**basis, **rule_review(agent, item, original, basis, assigned[item["session"]])}
+          normalized.pop("rule_review", None)
+      if args.stage in ("reading", "cross"):
+        add_event_evidence(normalized, item, plan, run, canonical=target_canonical, assigned=assigned)
+      if managed and entry.get("view") == "condensed":
+        lookups = {"operations": [op for editor in report_editors(agents, writer, target) for op in editor["operations"]]}
+        unseen_quotes(lookups, normalized, canonical[item["session"]], "condensed")
+      if args.stage == "cross":
+        assess_tracking(normalized, item, run)
+      if args.stage == "verify":
+        critic_read_errors(agent, item, normalized, canonical, plan, collect=True)
       suffix = "-slice" if managed and not entry["full_unit"] else ""
       destination = validated_path(run, item["unit"] + suffix)
-      save(destination, normalized)
-      corrections = [{"record_id": record.get("id"), "rule": e["correction"], "from": e["corrected_from"],
-                      "to": {"source_line": e["source_line"], "quote": e["quote"]}}
-                     for record in report_records(normalized) for e in record.get("evidence", [])
-                     if isinstance(e, dict) and "correction" in e]
+      atomic_json(destination, normalized)
       unit.update({"pass": True, "agent": agent["path"], "actual_report_path": str(target),
                    "validated_path": str(destination), "original_report": original, "report": normalized,
                    "auto_corrections": corrections})
@@ -6917,7 +6870,7 @@ def validate_stage(args, plan, run):
           load(Path(item["report_path"]))
         except ValueError as json_error:
           msg = f"{msg} (JSON parse error in {item['report_path']}: {json_error})"
-      if not unit["errors"]:
+      if not unit["errors"] or "did not read" in msg:
         unit["errors"].append(msg)
       # A reader that wrote its own report path but broke the JSON did return; counting it as unreturned
       # would hold the whole dispatch at awaiting-current-wave with no way to retry it.
@@ -6964,41 +6917,43 @@ def validate_stage(args, plan, run):
         independent_critics(source, current["agent"])
       except Invalid as error:
         units[1] = {"unit": "verify-current", "pass": False, "errors": [str(error)]}
-  success = all(unit["pass"] for unit in units)
-  result = {"schema_version": 1, "run_id": plan["run_id"], "stage": args.stage, "pass": success,
-            "binding": contract, "units": units,
-            "counts": {"expected": len(items), "passed": sum(u["pass"] for u in units), "failed": sum(not u["pass"] for u in units),
-                       "auto_corrected": sum(len(u.get("auto_corrections", [])) for u in units)},
-            "reusable_units": [u["unit"] for u in units if u["pass"]]}
+  result = validation_receipt(plan, run, args.stage, units)
+  if args.stage in ("session-merge", "cross") and (issues := source_issues(plan, run, args.stage)):
+    result["source_issues"] = issues
+  if args.stage == "session-merge" and not result["pass"]:
+    # Short sessions already have a complete input for cross even when no long-session merge arrived.
+    short = {s["shards"][0]["id"] for s in plan["sessions"] if len(s["shards"]) == 1}
+    result["pass"] = any(u["pass"] and u["unit"] in short for u in reading_receipt(plan, run)["units"])
+  success = result["pass"]
   if targets is not None:
     result["verification_targets"] = targets
   if managed:
     result["attempt_by_unit"] = attempt_by_unit
-    result["reference_texts"] = reading_reference_texts(plan)
+    result["reference_texts"] = references
+    note_older_references(result, {name for name, (record, _) in authorizations.items()
+                                   if record["reference_texts"] != references})
   if args.stage == "reading" and plan_view(plan) == "condensed":
     result["condensed_sample_comparison"] = sample_comparison(plan, units)
   if args.stage == "reading" and plan.get("subagents"):
     archived = previous.get("subagent_status") if original_sealed else None
     result["subagent_status"] = archived or reading_subagent_status(plan, run, result)
+    for gap in result["subagent_status"]["subagent_gaps"]:
+      result["open_items"].append({"unit": gap["session"], "problem": "子代理資料未讀完，" + ", ".join(gap["reasons"]),
+                                   "next_step": "核對子代理原始資料，取得補讀同意後重新驗收。"})
   if supplement:
     with (run / ".supplement.lock").open("a") as lock:
       fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
       initial = load(path)
       require(initial["units"] == list(inherited.values()), "original reading receipt changed during supplement")
       initial["supplement"] = {**result, "units": [unit for unit in units if unit["unit"] not in inherited]}
-      outputs = [(run / "canonical.json", canonical)] if success else []
-      for target, payload in [*outputs, (path, initial)]:
-        pending = run / (".supplement-pending-" + uuid4().hex)
-        try:
-          save(pending, payload)
-          os.replace(pending, target)
-        finally:
-          pending.unlink(missing_ok=True)
+      if any(u["pass"] for u in initial["supplement"]["units"]):
+        atomic_json(run / "canonical.json", canonical)
+      atomic_json(path, initial)
   elif not original_sealed:
     if managed:
       check_reading_approval(plan, run)
     atomic_json(path, result)
-  return {"pass": success, "validation_path": str(path), "counts": result["counts"],
+  return {"pass": success, "validation_path": str(path), "counts": result["counts"], "open_items": result["open_items"],
           "reusable_units": result["reusable_units"],
           "units": [{k: u[k] for k in ("unit", "pass", "errors", "read_gaps", "reading_reused_from") if k in u} for u in units],
           **({"validated_slices": [u["unit"] for u in units if "partial_dispatch" in u]} if managed else {}),
@@ -7045,20 +7000,6 @@ def is_resolved_non_human_unknown(entry):
   return local_command_only_rows(rows) or (not any(human_input(row) for row in rows) and any(sdk_origin_row(row) for row in rows))
 
 
-def is_local_command_only_entry(entry):
-  if not isinstance(entry, dict) or entry.get("reasons") != ["human-origin-unconfirmed"] or entry.get("limitations"):
-    return False
-  source = Path(entry.get("source", ""))
-  if not source.is_file():
-    return False
-  rows = []
-  for _, row, err in records(source):
-    if err:
-      return False
-    rows.append(row)
-  return local_command_only_rows(rows)
-
-
 def coverage_event_record(event):
   return {key: event[key] for key in ("session", "source_line", "event_time", "label", "source_identity")}
 
@@ -7086,7 +7027,8 @@ def publish_completion(plan, run, completion, deleted_tests=None):
         intervals = view["gaps"] + ([view["new_range"]] if view["new_range"] else [])
       canonical = canonical_for_plan(load(run / "canonical.json"), plan)
       children = {session["session"] for session in plan["sessions"] if session.get("origin_category") == "subagent"}
-      events = (event for session, rows in canonical.items() if session not in children
+      unread = set(completion.get("unread_sessions", []))
+      events = (event for session, rows in canonical.items() if session not in children and session not in unread
                 for event in rows if event["scope"] == "window")
       preexisting = load(run / "coverage-preexisting.json") if first else []
       if plan.get("batch_samples"):
@@ -7095,10 +7037,22 @@ def publish_completion(plan, run, completion, deleted_tests=None):
       source_file = run / "private/source-progress.json"
       # A later day/custom window can see a changed file without reviewing its earlier additions.
       checked_files = first or plan["window_kind"] == "last-success"
-      counts = write_progress(run, moment(plan["cutoff"]), (("events", events), ("preexisting", preexisting)),
-                              sources=load(source_file) if checked_files and source_file.is_file() else [])
+      sources = load(source_file) if checked_files and source_file.is_file() else []
+      # Invalidate older file hints too. The child inventory also needs its parent's snapshot.
+      parents = {s["parent_session"] for s in plan.get("subagents", []) if s["session"] in unread}
+      # Separate recordings have distinct plan ids but share the transcript id in the inventory.
+      unread_files = {s["source"] for s in plan["sessions"] if s["session"] in unread}
+      for row in sources:
+        if row["source"] in unread_files or row["session"] in unread or row["session"] in parents:
+          row.pop("file_state", None)
+      counts = write_progress(run, moment(plan["cutoff"]), (("events", events), ("preexisting", preexisting)), sources=sources)
       completion["coverage"] = {"version": 2, "scope": scope, "anchor": anchor, "captured_at": plan["captured_at"],
                                 "intervals": intervals, **counts}
+      retry = plan.get("retry_children", {})
+      missed = unread & {s["session"] for s in plan.get("subagents", [])}
+      if missed or retry:
+        completion["coverage"]["child_progress"] = {
+          key: retry.get(key, plan["window_start"]) if key in missed else None for key in missed | (retry.keys() & children)}
       if deleted_tests:
         completion["coverage"]["deleted_tests"] = deleted_tests
     pending = run / ".completion-pending.json"
@@ -7135,7 +7089,7 @@ def program_fix(check):
 def main_item_review(cross, validation, parts=()):
   def results(unit):
     report = unit["report"]
-    return {row["pattern_id"]: row for row in report.get("verdicts", report.get("findings", []))}
+    return {row["pattern_id"]: row for row in report.get("verdicts", report.get("findings", [])) if isinstance(row.get("pattern_id"), str)}
 
   seats = {unit["unit"]: results(unit) for unit in validation.get("units", []) if unit["pass"]}
   source = seats.get("verify-source", {})
@@ -7145,9 +7099,9 @@ def main_item_review(cross, validation, parts=()):
   items = [{**entry, "source_check": source.get(entry["id"]), "current_check": current.get(entry["id"])}
            for entry in cross["patterns"]]
   complete = validation.get("pass") is True and {"verify-source", "verify-current"} <= seats.keys()
-  candidates = [entry for entry in items if complete and any(
+  candidates = [entry for entry in items if complete and not entry.get("unconfirmed") and any(
     entry.get("qualification", {}).get(key) for key in ("irreversible_data_loss", "reaches_threshold")) and all(
-      entry[key] and entry[key]["verdict"] == "CONFIRMED" for key in ("source_check", "current_check"))]
+      entry[key] and not entry[key].get("unconfirmed") and entry[key].get("verdict") == "CONFIRMED" for key in ("source_check", "current_check"))]
   candidates.sort(key=lambda entry: (
     not entry.get("qualification", {}).get("irreversible_data_loss", False),
     not program_fix(entry["current_check"]),
@@ -7155,7 +7109,7 @@ def main_item_review(cross, validation, parts=()):
   ))
   ordered = [entry["id"] for entry in candidates]
   questions = ordered[:DECISION_QUESTION_LIMIT]
-  return {"status": "complete" if complete else "partial", "main_items": items,
+  return {"status": "complete" if complete and not validation.get("open_items") else "partial", "main_items": items,
           "decision_questions": questions,
           "decision_summary": ordered[DECISION_QUESTION_LIMIT:] + [entry["id"] for entry in items if entry["id"] not in ordered],
           "low_harm_deferred": cross.get("low_harm_deferred", [])}
@@ -7171,8 +7125,8 @@ def review_results(args):
     item = next((row for row in cross.get("low_harm_deferred", []) if row["id"] == args.recall), None)
     require(item is not None, "not a low-harm item in the validated cross report")
     documents = {session["session"]: session["document"] for session in plan["sessions"]}
-    return {"recall": item, "source_documents": {key: documents[key] for key in dict.fromkeys(
-      point["session"] for point in item["evidence"])},
+    return {"recall": item, "source_documents": {p["session"]: documents[p["session"]] for p in evidence_points(item)
+                                                 if isinstance(p.get("session"), str) and p["session"] in documents},
       "reason": "Named follow-up only; this lookup does not dispatch or change the earlier disposition."}
   validation = (prior_validation(plan, run, "verify", must_pass=False, check_parts=False, retained=True)
                 if (run / "validation-verify.json").exists() else {})
@@ -7206,17 +7160,24 @@ def touched_sources_fully_read(plan, run, sessions):
   return True
 
 
-def unresolved_source_gaps(plan, run):
-  limited = [session for session in plan["sessions"] if session.get("limitations")]
-  gaps = plan.get("coverage", {}).get("source_gaps") or []
-  if not limited and not gaps:
-    return False
-  names = {session["session"] for session in limited}
+def source_limits(plan, run):
+  gaps = {(gap["session"], gap["reason"]) for gap in plan.get("coverage", {}).get("source_gaps", [])}
+  gaps.update((s["session"], limit["reason"]) for s in plan["sessions"] for limit in s.get("limitations", []))
+  gaps.update((u["session"], "human-origin-unconfirmed") for u in plan.get("unknown", [])
+              if plan.get("captured_at") or not is_resolved_non_human_unknown(u))
   # 2026-12-27: a run whose 160 readings all passed was refused because one file's mtime moved during the copy.
-  only_touched = (all(session.get("origin_category") != "subagent" and limit["reason"] == TOUCHED_SOURCE
-                      for session in limited for limit in session["limitations"])
-                  and all(gap["reason"] == TOUCHED_SOURCE and gap["session"] in names for gap in gaps))
-  return not only_touched or not touched_sources_fully_read(plan, run, limited)
+  touched = [s for s in plan["sessions"] if (s["session"], TOUCHED_SOURCE) in gaps and s["origin_category"] != "subagent"]
+  if touched and touched_sources_fully_read(plan, run, touched):
+    gaps.difference_update((s["session"], TOUCHED_SOURCE) for s in touched)
+  require(all(reason in SKIPPABLE_GAPS for _, reason in gaps), "source changes or identity gaps prevent complete coverage")
+  lines = {}
+  for session in plan["sessions"]:
+    for limit in session.get("limitations", []):
+      if limit["reason"] in LINE_GAPS and limit.get("line"):
+        lines.setdefault((session["session"], limit["reason"]), []).append(limit["line"])
+  return [{"unit": session, "problem": reason, "next_step": "核對原始對話格式與來源，修復後重新盤點。",
+           **({"source_lines": lines[session, reason]} if (session, reason) in lines else {})}
+          for session, reason in sorted(gaps)]
 
 
 def check_test_cleanup(proof, directory, cutoff):
@@ -7308,15 +7269,8 @@ def deleted_test_resolution(plan, run, path):
 def finish(args):
   plan, run = plan_context(args.plan)
   resolution = deleted_test_resolution(plan, run, args.deleted_tests) if args.deleted_tests else None
-  unresolved_unknown = [u for u in plan.get("unknown", []) if plan.get("captured_at") or not is_resolved_non_human_unknown(u)]
-  require(not unresolved_unknown and (resolution or not unresolved_source_gaps(plan, run)),
-          "source parsing or classification gaps prevent complete coverage")
-  if plan.get("subagents"):
-    require(not blocking_subagent_gaps(plan), "subagent evidence gaps prevent complete coverage")
+  limits = [] if resolution else source_limits(plan, run)
   reading = prior_validation(plan, run, "reading")
-  if plan.get("subagents"):
-    status = reading.get("subagent_status") or reading_subagent_status(plan, run, reading)
-    require(not blocking_status_gaps(status), "subagent reading gaps prevent complete coverage")
   merged = prior_validation(plan, run, "session-merge")
   if resolution:
     # Recomposition requires the temporary source snapshot. Verify the retained cross and critics against
@@ -7328,17 +7282,34 @@ def finish(args):
     canonical = canonical_for_plan(load(run / "canonical.json"), plan)
     require(set(canonical) == {s["session"] for s in plan["sessions"]} and all(canonical.values()),
             "incomplete retained event sources")
+    retained_cross(plan, run)
+    path = run / "composition-validation.json"
+    cross = load(path if path.exists() else run / "validation-cross.json")
   elif (run / "composition-validation.json").exists():
-    composition_validation_summary(plan, run)
+    cross = prior_composition(plan, run)
   else:
-    prior_validation(plan, run, "cross")
+    cross = prior_validation(plan, run, "cross")
   critics = prior_validation(plan, run, "verify", retained=bool(resolution))
-  require({u["unit"] for u in critics["units"] if u["pass"]} == {"verify-source", "verify-current"}, "both critics must pass")
+
   report = run / "final.md"
   require(report.is_file() and bool(report.read_text(encoding="utf-8").strip()), "final.md missing or empty")
   completion = {"schema_version": 1, "run_id": plan["run_id"], "scope": plan["scope"],
                 "window_start": plan["window_start"], "cutoff": plan["cutoff"], "status": "complete",
                 "validation_pass": True, "report_path": str(report)}
+  pending = limits + [entry for stage in (reading, merged, cross, critics) for entry in stage.get("open_items", [])]
+  if pending:
+    completion["open_items"] = sanitizer().redact_obj(pending)
+  read = fully_read_units(reading)
+  unread = {s["session"] for s in plan["sessions"] if any(u["id"] not in read for u in s["shards"])}
+  merged_units = {u["unit"] for u in merged["units"] if u["pass"]}
+  unread.update(s["session"] for s in plan["sessions"]
+                if len(s["shards"]) > 1 and s["session"] + "-session" not in merged_units)
+  unread.update(cross.get("unread_sessions", []))
+  # Bad lines are absent from canonical events. A repaired line will have its own progress key.
+  unread.update(limit["unit"] for limit in limits if limit["problem"] not in LINE_GAPS)
+  unread.update(g["session"] for g in reading.get("subagent_status", {}).get("subagent_gaps", []))
+  if unread:
+    completion["unread_sessions"] = sorted(unread)
   review = main_item_review(load(validated_path(run, "cross-session")), critics)
   if args.check_only:
     return {"status": "checked", "run_id": run.name, "cutoff": plan["cutoff"],
@@ -7454,7 +7425,8 @@ CROSS_MAX_BATCHES = 24
 def _line_count(path, label):
   path = Path(path).resolve()
   require(path.is_file(), label + " not found: " + str(path))
-  return path, sum(1 for _ in path.open(encoding="utf-8"))
+  with path.open(encoding="utf-8") as stream:
+    return path, sum(1 for _ in stream)
 
 
 def _read_plan(path, lines):
@@ -7474,16 +7446,9 @@ def cross_script(args):
     return secondary_script(load(args.preset), out)
   require(args.issue_index, "--issue-index is required for batches and synthesis")
   index, lines = _line_count(args.issue_index, "issue index")
-  require(lines > 0, "issue index is empty")
-  for number, raw in enumerate(index.open(encoding="utf-8"), 1):
-    try:
-      row = json.loads(raw)
-    except ValueError as error:
-      raise Invalid(f"issue index line {number} is not JSON") from error
-    require(isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("title"), str),
-            f"issue index line {number} lacks id/title")
-  preset = json.loads(Path(args.preset).read_text(encoding="utf-8"))
-  require(isinstance(preset, dict), "preset must be a JSON object")
+  with index.open(encoding="utf-8") as handle:
+    issue_rows = [(json.loads(raw)["id"], raw) for raw in handle]
+  preset = load(args.preset)
   require(isinstance(preset.get("model"), str) and preset["model"].strip(), "preset needs a model")
   require(preset.get("effort") in CROSS_EFFORTS, "preset effort must be one of " + ", ".join(sorted(CROSS_EFFORTS)))
   tc_path, tc_lines = _line_count(preset.get("tracking_context_path") or "", "tracking context")
@@ -7515,14 +7480,8 @@ def cross_script(args):
     packet, packet_lines = _line_count(preset.get("synthesis_packet_path") or "", "synthesis packet")
     # 合成席不重新配對，只需要分批已掛回之舊題的狀態與場次來套門檻；全量索引加封包與追蹤背景
     # 在 11/24 實跑超過模型上限（Prompt is too long），所以只給它分批填過的那幾題。
-    matched = []
-    for batch in json.loads(packet.read_text(encoding="utf-8")).get("batches", []):
-      for pattern in batch.get("patterns", []):
-        key = pattern.get("matched_issue_id")
-        if isinstance(key, str) and key and key not in matched:
-          matched.append(key)
-    wanted = set(matched)
-    rows = [raw for raw in index.open(encoding="utf-8") if json.loads(raw)["id"] in wanted]
+    wanted = {pattern.get("matched_issue_id") for batch in load(packet).get("batches", []) for pattern in batch.get("patterns", [])}
+    rows = [raw for key, raw in issue_rows if key in wanted]
     synthesis_index = out / "issue-index-synthesis.jsonl"
     synthesis_index.write_text("".join(rows), encoding="utf-8")
     preset.update({"issue_index_path": str(synthesis_index), "issue_index_lines": len(rows),
@@ -7673,10 +7632,8 @@ def prep_tracking_path(run):
 
 def prep_batches(plan, run, plan_path):
   files = stage_items(plan, run, "cross")[0]["input_reports"]
-  require(len(files) == len(set(files)), "cross input reports repeat")
   prep_refuse_after(sorted((run / "reports").glob("cross-b[0-9][0-9].json")), "batch")
   inputs, problems = accounting_inputs({"input_reports": files})
-  require(not problems, "tracking inputs need another look: " + "; ".join(problems[:ACCOUNTING_ERROR_CAP]))
   views, ids, chars = {}, {}, {}
   for path in files:
     data = load(path)
@@ -7721,6 +7678,7 @@ def prep_batches(plan, run, plan_path):
   return {"step": "batches", "batches": len(items), "sources": len(files), "records": sum(map(len, ids.values())),
           "view_chars_by_batch": [sum(chars[path] for path in item["input_reports"]) for item in items],
           "tracking_destinations": dict(Counter(row["disposition"] for row in rows)),
+          **({"open_items": open_items([{"unit": "cross-session", "errors": problems}])} if problems else {}),
           "workflow_script_path": script["workflow_script_path"],
           "next": "dispatch the script; then cross-prep --step synthesis --transcript-dir <batch transcripts>"}
 
@@ -7730,40 +7688,43 @@ def prep_batch_results(plan, run, dirs):
   partition_path = run / "cross-partition.json"
   partition = load(partition_path)
   tracking = load(run / "cross-batches-preset.json")["tracking_context_path"]
-  issues = {row["id"] for row in map(json.loads, (run / "issue-index.jsonl").open(encoding="utf-8"))}
-  cache, artifacts, batches, errors = {}, [], [], []
-  for part in partition["items"]:
-    unit = part["unit"]
-    artifact = {"unit": unit, "input_reports": part["input_reports"], "report_path": str(run / "reports" / (unit + ".json")),
-                "input_packets": [str(partition_path), tracking], "transcript_dirs": dirs}
-    artifacts.append(artifact)
-    try:
-      reads = composition_read_views(part, part["input_reports"], run, unit)
-      checked = composition_batch_report(artifact, part["input_reports"], run, plan, canonical, cache, unit, reads=reads)
-    except (ValueError, OSError, KeyError, TypeError) as error:
-      errors.append(f"{unit}: {error}")
-      continue
-    normalized = checked["normalized"]
-    patterns = normalized.get("patterns", []) + normalized.get("secondary_patterns", []) + normalized.get("low_harm_deferred", [])
-    # A title that differs is refilled from the index by composition; an id the index lacks is a wrong match.
-    errors.extend(f"{unit}: {row['id']} matched_issue_id {row['matched_issue_id']} is not in issue-index.jsonl"
-                  for row in patterns if row.get("matched_issue_id") and row["matched_issue_id"] not in issues)
-    batches.append({"unit": unit, "patterns": patterns, "dispositions": normalized["dispositions"],
-                    "limitations": checked["base"].get("limitations", [])})
-  require(not errors, f"{len(errors)} batch seats need a repair: " + " | ".join(errors))
-  return {"artifacts": artifacts, "batches": batches}
+  artifacts = [{**part, "report_path": str(run / "reports" / (part["unit"] + ".json")),
+                "input_packets": [str(partition_path), tracking], "transcript_dirs": dirs} for part in partition["items"]]
+  batches, pending = checked_batches(artifacts, partition["items"], run, plan, canonical, {})
+  return {"artifacts": artifacts, "batches": [batch_summary(batch) for batch in batches], "open_items": pending}
+
+
+def synthesis_reports(run):
+  preset = run / "cross-synthesis-preset.json"
+  if not preset.exists():
+    return run / "reports"
+  folder = Path(load(preset)["report_path"]).resolve().parent
+  require(folder.is_relative_to(run / "reports"), "synthesis report outside reports directory")
+  return folder
 
 
 def prep_synthesis(plan, run, dirs):
   require(dirs, "synthesis step needs the batch seats' --transcript-dir")
-  report_path = run / "reports" / "cross-session.json"
-  prep_refuse_after([report_path], "synthesis")
+  prep_refuse_after([run / "composition-validation.json", run / "validated/cross-session.json"], "composition")
+  report_path = synthesis_reports(run) / "cross-session.json"
+  saved = run / "cross-batch-results.json"
+  previous = load(saved) if saved.exists() else {}
+  accepted = {batch["unit"] for batch in previous.get("batches", [])}
+  if len(accepted) < len(previous.get("artifacts", [])):
+    # Recheck original writers as well as the newly supplied transcripts.
+    prior_dirs = [d for part in previous["artifacts"] for d in part["transcript_dirs"] if Path(d).is_dir()]
+    dirs = list(dict.fromkeys(prior_dirs + dirs))
   results = prep_batch_results(plan, run, dirs)
-  save(run / "cross-batch-results.json", results)
+  current = {batch["unit"] for batch in results["batches"]}
+  if accepted and accepted < current:
+    # Fresh destinations for all downstream writers leave the earlier drafts intact.
+    report_path = run / "reports" / ("synthesis-" + uuid4().hex) / "cross-session.json"
+    report_path.parent.mkdir()
+  else:
+    prep_refuse_after([report_path], "synthesis")
+  save(saved, results)
   batches = results["batches"]
   ids = [row["id"] for batch in batches for row in batch["dispositions"]]
-  expected = [key for item in load(run / "cross-batches-preset.json")["items"] for key in item["expected_source_ids"]]
-  require(len(ids) == len(set(ids)) and sorted(ids) == sorted(expected), "batch dispositions do not account for every source record once")
   packet_path = run / "cross-synthesis-packet.json"
   packet = {"session": "cross-session", "batches": synthesis_batches(batches),
             "purpose": f"intermediate synthesis packet from validated cross-b01..{len(batches):02d} batch reports; no final approval"}
@@ -7774,51 +7735,22 @@ def prep_synthesis(plan, run, dirs):
                      "report_path": str(report_path), "model": plan["models"].get("synthesis") or plan["models"]["merge"],
                      "effort": plan["efforts"]["merge"], "source_records": len(ids)})
   script = cross_script(argparse.Namespace(kind="synthesis", preset=str(preset_path), issue_index=str(run / "issue-index.jsonl"), out_dir=str(run)))
-  return {"step": "synthesis", "batches": len(batches), "source_records": len(ids), "packet_chars": len(packet_path.read_text(encoding="utf-8")),
+  return {"step": "synthesis", **({"open_items": results["open_items"]} if results["open_items"] else {}),
+          "batches": len(batches), "source_records": len(ids), "packet_chars": len(packet_path.read_text(encoding="utf-8")),
           "workflow_script_path": script["workflow_script_path"],
           "next": "dispatch the script; then cross-prep --step decide --transcript-dir <synthesis transcripts>"}
 
 
-def prep_check_synthesis(run, dirs, batches):
+def prep_decide(plan, run, dirs):
+  reports = synthesis_reports(run)
+  prep_refuse_after(sorted(reports.glob("cross-decide-[0-9][0-9]*.json")), "decision")
+  batches = load(run / "cross-batch-results.json")["batches"]
   preset = load(run / "cross-synthesis-preset.json")
   artifact = {"unit": "cross-session", "report_path": preset["report_path"], "transcript_dirs": dirs}
-  writer = composition_writer(artifact, run, {}, "final artifact", "cross-session")
-  composition_require_reads([writer["writer_agent"]], [preset["synthesis_packet_path"], preset["tracking_context_path"]]
-                            + run_issue_index(run, "issue-index-synthesis.jsonl"), "final artifact")
-  partial = writer["report"]
-  require(partial.get("status") == "partial", "synthesis report must keep status partial")
-  issues = run_issue_states(run)
-  source = {key: row for batch in batches for row in batch["patterns"] for key in row["source_finding_ids"]}
-  used = [row["id"] for row in partial.get("dispositions", [])]
-  groups = partial.get("patterns", []) + partial.get("low_harm_deferred", [])
-  refs = [key for group in groups for key in group.get("source_finding_ids", [])]
-  errors = []
-  repeated = sorted(key for key, count in Counter(used).items() if count > 1)
-  if repeated or set(used) != set(refs) or set(used) - set(source):
-    errors.append(f"dispositions and grouped ids differ (repeated {repeated[:5]}, ungrouped {sorted(set(used) - set(refs))[:5]}, "
-                  f"undisposed {sorted(set(refs) - set(used))[:5]}, unknown {sorted(set(used) - set(source))[:5]})")
-  for group in groups:
-    matched = group.get("matched_issue_id")
-    batch_matches = {source[key].get("matched_issue_id") for key in group.get("source_finding_ids", []) if key in source}
-    if matched not in batch_matches or (matched and matched not in issues):
-      errors.append(f"{group.get('id')} matched_issue_id {matched} differs from its batches {sorted(map(str, batch_matches))}")
-  require(not errors, "synthesis report needs a repair: " + " | ".join(errors))
-  return partial
-
-
-def prep_decide(plan, run, dirs):
-  require(dirs, "decide step needs the synthesis seat's --transcript-dir")
-  prep_refuse_after(sorted((run / "reports").glob("cross-decide-[0-9][0-9]*.json")), "decision")
-  batches = load(run / "cross-batch-results.json")["batches"]
-  partial = prep_check_synthesis(run, dirs, batches)
-  done = {row["id"] for row in partial["dispositions"]}
-  pending = [{**row, "pending_source_ids": [key for key in row["source_finding_ids"] if key not in done]}
-             for batch in batches for row in batch["patterns"] if set(row["source_finding_ids"]) - done]
-  common = {"existing_patterns": partial["patterns"], "existing_secondary_patterns": partial.get("secondary_patterns", [])}
-  dispositions = [row for batch in batches for row in batch["dispositions"]]
-  remaining = {**common, "pending_candidates": pending,
-               "pending_prior_rejections": [row for row in dispositions if row["id"] not in done and row["verdict"] == "rejected"],
-               "all_source_ids": [row["id"] for row in dispositions]}
+  partial = composition_writer(artifact, run, {}, "final artifact", "cross-session")["report"]
+  remaining = remaining_candidates(partial, batches)
+  pending = remaining["pending_candidates"]
+  common = {key: remaining[key] for key in ("existing_patterns", "existing_secondary_patterns")}
   (run / "cross-final-remaining.json").write_text(json.dumps(remaining, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
   orders = []
   for number, unit in enumerate(decision_seat_units(len(pending))):
@@ -7826,7 +7758,7 @@ def prep_decide(plan, run, dirs):
     input_path = run / (unit + "-input.json")
     input_path.write_text(json.dumps({"unit": unit, **common, "candidates": candidates}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     if candidates:
-      orders.append({"unit": unit, "input_path": str(input_path), "count": len(candidates), "report_path": str(run / "reports" / (unit + ".json"))})
+      orders.append({"unit": unit, "input_path": str(input_path), "count": len(candidates), "report_path": str(reports / (unit + ".json"))})
   preset_path = run / "cross-decide-preset.json"
   preset = {"stage": "cross-decide", "model": plan["models"]["merge"], "effort": plan["efforts"]["merge"], "concurrency": plan["concurrency"],
             "instructions": DECIDE_INSTRUCTIONS, "orders": orders, "synthesis_transcript_dirs": dirs}
@@ -7843,50 +7775,20 @@ def prep_decide(plan, run, dirs):
   return result
 
 
-def prep_check_decisions(run, preset, dirs):
-  existing = {row["id"]: row for row in load(run / "cross-final-remaining.json")["existing_patterns"]}
-  issues = run_issue_states(run)
-  cache, groups, errors = {}, [], []
-  for order in preset["orders"]:
-    unit = order["unit"]
-    candidates = {row["id"]: row for row in load(order["input_path"])["candidates"]}
-    try:
-      writer = composition_writer({**order, "transcript_dirs": dirs}, run, cache, unit)
-      composition_require_reads([writer["writer_agent"]], [order["input_path"]], unit)
-    except (ValueError, OSError, KeyError, TypeError) as error:
-      errors.append(f"{unit}: {error}")
-      continue
-    report = writer["report"]
-    decisions = report.get("decisions", [])
-    new = {row.get("target"): row for row in report.get("new_groups", [])}
-    ids = [row.get("id") for row in decisions]
-    if report.get("status") != "complete" or len(ids) != len(set(ids)) or set(ids) != set(candidates):
-      errors.append(f"{unit}: decisions do not cover each candidate once ({sorted(map(str, set(ids) ^ set(candidates)))[:5]})")
-    if len(new) != len(report.get("new_groups", [])) or set(new) != {row.get("target") for row in decisions if row.get("verdict") == "new_group"}:
-      errors.append(f"{unit}: new_groups targets differ from the new_group decisions")
-    for row in decisions:
-      if not (isinstance(row.get("reason"), str) and row["reason"].strip()):
-        errors.append(f"{unit}: {row.get('id')} has no reason")
-      if row.get("verdict") == "rejected":
-        continue
-      target = (existing if row.get("verdict") == "merge_existing" else new).get(row.get("target"))
-      wanted = candidates.get(row.get("id"), {}).get("matched_issue_id")
-      if target is None or (wanted and wanted != target.get("matched_issue_id")):
-        errors.append(f"{unit}: {row.get('id')} target {row.get('target')} is unknown or matches another issue")
-    for row in report.get("new_groups", []):
-      if row.get("matched_issue_id") and row["matched_issue_id"] not in issues:
-        errors.append(f"{unit}: {row.get('target')} matched_issue_id {row['matched_issue_id']} is not a known issue")
-      groups.append({"key": f"G{len(groups) + 1:03d}", "unit": unit, **row})
-  require(not errors, f"{len(errors)} decision problems need a repair: " + " | ".join(errors))
-  return groups
-
-
 def prep_taxonomy(plan, run, dirs):
   decide = load(run / "cross-decide-preset.json")
   require(bool(dirs) == bool(decide["orders"]), "taxonomy step needs the decision seats' --transcript-dir exactly when decide dispatched seats")
-  report_path = run / "reports" / "cross-taxonomy.json"
+  report_path = synthesis_reports(run) / "cross-taxonomy.json"
   prep_refuse_after([report_path], "taxonomy")
-  groups = prep_check_decisions(run, decide, dirs)
+  groups, cache = [], {}
+  for order in decide["orders"]:
+    try:
+      report = composition_writer({**order, "transcript_dirs": dirs}, run, cache, order["unit"],
+                                  reads=[Path(order["input_path"])])["report"]
+    except (Invalid, OSError):
+      continue
+    for row in report.get("new_groups", []):
+      groups.append({"key": f"G{len(groups) + 1:03d}", "unit": order["unit"], **row})
   remaining = load(run / "cross-final-remaining.json")
   input_path = run / "cross-taxonomy-input.json"
   input_path.write_text(json.dumps({key: remaining[key] for key in ("existing_patterns", "existing_secondary_patterns")} | {"groups": groups},
@@ -7905,12 +7807,13 @@ def prep_manifest(plan, run, dirs, plan_path):
   results = load(run / "cross-batch-results.json")
   synthesis = load(run / "cross-synthesis-preset.json")
   decide = load(run / "cross-decide-preset.json")
+  reports = synthesis_reports(run)
   decide_dirs = load(run / "cross-taxonomy-preset.json")["decide_transcript_dirs"]
   pending = load(run / "cross-final-remaining.json")["pending_candidates"]
   decisions = []
   for unit in decision_seat_units(len(pending)):
     input_path = run / (unit + "-input.json")
-    decisions.append({"unit": unit, "input_path": str(input_path), "report_path": str(run / "reports" / (unit + ".json")),
+    decisions.append({"unit": unit, "input_path": str(input_path), "report_path": str(reports / (unit + ".json")),
                       "transcript_dirs": decide_dirs if load(input_path)["candidates"] else []})
   tracking = synthesis["tracking_context_path"]
   manifest = {"schema_version": 1, "kind": "cross-composition", "run_id": run.name, "run_path": str(run),
@@ -7919,7 +7822,7 @@ def prep_manifest(plan, run, dirs, plan_path):
               "analyst_artifacts": results["artifacts"],
               "semantic_artifacts": {"synthesis_packet": synthesis["synthesis_packet_path"], "remaining": str(run / "cross-final-remaining.json"),
                                      "taxonomy_input": str(run / "cross-taxonomy-input.json"),
-                                     "taxonomy_artifact": {"unit": "cross-taxonomy", "report_path": str(run / "reports" / "cross-taxonomy.json"),
+                                     "taxonomy_artifact": {"unit": "cross-taxonomy", "report_path": str(reports / "cross-taxonomy.json"),
                                                            "transcript_dirs": dirs},
                                      "decision_artifacts": decisions, "tracking_transfer": str(run / "cross-tracking-transfer.json")},
               "final_artifact": {"unit": "cross-session", "report_path": synthesis["report_path"],
@@ -7936,9 +7839,7 @@ def prep_verify_parts(run, size, source_split):
   require(patterns, "validated cross has no primary items to check")
   folder = run / "verify-parts"
   folder.mkdir(exist_ok=True)
-  index = [{"id": row["id"], "observation": row.get("observation"), "sessions": len(row.get("source_sessions", [])),
-            "matched_issue_id": row.get("matched_issue_id"), "current_check_paths": row.get("current_check_paths", [])}
-           for row in patterns]
+  index = critic_index(patterns)
   index_path = folder / "primary-index.json"
   index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
   # Even parts with no one- or two-item tail; the 2026-12-13 run's 22 items went 8+8+6 and 2026-12-21's 65 went 9+8*7.

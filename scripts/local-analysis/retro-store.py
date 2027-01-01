@@ -525,6 +525,15 @@ def locked(path, create=False, *, writable=None):
       stream.close()
 
 
+def review_seats(reviews):
+  return {Path(review["path"]).stem for review in reviews
+          if review["finding"].get("verdict") in ("CONFIRMED", "REFUTED", "UNCERTAIN")
+          and not review["finding"].get("unconfirmed")}
+
+
+CRITICS = {"verify-source", "verify-current"}
+
+
 def packet_entries(packet):
   require(isinstance(packet, dict), "packet must be an object")
   require(type(packet.get("schema_version")) is int and packet.get("schema_version") == 1, "unsupported packet schema")
@@ -565,6 +574,11 @@ def packet_entries(packet):
     issue = ident(item.get("issue_id"), "discovery.issue_id")
     require(issue in known, "unknown issue reference: " + issue)
     verification = item.get("verification")
+    checks, raw = (value if isinstance(value, dict) else {} for value in (item.get("raw_reviews"), item.get("raw")))
+    marked = item.get("unconfirmed") or raw.get("unconfirmed")
+    incomplete = checks.get("role") == "primary" and not review_seats(checks.get("reviews", [])).issuperset(CRITICS)
+    if marked or incomplete:
+      verification = "pending"
     require(verification in VERIFICATIONS, "discovery.verification is invalid")
     source = anchor(item.get("source"), "discovery.source")
     accept_source(packet, item.get("source"), source)
@@ -579,9 +593,12 @@ def packet_entries(packet):
       "review_sources": reviews,
       "scope": item["scope"],
     }
-    for key in ("note", "candidate", "counterevidence", "raw", "raw_reviews"):
+    for key in ("note", "candidate", "counterevidence", "raw", "raw_reviews", "unconfirmed"):
       if key in item:
         body[key] = item[key]
+    # Keep this policy stable when a later batch appends the other critic's result.
+    if checks.get("role") == "primary":
+      body["requires_critic_pair"] = True
     discovery_id = "discovery:" + discovery
     if "ingest_version" in packet and isinstance(body.get("raw_reviews"), dict):
       # A partial run and its later completion share the discovery; newly passed checks attach to it.
@@ -591,12 +608,16 @@ def packet_entries(packet):
         body["review_sources"] = []
       body["raw_reviews"] = raw_reviews
       for point, review in zip(reviews, copied, strict=True):
+        if not review_seats([review]):
+          continue
         entry_id = f"discovery-review:{discovery}:{point['path']}:{point['line']}"
         rows.append(entry("discovery_review", entry_id,
                           {"discovery_id": discovery_id, "issue_id": issue, "source": point, "review": review}))
     rows.append(entry("discovery", discovery_id, body))
   for item in events:
     require(isinstance(item, dict), "event must be an object")
+    if item.get("unconfirmed"):
+      continue
     event = ident(item.get("id"), "event.id")
     require(isinstance(item.get("session"), str) and item["session"], "event.session is required")
     moment(item.get("event_at"), "event.event_at")
@@ -646,6 +667,8 @@ def packet_destinations(value):
   for index, item in enumerate(value):
     label = "tracking_dispositions[" + str(index) + "]"
     require(isinstance(item, dict), label + " must be an object")
+    if item.get("unconfirmed"):
+      continue
     key = ident(item.get("observation_key"), label + ".observation_key")
     require(key not in found, label + " repeats the destination of " + key)
     decision = item.get("disposition")
@@ -691,6 +714,8 @@ def unkeyed_reason(item):
 def unkeyed_observations(packet):
   found = []
   for item in packet.get("observation_proposals", []):
+    if item.get("unconfirmed"):
+      continue
     reason = unkeyed_reason(item)
     if reason is not None:
       found.append({"issue_id": item["issue_id"], "change_id": item.get("change_id"), "reason": reason})
@@ -699,7 +724,7 @@ def unkeyed_observations(packet):
 
 def proposal_events(item, label, destinations):
   require(isinstance(item, dict), label + " must be an object")
-  if unkeyed_reason(item) is not None:
+  if item.get("unconfirmed") or unkeyed_reason(item) is not None:
     return []
   issue = ident(item.get("issue_id"), label + ".issue_id")
   change_id = ident(item.get("change_id"), label + ".change_id")
@@ -843,9 +868,16 @@ def packet_observations(packet):
   """Validate the observation sections alone; the store is not needed to say a packet is malformed."""
   proposals = packet.get("observation_proposals", [])
   require(isinstance(proposals, list), "observation_proposals must be a list")
-  destinations = packet_destinations(packet.get("tracking_dispositions", []))
+  entries = packet.get("tracking_dispositions", [])
+  destinations = packet_destinations(entries)
+  pending = {d.get("observation_key") for d in entries if d.get("unconfirmed")}
   found = []
   for index, item in enumerate(proposals):
+    keys = {event.get("observation_key") for event in item.get("events") or [] if isinstance(event, dict)}
+    if item.get("unconfirmed") or keys & pending:
+      for key in keys:
+        destinations.pop(key, None)
+      continue
     found.extend(proposal_events(item, "observation_proposals[" + str(index) + "]", destinations))
   landed = {item["key"] for item in found if item["kind"] != "legacy"}
   landed.update(key for item in found for key in item.get("carries", ()))
@@ -1137,7 +1169,22 @@ def revise_discoveries(existing, proposed, run):
 
 def current_discoveries(rows):
   replaced = {row["supersedes"] for row in rows if row["type"] == "discovery" and "supersedes" in row}
-  return [row for row in rows if row["id"] not in replaced]
+  # Critic results are appended independently. Recompute eligibility so a later review can complete a partial import.
+  seats = {}
+  for row in rows:
+    if row["type"] == "discovery_review":
+      seats.setdefault(row["discovery_id"], set()).update(review_seats([row["review"]]))
+  current = []
+  for row in rows:
+    if row["id"] in replaced:
+      continue
+    checks = row["raw_reviews"] if isinstance(row.get("raw_reviews"), dict) else {}
+    # Older ledgers did not archive both seats. Preserve their historical session counts.
+    if (row["type"] == "discovery" and row.get("requires_critic_pair")
+        and not (seats.get(row["id"], set()) | review_seats(checks.get("reviews", []))).issuperset(CRITICS)):
+      row = {**row, "unconfirmed": True, "verification": "pending"}
+    current.append(row)
+  return current
 
 
 def plan_ingest(existing, proposed, proposals, run_id, status, recoverable):
@@ -1193,7 +1240,12 @@ def ingest(store, packet_path, apply):
   def process(existing, handle=None):
     # Only a packet checked against its retained run below may revise what the partial batch stored.
     verified = recoverable and status == "complete" and "plan" in (packet.get("run_metadata") or {})
-    rows = revise_discoveries(existing, proposed, packet["run"]) if verified else proposed
+    # An exact replay of an old discovery must not opt it into the new policy.
+    legacy = {row["id"]: row for row in existing if row["type"] == "discovery" and "requires_critic_pair" not in row}
+    rows = [legacy[row["id"]] if row.get("requires_critic_pair") and row["id"] in legacy
+            and same({**legacy[row["id"]], "requires_critic_pair": True}, row) else row for row in proposed]
+    if verified:
+      rows = revise_discoveries(existing, rows, packet["run"])
     fresh, skipped, tally, committed, state = plan_ingest(existing, rows, proposals, run_id, status, recoverable)
     if committed and "plan" in packet.get("run_metadata", {}):
       spec = importlib.util.spec_from_file_location("retro_import", Path(__file__).with_name("retro-import.py"))
@@ -1809,7 +1861,7 @@ def row_issue_sessions(row):
   """(issue_id, session) pairs one record contributes; issue_sessions and issue_index must count the same way."""
   if row["type"] == "discovery":
     raw = row.get("raw")
-    if isinstance(raw, dict):
+    if isinstance(raw, dict) and not row.get("unconfirmed") and not raw.get("unconfirmed"):
       for s in raw.get("source_sessions") or []:
         if isinstance(s, str) and s.strip():
           yield row["issue_id"], s.strip()
@@ -2210,10 +2262,15 @@ def retro_progress(reports_root, index):
       elif status == "complete" or (run / "validated/cross-session.json").exists():
         bound_plan, _ = retro.retained_cross_plan(plan, run, plan_path)
         cross = retro.retained_cross(bound_plan, run)
+        item = {"run_id": run.name, "status": status, "cutoff": plan["cutoff"], "source": str(cross)}
         if status == "complete":
-          require({"verify-source", "verify-current"} <= retro.retained_critics(plan, run).keys(),
-                  "completed run lacks both retained critic reports")
-        pending.append({"run_id": run.name, "status": status, "cutoff": plan["cutoff"], "source": str(cross)})
+          seats = retro.retained_critics(plan, run).keys()
+          require(CRITICS & seats, "completed run lacks a retained critic report")
+          missing = sorted(CRITICS - seats)
+          if missing:
+            item["missing_critics"] = missing
+            unchecked.append({"run_id": run.name, "reason": "missing critic: " + ", ".join(missing)})
+        pending.append(item)
     except (OSError, ValueError, KeyError, TypeError) as error:
       unchecked.append({"run_id": run.name, "reason": str(error)})
       if runs and runs[-1]["run_id"] == run.name:
@@ -2266,7 +2323,7 @@ def list_issues(
     if reports_root is not None:
       out["retro_progress"] = retro_progress(reports_root, {})
     return out
-  kinds = LIST_KINDS
+  kinds = LIST_KINDS | {"discovery_review"}
   if issue is not None:
     kinds = kinds | {"event_evidence", "proposal_decision", "discovery_review"}
   elif summary:
@@ -2646,7 +2703,7 @@ def tracking_context(store, issue):
     return {"ok": True, "command": "tracking-context", "issues": [], "changes": [], "excluded_credential_changes": [],
             **tracking_projection({})}
   with locked(store) as (_folder, handle):
-    rows = load_entries(handle, kinds={"issue", "discovery", "event", "decision", "progress", "change", "backfill",
+    rows = load_entries(handle, kinds={"issue", "discovery", "discovery_review", "event", "decision", "progress", "change", "backfill",
                                       *TRACKING_RECORDS})
   rows = current_discoveries(rows)
   proposals, decisions, _ = tracking_catalog(rows)
@@ -2711,7 +2768,7 @@ def issue_index(store, out_dir):
   rows = []
   if os.path.lexists(folder) and os.path.lexists(os.path.join(folder, RECORDS)):
     with locked(store) as (_folder, handle):
-      rows = load_entries(handle, kinds={"issue", "decision", "discovery", "event"})
+      rows = load_entries(handle, kinds={"issue", "decision", "discovery", "discovery_review", "event"})
   # Count only what the latest versions cite, but walk the earlier ones too: a decision made between the two
   # imports must not turn the sessions it already covered into new ones.
   current = {pair for row in current_discoveries(rows) for pair in row_issue_sessions(row)}

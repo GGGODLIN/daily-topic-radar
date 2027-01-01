@@ -13,9 +13,10 @@ PLAN = {"models": {"merge": "m"}, "efforts": {"merge": "high"}, "concurrency": 8
 def test_a_seat_that_wrote_keeps_its_input_when_decide_is_rerun(seat):
     rows = [{"id": f"P{n}", "source_finding_ids": [f"f{n}"]} for n in range(retro.DECISION_SEAT_CANDIDATES * (seat - 1) + 2)]
     synthesis = {"patterns": [], "dispositions": []}
-    with TemporaryDirectory() as tmp, patch.object(retro, "prep_check_synthesis", return_value=synthesis):
+    with TemporaryDirectory() as tmp, patch.object(retro, "composition_writer", return_value={"report": synthesis}):
         run = Path(tmp).resolve()
         (run / "reports").mkdir()
+        retro.save(run / "cross-synthesis-preset.json", {"report_path": str(run / "reports/cross-session.json")})
         retro.save(run / "cross-batch-results.json", {"batches": [{"patterns": rows, "dispositions": []}]})
         assert retro.prep_decide(PLAN, run, ["synthesis"])["seats"] == seat
         kept = [run / f"cross-decide-{seat:02d}-input.json", run / "cross-decide-preset.json"]
