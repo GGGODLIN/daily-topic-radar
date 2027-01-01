@@ -3175,6 +3175,20 @@ class SessionAuditCliTest(unittest.TestCase):
     kept = "https://example.com/search?keyword=hello&tokenCount=12&apiToken=short1"
     self.assertEqual(mod.redact_text(kept), kept, "short or non-secret-shaped values stay readable")
 
+  def test_redaction_keeps_cut_off_emoji_escapes_encodable(self):
+    spec = importlib.util.spec_from_file_location("session_audit_mod_cut_emoji", str(SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cut = json.dumps({"label": "flag \ud83c", "password": "hunter2-Example-9"})
+    ax = json.dumps("text flag \ud83c\npassword=hunter2-Example-9")
+    for name, sample in (("object", cut), ("string literal", ax)):
+      with self.subTest(name):
+        out = mod.redact_text(sample)
+        self.assertNotIn("hunter2-Example-9", out)
+        out.encode("utf-8")
+        self.assertIn("\\ud83c", out)
+        self.assertEqual(mod.redact_text(out), out)
+
   def test_redaction_keeps_non_literal_assignments_and_stays_on_one_line(self):
     spec = importlib.util.spec_from_file_location("session_audit_mod_assign_values", str(SCRIPT))
     mod = importlib.util.module_from_spec(spec)

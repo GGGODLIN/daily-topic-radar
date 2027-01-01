@@ -979,6 +979,11 @@ def _redact_unlabeled_phones(text):
   return "".join(pieces)
 
 
+def dump_encodable(value):
+  # 網頁工具會把 emoji 切半，留下單獨的 `\ud83c` 跳脫；解碼後直接寫回會變成無法存成 UTF-8 的字元，整輪 Retro 盤點因此中斷。
+  return re.sub("[\ud800-\udfff]", lambda match: f"\\u{ord(match.group(0)):04x}", json.dumps(value, ensure_ascii=False))
+
+
 def redact_text(value):
   # 先遮整段再切片，避免 private key / token 被切到兩個 chunk 後對不上。
   # 不截斷、不壓空白；既有 sanitize_excerpt 會留 600 字，不能拿來做全量分析。
@@ -1031,7 +1036,7 @@ def redact_text(value):
       continue
     sanitized = redact_obj(parsed)
     pieces.append(value[cursor:match.start()])
-    pieces.append(json.dumps(sanitized, ensure_ascii=False) if sanitized != parsed else value[match.start():end])
+    pieces.append(dump_encodable(sanitized) if sanitized != parsed else value[match.start():end])
     cursor = end
   del probe
   text = "".join(pieces) + value[cursor:] if pieces else value
@@ -1048,7 +1053,7 @@ def redact_text(value):
       if not isinstance(decoded, str):
         return literal
       sanitized_str = redact_text(decoded)
-      return json.dumps(sanitized_str, ensure_ascii=False) if sanitized_str != decoded else literal
+      return dump_encodable(sanitized_str) if sanitized_str != decoded else literal
 
     text = JSON_STRING_LITERAL_RE.sub(replace_escaped_ax_json_string, text)
   if "PRIVATE KEY-----" in text:
