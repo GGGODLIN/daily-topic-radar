@@ -12,6 +12,7 @@
 
 範圍宣告（no silent caps）：只掃自有 ~/.claude/skills + ~/.claude/commands；
 plugin 前綴（含冒號）的 Skill invoke 不對映；死庫存軸是 90 天窗、非真 lifetime。
+暫存資料夾（/tmp、/var/folders）裡開的對話不計，評測考場會把每個 skill 各叫幾次。
 死庫存軸排除 settings.json skillOverrides 設 name-only 的 skill（2026-08-04 拍板）：
 name-only 只注入名字一行（~5 tok）、無 description 誤觸發面、由 router/手動叫用，
 零 invoke 是設計預期而非死庫存訊號；排除數在報告標題註記、不靜默。
@@ -45,6 +46,8 @@ from session_jsonl import transcript_skip_notice, transcripts_under_root
 
 CMD_RE = re.compile(r"<command-name>/([A-Za-z0-9_-]+)</command-name>")
 DUAL_RE = re.compile(r"invokable (manually|via)|手動|slash command|also invokable", re.IGNORECASE)
+# 專案資料夾在暫存區的對話是評測考場，叫 skill 是考題的一部分。
+TEMP_PROJECTS = ("-private-tmp-", "-tmp-", "-private-var-folders-", "-var-folders-")
 BARE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -252,7 +255,7 @@ def scan(paths, names, alert_days, dead_days, now, scan_cut):
   cmd_findall = CMD_RE.findall
   for path in paths:
     f = Path(path)
-    if f.name.startswith(".") or f.parent.name.startswith(".") or "-private-var-folders-" in f.parent.name:
+    if f.name.startswith(".") or f.parent.name.startswith((".", *TEMP_PROJECTS)):
       continue
     try:
       mtime = f.stat().st_mtime

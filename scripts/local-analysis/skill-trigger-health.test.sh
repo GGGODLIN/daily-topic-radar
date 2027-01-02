@@ -27,6 +27,15 @@ cat > "$T/projects/proj-a/s1.jsonl" <<EOF
 {"uuid":"u2","timestamp":"$TS","message":{"role":"user","content":"<command-name>/bad-skill</command-name> duplicated-resume-copy-same-uuid"}}
 EOF
 
+# 暫存資料夾裡的對話是考場，不是使用者在用：2026-11-29 一場考試把每個 skill 各叫幾次，死庫存因此連續回報 0 個
+for exam in -private-tmp-claude-501-eval-kit-arena -tmp-arena -private-var-folders-x1-arena; do
+  mkdir -p "$T/projects/$exam"
+  printf '{"uuid":"e%s","timestamp":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"x%s","name":"Skill","input":{"skill":"exam-only-skill"}}]}}\n' \
+    "$exam" "$TS" "$exam" > "$T/projects/$exam/s.jsonl"
+done
+mkdir -p "$T/skills/exam-only-skill"
+printf -- '---\nname: exam-only-skill\ndescription: Called only by an exam.\n---\n' > "$T/skills/exam-only-skill/SKILL.md"
+
 REG="$T/registry.json"
 printf '{"hook-skill": {"mode": "hook-driven", "decided": true}}\n' > "$REG"
 python3 "$SCRIPT" \
@@ -44,6 +53,7 @@ check "known-bad: auto-only 手動 slash 有警報" grep -q '⚠️ `bad-skill`'
 check "known-bad: 同 uuid 複製訊息去重為 1 次" grep -q '手動 slash \*\*1 次\*\*' "$T/report.md"
 check "known-good: 純自動不警報" bash -c "! grep -q '⚠️ \`good-skill\`' '$T/report.md'"
 check "邊界: dual 手動 slash 不警報" bash -c "! grep -q '⚠️ \`dual-skill\`' '$T/report.md'"
+check "考場叫的不算有人用" bash -c "! grep -q '| \`exam-only-skill\`' '$T/report.md'"
 check "dual 自動分類生效" python3 -c "import json,sys; r=json.load(open('$REG')); sys.exit(0 if r['dual-skill']['mode']=='dual' else 1)"
 check "hook-driven 零 invoke 不進死庫存、標題計數 1" grep -q '排除 hook-driven 1 個' "$T/report.md"
 check "hook-driven 不列為死庫存候選" bash -c "! grep -q 'hook-skill.*留/殺候選' '$T/report.md'"
