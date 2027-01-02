@@ -96,7 +96,7 @@ tail -f logs/cron-$(date +%Y-%m-%d).log
 
 - **內容合成型**（wiki promote / wiki refresh / 長篇 report 改寫——需讀 3+ 檔或 10K+ tokens 素材再產出）→ **預設派 subagent**，模型由當下 session 按 subagent-routing 三分類自判；main 落檔後必驗收（sanitize / schema / 引用完整性），驗收標準寫進派工 prompt
 - **診斷型**（計數 mismatch / drift / 「疑似壞了」）→ main 自己做，先找根因再改，不派（subagent 會照字面修、抓不到誤報與深層根因）
-- **機械批次 ≥ 5 檔** → 派（模型自判）；< 5 檔 main 一發 loop
+- **機械批次 ≥ 5 檔** → 派（模型自判；下一條列的檔案除外）；< 5 檔 main 一發 loop
 - **ledger / STATE 回寫、workflow prompt / rules 修改** → 一律 main
 - 長跑指令照舊走 Bash run_in_background
 
@@ -137,7 +137,7 @@ digest 階段展開原文（解讀 / 摘要 / 引用）時**按來源分流**。
 | 需 cookie / SPA / JS render / 大站動態 | 正式 LCU MCP（`mcp__lcu__js`，日常 Chrome 帶 daily cookie）| LCU 連線失敗且只讀網頁 → Browse 唯讀備援；其餘 LCU 不可用回報阻塞（見 `~/.claude/rules/common/browser-routing.md`；`chrome-devtools` 限 Chrome Beta 隔離診斷） | fact-check 主力；見 `reference_chrome_devtools_mcp_default_behavior.md` + `reference_chrome_fallback_extraction_pattern.md` |
 | Cloudflare 系列（ithome.com.tw / thehackernews.com 等）| `~/.claude/scripts/fetch-fallback.sh` | 正式 LCU MCP（`mcp__lcu__js`，日常 Chrome） | 原主力 `mcp__fetch__fetch` server 已移除（幽靈引用、2026-07-27 清理）；同日實測：ithome WebFetch 仍 403、fetch-fallback exit 0；thehackernews WebFetch 已通、不必先繞 |
 | `arstechnica.com` | `~/.claude/scripts/fetch-fallback.sh` | 正式 LCU MCP（`mcp__lcu__js`，日常 Chrome） | WebFetch 結構性失敗（2026-07 三天內 6 次、全在 digest workflow subagent）；fetch-fallback Googlebot HTML 軌 2026-07-21 實測 exit 0 直通，不要先試 WebFetch |
-| HN / 一般 RSS / 部落格 / 新聞 / 結構簡單站 | `WebFetch` | 4xx/封鎖 → `~/.claude/scripts/fetch-fallback.sh` → exit 75/1 升正式 LCU MCP（`mcp__lcu__js`，日常 Chrome） | 結構簡單站直接通 |
+| HN / 一般 RSS / 部落格 / 新聞 / 結構簡單站 | `~/.claude/scripts/fetch-fallback.sh` | exit 75/1 升正式 LCU MCP（`mcp__lcu__js`，日常 Chrome） | WebFetch 回的是小模型改寫，不拿來讀正文 |
 
 
 #### fetch-fallback.sh
@@ -148,7 +148,7 @@ digest 階段展開原文（解讀 / 摘要 / 引用）時**按來源分流**。
 - **其餘通用強方法**：Googlebot-UA + `X-Forwarded-For` + Referer + JSON-LD `articleBody` → EU-XFF/Twitter-Referer → `r.jina.ai` → `archive.today` → exit 1
 - **退出碼契約**：0=內容在 stdout / 75=需瀏覽器（升 LCU MCP）/ 1=全敗（升 LCU MCP）
 
-整合進 research-before-answer 退路階梯：WebFetch 4xx/封鎖 → `fetch-fallback.sh` → exit 75/1 才升正式 LCU MCP（`mcp__lcu__js`，日常 Chrome）開自己的任務分頁導航並讀回頁面正文（至多前 4000 字）。
+整合進 research-before-answer 退路階梯：`fetch-fallback.sh` → exit 75/1 才升正式 LCU MCP（`mcp__lcu__js`，日常 Chrome）開自己的任務分頁導航並讀回頁面正文（至多前 4000 字）。
 
 #### 失敗處理
 
